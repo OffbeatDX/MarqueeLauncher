@@ -1,0 +1,317 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { GameKind, ButtonKind, GameEditorSlot } from "types.slint";
+import { TextLimits } from "format.slint";
+import { Servers, GameEdit, Nav, Prefs, Platform } from "stores.slint";
+import { FieldLabel, ErrorText, Check, CSelect, InputField, Btn, InputWithBrowse, ArtPreview } from "forms.slint";
+import { AccentHeader, ModalOverlay } from "common.slint";
+import { ModalFooter, DeferredFocus, SegPick } from "editor-chrome.slint";
+
+export component MultiField inherits Rectangle {
+    in property <bool> nav-focused: false;
+    in-out property <string> text <=> ti.text;
+    public function focus-input() { ti.focus(); }
+    height: 120px;
+    border-radius: Theme.radius-md;
+    border-width: 1px;
+    border-color: (ti.has-focus || root.nav-focused) ? Theme.accent-a : Theme.border;
+    background: Theme.field;
+    clip: true;
+    forward-focus: ti;
+    sv := ScrollView {
+        x: 10px;
+        y: 8px;
+        width: parent.width - 20px;
+        height: parent.height - 16px;
+        content-width: self.visible-width;
+        content-height: max(self.visible-height, ti.preferred-height);
+        ti := TextInput {
+            width: sv.visible-width;
+            color: Theme.text1;
+            font-size: Theme.font-body;
+            font-family: Theme.font-mono;
+            single-line: false;
+            wrap: word-wrap;
+            page-height: sv.visible-height;
+            selection-background-color: Theme.accent-a;
+            selection-foreground-color: Theme.text-on-accent;
+            key-pressed(event) => {
+                if (event.text == Key.Return
+                        && !event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta
+                        && self.cursor-position-byte-offset == self.anchor-position-byte-offset
+                        && TextLimits.line-count(self.text) >= 50) {
+                    return EventResult.accept;
+                }
+                return EventResult.reject;
+            }
+            edited => {
+                if (TextLimits.line-count(self.text) > 50) {
+                    self.text = TextLimits.clamp-lines(self.text, 50);
+                }
+            }
+            cursor-position-changed(cpos) => {
+                if (cpos.y + sv.content-y < 12px) {
+                    sv.content-y = min(0px, max(sv.visible-height - self.height, -cpos.y + 12px));
+                } else if (cpos.y + sv.content-y > sv.visible-height - 32px) {
+                    sv.content-y = min(0px, max(sv.visible-height - self.height, sv.visible-height - cpos.y - 32px));
+                }
+            }
+        }
+    }
+}
+
+export component GameEditor inherits Rectangle {
+    // Closed and playing its exit (common.slint Linger).
+    in property <bool> leaving: false;
+    property <bool> spice: GameEdit.kind == GameKind.spice;
+    property <bool> sega: GameEdit.kind == GameKind.segatools;
+    property <bool> steam: GameEdit.kind == GameKind.steam;
+    property <bool> generic: GameEdit.kind == GameKind.generic;
+    // The arcade kinds are offered where this build runs them, and on any
+    // game that already is one (a library brought over from Windows still opens).
+    property <bool> show-arcade-kinds: Platform.has-arcade || root.spice || root.sega;
+    property <int> kind-count: root.show-arcade-kinds ? 4 : 2;
+    // The TYPE picker lists the kinds in GameKind's order.
+    pure function kind-index(k: GameKind) -> int {
+        if (!root.show-arcade-kinds) { return k == GameKind.generic ? 1 : 0; }
+        return k == GameKind.segatools ? 1 : (k == GameKind.steam ? 2 : (k == GameKind.generic ? 3 : 0));
+    }
+    pure function kind-at(i: int) -> GameKind {
+        if (!root.show-arcade-kinds) { return i == 1 ? GameKind.generic : GameKind.steam; }
+        return i == 1 ? GameKind.segatools : (i == 2 ? GameKind.steam : (i == 3 ? GameKind.generic : GameKind.spice));
+    }
+    // "Pick installed…" opens the shared multi-select Steam import popup (dedup +
+    // multi-pick, wired in app.slint) rather than a per-game single picker.
+    callback pick-steam-bulk();
+    callback cancel();
+    property <bool> confirm-delete: false;
+    // Controller focus. Rust owns the slot order (ui_model/panel_nav.rs) and
+    // bumps Nav.game-editor-accept for accept, which runs here because the
+    // fields sit inside `if` blocks Rust can't reach.
+    property <GameEditorSlot> nav: Nav.game-editor;
+    property <int> accept-tick: Nav.game-editor-accept;
+    // Text fields inside `if` blocks focus themselves when this ticks (`fr`).
+    property <int> focus-req: 0;
+    changed accept-tick => { if (self.accept-tick > 0) { root.nav-activate(); } }
+    property <int> adjust-tick: Nav.game-editor-adjust;
+    changed adjust-tick => { if (self.adjust-tick > 0) { root.nav-adjust(Nav.adjust-dir); } }
+    // ←/→: step a select (stopping at its ends) or flip a toggle. Other
+    // controls have no value to change.
+    function nav-adjust(d: int) {
+        if (root.nav == GameEditorSlot.kind) { GameEdit.kind = root.kind-at(Math.clamp(root.kind-index(GameEdit.kind) + d, 0, root.kind-count - 1)); }
+        else if (root.nav == GameEditorSlot.server) {
+            if (root.spice && Servers.names-spice.length > 0) { GameEdit.server-index = Math.clamp(GameEdit.server-index + d, 0, Servers.names-spice.length - 1); }
+            if (root.sega && Servers.names-sega.length > 0) { GameEdit.server-index-sega = Math.clamp(GameEdit.server-index-sega + d, 0, Servers.names-sega.length - 1); }
+        }
+        else if (root.nav == GameEditorSlot.spice-binary) { GameEdit.exe-index = Math.clamp(GameEdit.exe-index + d, 0, 1); }
+        else if (root.nav == GameEditorSlot.autoupdate) { GameEdit.autoupdate = !GameEdit.autoupdate; }
+        else if (root.nav == GameEditorSlot.rotation) { GameEdit.rotation-index = Math.clamp(GameEdit.rotation-index + d, 0, 4); }
+        else if (root.nav == GameEditorSlot.touch-main) { GameEdit.touch-main = !GameEdit.touch-main; }
+    }
+    function nav-activate() {
+        if (root.nav == GameEditorSlot.kind) { GameEdit.kind = root.kind-at(Math.mod(root.kind-index(GameEdit.kind) + 1, root.kind-count)); }
+        else if (root.nav == GameEditorSlot.steam-appid || root.nav == GameEditorSlot.folder
+              || root.nav == GameEditorSlot.target || root.nav == GameEditorSlot.workdir
+              || root.nav == GameEditorSlot.track || root.nav == GameEditorSlot.args) {
+            root.focus-req += 1;
+        }
+        else if (root.nav == GameEditorSlot.steam-pick) { root.pick-steam-bulk(); }
+        else if (root.nav == GameEditorSlot.name) { nf.focus-input(); }
+        else if (root.nav == GameEditorSlot.folder-browse) { GameEdit.browse-folder(); }
+        else if (root.nav == GameEditorSlot.server) {
+            if (root.spice && Servers.names-spice.length > 0) { GameEdit.server-index = Math.mod(GameEdit.server-index + 1, Servers.names-spice.length); }
+            if (root.sega && Servers.names-sega.length > 0) { GameEdit.server-index-sega = Math.mod(GameEdit.server-index-sega + 1, Servers.names-sega.length); }
+        }
+        else if (root.nav == GameEditorSlot.spice-binary) { GameEdit.exe-index = Math.mod(GameEdit.exe-index + 1, 2); }
+        else if (root.nav == GameEditorSlot.autoupdate) { GameEdit.autoupdate = !GameEdit.autoupdate; }
+        else if (root.nav == GameEditorSlot.target-browse) { GameEdit.browse-target(); }
+        else if (root.nav == GameEditorSlot.workdir-browse) { GameEdit.browse-workdir(); }
+        else if (root.nav == GameEditorSlot.cover-choose) { GameEdit.choose-cover(); }
+        else if (root.nav == GameEditorSlot.cover-clear) { GameEdit.cover-path = ""; }
+        else if (root.nav == GameEditorSlot.banner-choose) { GameEdit.choose-banner(); }
+        else if (root.nav == GameEditorSlot.banner-clear) { GameEdit.banner-path = ""; }
+        else if (root.nav == GameEditorSlot.rotation) { GameEdit.rotation-index = Math.mod(GameEdit.rotation-index + 1, 5); }
+        else if (root.nav == GameEditorSlot.touch-main) { GameEdit.touch-main = !GameEdit.touch-main; }
+        else if (root.nav == GameEditorSlot.delete) { if (root.confirm-delete) { GameEdit.delete(); } else { root.confirm-delete = true; } }
+        else if (root.nav == GameEditorSlot.cancel) { root.cancel(); }
+        else if (root.nav == GameEditorSlot.save) { GameEdit.save(); }
+    }
+    DeferredFocus { do-focus => { nf.focus-input(); } }
+
+    dialog := ModalOverlay {
+        leaving: root.leaving;
+        card-width: 580px;
+        cancel => { root.cancel(); }
+
+        AccentHeader { modal: true; title: GameEdit.is-new ? "Add game" : "Edit — " + GameEdit.title; }
+        Rectangle { height: 18px; }
+
+        FieldLabel { text: "TYPE"; }
+        SegPick {
+            options: root.show-arcade-kinds ? ["spice2x", "segatools", "Steam", "Generic"] : ["Steam", "Generic"];
+            value: root.kind-index(GameEdit.kind);
+            nav-focused: root.nav == GameEditorSlot.kind;
+            picked(i) => { GameEdit.kind = root.kind-at(i); }
+        }
+        Rectangle { height: 14px; }
+
+        if root.steam : FieldLabel { text: "STEAM GAME"; }
+        if root.steam : HorizontalLayout {
+            spacing: 8px;
+            InputField {
+                property <int> fr: root.nav == GameEditorSlot.steam-appid ? root.focus-req : 0;
+                changed fr => { if (self.fr > 0) { self.focus-input(); } }
+                horizontal-stretch: 1; placeholder: "AppID (e.g. 2420510)"; mono: true; text <=> GameEdit.steam-appid; nav-focused: root.nav == GameEditorSlot.steam-appid; accepted => { GameEdit.save(); }
+            }
+            Btn { label: "Browse installed…"; kind: ButtonKind.subtle; nav-focused: root.nav == GameEditorSlot.steam-pick; clicked => { root.pick-steam-bulk(); } }
+        }
+        if root.steam : Rectangle { height: 14px; }
+
+        FieldLabel { text: "NAME"; }
+        nf := InputField { placeholder: "Game name"; text <=> GameEdit.name; nav-focused: root.nav == GameEditorSlot.name; accepted => { GameEdit.save(); } }
+        Rectangle { height: 14px; }
+
+        if root.spice : FieldLabel { text: "GAME FOLDER"; hint: "Folder containing the game and spice2x"; }
+        if root.sega : FieldLabel { text: "GAME FOLDER"; hint: "Folder containing segatools.ini and start script"; }
+        if root.spice || root.sega : InputWithBrowse {
+            property <int> fr: root.nav == GameEditorSlot.folder ? root.focus-req : 0;
+            changed fr => { if (self.fr > 0) { self.focus-input(); } }
+            placeholder: "C:\\Games\\…"; text <=> GameEdit.folder;
+            nav-focused-field: root.nav == GameEditorSlot.folder;
+            nav-focused-browse: root.nav == GameEditorSlot.folder-browse;
+            browse => { GameEdit.browse-folder(); }
+        }
+        if root.spice || root.sega : Rectangle { height: 14px; }
+
+        if root.spice || root.sega : FieldLabel { text: "SERVER"; }
+        if root.spice : CSelect {
+            options: Servers.names-spice;
+            current: GameEdit.server-index;
+            nav-focused: root.nav == GameEditorSlot.server;
+            selected(i) => { GameEdit.server-index = i; }
+        }
+        if root.sega : CSelect {
+            options: Servers.names-sega;
+            current: GameEdit.server-index-sega;
+            nav-focused: root.nav == GameEditorSlot.server;
+            selected(i) => { GameEdit.server-index-sega = i; }
+        }
+        if Platform.has-arcade && root.spice && Servers.names-spice.length == 0 : Rectangle { height: 4px; }
+        if Platform.has-arcade && root.spice && Servers.names-spice.length == 0 : Text {
+            text: "No spice2x servers yet. Add one in Settings.";
+            color: Theme.warning; font-size: Theme.font-small; wrap: word-wrap;
+        }
+        if Platform.has-arcade && root.sega && Servers.names-sega.length == 0 : Rectangle { height: 4px; }
+        if Platform.has-arcade && root.sega && Servers.names-sega.length == 0 : Text {
+            text: "No segatools servers yet. Add one in Settings.";
+            color: Theme.warning; font-size: Theme.font-small; wrap: word-wrap;
+        }
+        if root.spice || root.sega : Rectangle { height: 14px; }
+
+        if root.spice : FieldLabel { text: "SPICE BINARY"; }
+        if root.spice : CSelect {
+            options: ["spice64.exe", "spice.exe"];
+            current: GameEdit.exe-index;
+            nav-focused: root.nav == GameEditorSlot.spice-binary;
+            selected(i) => { GameEdit.exe-index = i; }
+        }
+        if root.spice : Rectangle { height: 12px; }
+        if root.spice : Check { label: "Auto-update spice2x in this folder"; checked: GameEdit.autoupdate; nav-focused: root.nav == GameEditorSlot.autoupdate; toggled(v) => { GameEdit.autoupdate = v; } }
+        if root.spice : Rectangle { height: 14px; }
+
+        if root.spice : FieldLabel { text: "LAUNCH PARAMETERS"; hint: "One per line (-url and -p are added automatically)"; }
+        if root.spice : MultiField {
+            property <int> fr: root.nav == GameEditorSlot.args ? root.focus-req : 0;
+            changed fr => { if (self.fr > 0) { self.focus-input(); } }
+            text <=> GameEdit.args;
+            nav-focused: root.nav == GameEditorSlot.args;
+        }
+        if root.spice : Rectangle { height: 14px; }
+
+        if root.generic : FieldLabel { text: "PROGRAM"; hint: Platform.program-hint; }
+        if root.generic : InputWithBrowse {
+            property <int> fr: root.nav == GameEditorSlot.target ? root.focus-req : 0;
+            changed fr => { if (self.fr > 0) { self.focus-input(); } }
+            placeholder: Platform.program-placeholder; text <=> GameEdit.target;
+            nav-focused-field: root.nav == GameEditorSlot.target;
+            nav-focused-browse: root.nav == GameEditorSlot.target-browse;
+            browse => { GameEdit.browse-target(); }
+        }
+        if root.generic : Rectangle { height: 14px; }
+        if root.generic : FieldLabel { text: "WORKING FOLDER"; hint: "Optional — defaults to program folder"; }
+        if root.generic : InputWithBrowse {
+            property <int> fr: root.nav == GameEditorSlot.workdir ? root.focus-req : 0;
+            changed fr => { if (self.fr > 0) { self.focus-input(); } }
+            placeholder: "(optional)"; text <=> GameEdit.workdir;
+            nav-focused-field: root.nav == GameEditorSlot.workdir;
+            nav-focused-browse: root.nav == GameEditorSlot.workdir-browse;
+            browse => { GameEdit.browse-workdir(); }
+        }
+        if root.generic : Rectangle { height: 14px; }
+
+        if root.sega : FieldLabel { text: "START SCRIPT"; hint: "Batch file (.bat) that starts the game"; }
+        if root.sega : InputWithBrowse {
+            property <int> fr: root.nav == GameEditorSlot.target ? root.focus-req : 0;
+            changed fr => { if (self.fr > 0) { self.focus-input(); } }
+            placeholder: "start.bat"; text <=> GameEdit.target;
+            nav-focused-field: root.nav == GameEditorSlot.target;
+            nav-focused-browse: root.nav == GameEditorSlot.target-browse;
+            browse => { GameEdit.browse-target(); }
+        }
+        if root.sega : Rectangle { height: 14px; }
+
+        if root.sega || root.steam : FieldLabel { text: "GAME PROCESS"; hint: "Used to track playtime and stop the game"; }
+        if root.sega || root.steam : InputField {
+            property <int> fr: root.nav == GameEditorSlot.track ? root.focus-req : 0;
+            changed fr => { if (self.fr > 0) { self.focus-input(); } }
+            placeholder: root.sega ? "e.g. chusanApp.exe" : Platform.process-placeholder; mono: true; text <=> GameEdit.track; nav-focused: root.nav == GameEditorSlot.track; accepted => { GameEdit.save(); }
+        }
+        if root.sega || root.steam : Rectangle { height: 14px; }
+
+        Rectangle { height: 1px; background: Theme.border; }
+        Rectangle { height: 14px; }
+
+        FieldLabel { text: "COVER ART"; hint: "Tile image (optional)"; }
+        ArtPreview { box-width: 56px; path <=> GameEdit.cover-path; img: GameEdit.cover-img; nav-focused-choose: root.nav == GameEditorSlot.cover-choose; nav-focused-clear: root.nav == GameEditorSlot.cover-clear; choose => { GameEdit.choose-cover(); } }
+        Rectangle { height: 14px; }
+
+        FieldLabel { text: "BANNER ART"; hint: "Background image (optional)"; }
+        ArtPreview { box-width: 100px; path <=> GameEdit.banner-path; img: GameEdit.banner-img; nav-focused-choose: root.nav == GameEditorSlot.banner-choose; nav-focused-clear: root.nav == GameEditorSlot.banner-clear; choose => { GameEdit.choose-banner(); } }
+        if Platform.has-rotation || Platform.has-subscreen : Rectangle { height: 14px; }
+        if Platform.has-rotation || Platform.has-subscreen : Rectangle { height: 1px; background: Theme.border; }
+        if Platform.has-rotation || Platform.has-subscreen : Rectangle { height: 14px; }
+
+        if Platform.has-rotation : FieldLabel { text: "SCREEN ROTATION"; hint: "Applied on launch, restored on exit"; }
+        if Platform.has-rotation : CSelect {
+            options: ["No change", "0° (Landscape)", "90° (Portrait)", "180° (Flipped landscape)", "270° (Flipped portrait)"];
+            current: GameEdit.rotation-index;
+            nav-focused: root.nav == GameEditorSlot.rotation;
+            selected(i) => { GameEdit.rotation-index = i; }
+        }
+        if Platform.has-rotation : Rectangle { height: 12px; }
+
+        if Platform.has-subscreen : Check { label: "Route touch to main screen while playing"; checked: GameEdit.touch-main; nav-focused: root.nav == GameEditorSlot.touch-main; toggled(v) => { GameEdit.touch-main = v; } }
+        if Platform.has-subscreen && (!Prefs.touch-routing || !Prefs.second-screen) : Text {
+            text: Prefs.touch-routing-available
+                ? "Requires \"Manage touchscreen routing\" in Settings → Second Screen."
+                : "Touchscreen routing isn't supported on this Windows version.";
+            color: Theme.text3; font-size: Theme.font-small; wrap: word-wrap;
+        }
+        if Platform.has-subscreen : Rectangle { height: 4px; }
+
+        if GameEdit.error != "" : Rectangle { height: 8px; }
+        if GameEdit.error != "" : ErrorText { text: GameEdit.error; }
+
+        Rectangle { height: 22px; }
+        ModalFooter {
+            is-new: GameEdit.is-new;
+            confirm-delete <=> root.confirm-delete;
+            nav-focused-delete: root.nav == GameEditorSlot.delete;
+            nav-focused-cancel: root.nav == GameEditorSlot.cancel;
+            nav-focused-save: root.nav == GameEditorSlot.save;
+            save => { GameEdit.save(); }
+            delete => { GameEdit.delete(); }
+            cancel => { root.cancel(); }
+        }
+    }
+}

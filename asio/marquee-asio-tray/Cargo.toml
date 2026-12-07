@@ -1,0 +1,48 @@
+[package]
+name = "marquee-asio-tray"
+version = "0.1.0"
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+edition.workspace = true
+rust-version = "1.88"
+description = "Tray app for the Marquee ASIO virtual driver: install and update, audio interface and loopback settings, and live output and loopback faders."
+build = "build.rs"
+
+[[bin]]
+name = "MarqueeAsio"
+path = "src/main.rs"
+
+[dependencies]
+marquee-asio-shared = { path = "../marquee-asio-shared" }
+marquee-asio-admin = { path = "../marquee-asio-admin" }
+# Only to read the driver's status file for the "last session" line.
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+# Pure Win32 — no Slint. This is a background-resident app, so it has no
+# business holding a GPU context and a windowing runtime open for two faders.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_Security",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+# Works out APP_VERSION, for this build script and the launcher's alike.
+marquee-build-version = { path = "../../build-version" }
+embed-manifest = "1"
+winresource = "0.1"

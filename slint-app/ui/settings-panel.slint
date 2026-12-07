@@ -1,0 +1,474 @@
+import { Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { ButtonKind, PrefToggle, SettingsSlot } from "types.slint";
+import { Prefs, Audio, Kiosk, Servers, Nav, Sounds, Platform, About } from "stores.slint";
+import { VolumeSlider, ProgressBar } from "widgets.slint";
+import { ErrorText, Check, CSelect, InputField, Btn } from "forms.slint";
+import { PanelShell } from "common.slint";
+import { SectionLabel, CollapsibleSection, SettingRow } from "panel-shared.slint";
+
+export component SettingsPanel inherits Rectangle {
+    in property <bool> panel-open: true;
+    // Controller/keyboard focus. Rust owns the slot order and most accepts
+    // (ui_model/panel_nav.rs); this panel draws the ring, keeps the focused
+    // control in view, and handles the PIN slots, whose draft lives here.
+    property <SettingsSlot> nav: Nav.settings;
+    changed nav => {
+        // The server rows and Add server live in the collapsible body: open it
+        // so the focus lands on something visible.
+        if (root.nav == SettingsSlot.server || root.nav == SettingsSlot.add-server) {
+            root.servers-expanded = true;
+        }
+    }
+    // Whatever decides which controls are shown (see SettingsLayout in
+    // panel_nav.rs): when it changes, Rust moves the focus off a control
+    // that has gone.
+    property <int> layout-key: Servers.names.length * 100000 + Prefs.monitor-options.length * 1000
+        + (Prefs.attract ? 1 : 0) + (Prefs.second-screen ? 2 : 0) + (Audio.available ? 4 : 0)
+        + (Audio.reg-action != "" ? 8 : 0) + (Audio.registered ? 16 : 0)
+        + (Audio.mirror-index > 0 ? 32 : 0) + (Kiosk.has-pin ? 64 : 0) + (Sounds.enabled ? 128 : 0)
+        + (Prefs.touch-routing-available ? 256 : 0);
+    changed layout-key => { Nav.settings-layout-changed(); }
+    // A select's controller-picked value that accept will apply (Nav.settings-pending).
+    pure function shown(slot: SettingsSlot, applied: int) -> int {
+        return root.nav == slot && Nav.settings-pending >= 0 ? Nav.settings-pending : applied;
+    }
+    pure function pending(slot: SettingsSlot) -> bool {
+        return root.nav == slot && Nav.settings-pending >= 0;
+    }
+    property <int> nav-accept: Nav.settings-accept;
+    changed nav-accept => {
+        if (root.nav == SettingsSlot.pin-current) { root.focus-current += 1; }
+        else if (root.nav == SettingsSlot.pin-field) { pin-input.focus-input(); }
+        else if (root.nav == SettingsSlot.pin-set) { root.submit-pin(); }
+        else if (root.nav == SettingsSlot.pin-remove) { root.remove-pin(); }
+    }
+    // The new PIN, and (once one is set) the current one, which changing or
+    // removing it asks for. Both are cleared after every attempt.
+    property <string> pin-field;
+    property <string> pin-current;
+    // Bumped to focus the current-PIN field, which only exists once a PIN is set.
+    property <int> focus-current;
+    function submit-pin() {
+        Kiosk.set-pin(root.pin-current, root.pin-field);
+        root.pin-field = "";
+        root.pin-current = "";
+    }
+    function remove-pin() {
+        Kiosk.remove-pin(root.pin-current);
+        root.pin-field = "";
+        root.pin-current = "";
+    }
+    // Called as the panel opens: start at the top, and don't show a PIN
+    // someone typed last time but never submitted.
+    public function reset() {
+        root.pin-field = "";
+        root.pin-current = "";
+        shell.scroll-to(0);
+    }
+    // Server list UI state (not persisted). The addresses are masked until the
+    // eye is toggled, and the whole list collapses like an HTML <summary>
+    // (collapsed by default, matching the Controls sections).
+    property <bool> reveal-servers: false;
+    property <bool> servers-expanded: false;
+    callback close();
+    shell := PanelShell {
+        title: "Settings";
+        close => { root.close(); }
+        footer-links: ["Open log", "Config folder", "Reload"];
+        footer-focus: root.nav == SettingsSlot.open-log ? 0
+            : root.nav == SettingsSlot.open-config ? 1
+            : root.nav == SettingsSlot.reload ? 2 : -1;
+        footer-link(i) => {
+            if (i == 0) { Prefs.open-log(); }
+            else if (i == 1) { Prefs.open-config(); }
+            else { Prefs.reload(); }
+        }
+
+        VerticalLayout {
+            vertical-stretch: 0;
+            alignment: start;
+            spacing: 12px;
+            SectionLabel { text: "GENERAL"; }
+            SettingRow {
+                label: "Theme";
+                CSelect {
+                    width: Theme.control-w;
+                    options: Prefs.theme-names;
+                    current: Prefs.theme-index;
+                    nav-focused: root.nav == SettingsSlot.theme;
+                    selected(i) => { Prefs.theme-selected(i); }
+                }
+            }
+            SettingRow {
+                label: "Sort games";
+                CSelect {
+                    width: Theme.control-w;
+                    options: Prefs.sort-names;
+                    current: Prefs.sort-index;
+                    nav-focused: root.nav == SettingsSlot.sort;
+                    selected(i) => { Prefs.sort-selected(i); }
+                }
+            }
+            SettingRow {
+                label: "Interface scale";
+                CSelect {
+                    width: Theme.control-w;
+                    options: Prefs.zoom-names;
+                    current: root.shown(SettingsSlot.zoom, Prefs.zoom-index);
+                    pending: root.pending(SettingsSlot.zoom);
+                    nav-focused: root.nav == SettingsSlot.zoom;
+                    selected(i) => { Prefs.zoom-selected(i); }
+                }
+            }
+            Check { label: "Fullscreen"; checked: Prefs.fullscreen; nav-focused: root.nav == SettingsSlot.fullscreen; toggled(v) => { Prefs.toggled(PrefToggle.fullscreen, v); } }
+            Check { label: "Attract mode"; hint: "Cycle through games when idle"; checked: Prefs.attract; nav-focused: root.nav == SettingsSlot.attract; toggled(v) => { Prefs.toggled(PrefToggle.attract, v); } }
+            if Prefs.attract : HorizontalLayout {
+                padding-left: 28px;
+                Check { label: "Shuffle order"; checked: Prefs.attract-shuffle; nav-focused: root.nav == SettingsSlot.attract-shuffle; toggled(v) => { Prefs.toggled(PrefToggle.attract-shuffle, v); } }
+            }
+            Check { label: Platform.autostart-label; checked: Prefs.autostart; nav-focused: root.nav == SettingsSlot.autostart; toggled(v) => { Prefs.toggled(PrefToggle.autostart, v); } }
+            Check { label: "Auto-relaunch crashed games"; hint: "Retry up to 3 times after a crash"; checked: Prefs.relaunch-crash; nav-focused: root.nav == SettingsSlot.relaunch-crash; toggled(v) => { Prefs.toggled(PrefToggle.relaunch-crash, v); } }
+        }
+
+        if Platform.has-subscreen : VerticalLayout {
+            vertical-stretch: 0;
+            alignment: start;
+            spacing: 10px;
+            SectionLabel { text: "SECOND SCREEN"; }
+            Check { label: "Enable second screen"; hint: "Show Quick Launch on a secondary display"; checked: Prefs.second-screen; nav-focused: root.nav == SettingsSlot.second-screen; toggled(v) => { Prefs.toggled(PrefToggle.second-screen, v); } }
+            if Prefs.second-screen : HorizontalLayout {
+                padding-left: 28px;
+                Check { label: "Show without touchscreen"; checked: Prefs.second-screen-no-touch; nav-focused: root.nav == SettingsSlot.second-screen-no-touch; toggled(v) => { Prefs.toggled(PrefToggle.second-screen-no-touch, v); } }
+            }
+            if Prefs.second-screen && Prefs.monitor-options.length > 1 : SettingRow {
+                label: "Monitor";
+                CSelect {
+                    width: Theme.control-w;
+                    options: Prefs.monitor-options;
+                    current: Prefs.monitor-index;
+                    nav-focused: root.nav == SettingsSlot.monitor;
+                    selected(i) => { Prefs.monitor-selected(i); }
+                }
+            }
+            if Prefs.second-screen && Prefs.touch-routing-available : HorizontalLayout {
+                padding-left: 28px;
+                Check {
+                    label: "Manage touchscreen routing";
+                    hint: "Second screen in launcher, main screen in supported games";
+                    checked: Prefs.touch-routing;
+                    nav-focused: root.nav == SettingsSlot.touch-routing;
+                    toggled(v) => { Prefs.toggled(PrefToggle.touch-routing, v); }
+                }
+            }
+            if Prefs.second-screen && !Prefs.touch-routing-available : Text {
+                text: "Touchscreen routing isn't supported on this Windows version.";
+                color: Theme.text3; font-size: Theme.font-small; wrap: word-wrap;
+            }
+        }
+
+        // Flat layout (no nested VerticalLayouts) so wrapping text reports its
+        // height correctly and the section doesn't bleed into the next one.
+        if Platform.has-sounds || Platform.has-asio : VerticalLayout {
+            vertical-stretch: 0;
+            alignment: start;
+            spacing: 8px;
+            SectionLabel { text: "AUDIO"; }
+            if Platform.has-sounds : Check { label: "Interface sounds"; hint: "Subtle cues for navigation and menus"; checked: Sounds.enabled; nav-focused: root.nav == SettingsSlot.ui-sounds; toggled(v) => { Sounds.toggled(v); } }
+            if Platform.has-sounds && Sounds.enabled : SettingRow {
+                label: "Sound volume";
+                CSelect {
+                    width: Theme.control-w;
+                    options: Sounds.level-names;
+                    current: Sounds.level-index;
+                    nav-focused: root.nav == SettingsSlot.ui-sound-level;
+                    selected(i) => { Sounds.level-selected(i); }
+                }
+            }
+            if Platform.has-sounds && Platform.has-asio : Rectangle { height: 4px; }
+            if Platform.has-asio : Text { text: "MARQUEE ASIO"; color: Theme.text3; font-size: Theme.font-micro; font-weight: 700; letter-spacing: 1.5px; }
+            if Platform.has-asio && !Audio.available : Text {
+                text: "Driver not included in this build.";
+                color: Theme.text3; font-size: Theme.font-small; wrap: word-wrap;
+            }
+            if Platform.has-asio && Audio.available : HorizontalLayout {
+                spacing: 10px;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    Text { text: Audio.reg-status; color: Theme.text2; font-size: Theme.font-body; wrap: word-wrap; }
+                }
+                if Audio.reg-action != "" : VerticalLayout {
+                    alignment: center;
+                    Btn {
+                        label: Audio.reg-busy ? "Working…" : Audio.reg-action;
+                        kind: ButtonKind.subtle;
+                        enabled: !Audio.reg-busy;
+                        nav-focused: root.nav == SettingsSlot.audio-install;
+                        clicked => { if (!Audio.reg-busy) { Audio.install(); } }
+                    }
+                }
+                // Quiet on purpose: removing the driver is the rare action,
+                // and a red button read as the thing to press when all is well.
+                if Audio.registered : VerticalLayout {
+                    alignment: center;
+                    Btn {
+                        label: "Uninstall";
+                        kind: ButtonKind.subtle;
+                        enabled: !Audio.reg-busy;
+                        nav-focused: root.nav == SettingsSlot.audio-uninstall;
+                        clicked => { if (!Audio.reg-busy) { Audio.uninstall(); } }
+                    }
+                }
+            }
+            // --- Output: the downstream ASIO driver we pass through to ---
+            if Platform.has-asio && Audio.available && Audio.registered : SettingRow {
+                label: "Audio interface";
+                CSelect {
+                    width: Theme.control-w;
+                    options: Audio.driver-options;
+                    current: root.shown(SettingsSlot.audio-driver, Audio.driver-index);
+                    pending: root.pending(SettingsSlot.audio-driver);
+                    nav-focused: root.nav == SettingsSlot.audio-driver;
+                    selected(i) => { Audio.driver-selected(i); }
+                }
+            }
+            if Platform.has-asio && Audio.available && Audio.registered && Audio.driver-options.length == 0 : Text {
+                text: "No ASIO drivers found. Install your audio interface's driver first.";
+                color: Theme.text3; font-size: Theme.font-caption; wrap: word-wrap;
+            }
+            // Buffer size overrides the downstream driver's preferred size
+            // (clamped to what it actually supports — see align_buffer_size).
+            if Platform.has-asio && Audio.available && Audio.registered : SettingRow {
+                label: "Buffer size";
+                CSelect {
+                    width: Theme.control-w;
+                    options: Audio.buffer-options;
+                    current: root.shown(SettingsSlot.audio-buffer, Audio.buffer-index);
+                    pending: root.pending(SettingsSlot.audio-buffer);
+                    nav-focused: root.nav == SettingsSlot.audio-buffer;
+                    selected(i) => { Audio.buffer-selected(i); }
+                }
+            }
+            // --- Loopback: render a copy to a virtual input for capture/streaming ---
+            if Platform.has-asio && Audio.available && Audio.registered : SettingRow {
+                label: "Loopback to";
+                CSelect {
+                    width: Theme.control-w;
+                    options: Audio.mirror-options;
+                    current: root.shown(SettingsSlot.audio-mirror, Audio.mirror-index);
+                    pending: root.pending(SettingsSlot.audio-mirror);
+                    nav-focused: root.nav == SettingsSlot.audio-mirror;
+                    selected(i) => { Audio.mirror-selected(i); }
+                }
+            }
+            // Levels take effect immediately in a running game and are also the
+            // starting point for the next launch. Mirrored on the marquee screen
+            // so they're reachable on a cabinet without a keyboard.
+            if Platform.has-asio && Audio.available && Audio.registered : VolumeSlider {
+                label: "Output volume";
+                value: Audio.output-volume;
+                nav-focused: root.nav == SettingsSlot.output-volume;
+                grabbed: root.nav == SettingsSlot.output-volume && Nav.settings-grab;
+                maximum: 200;
+                mark: 100;
+                snap-width: 7px;
+                changed(v) => { Audio.output-volume-changed(v); }
+            }
+            if Platform.has-asio && Audio.available && Audio.registered : VolumeSlider {
+                label: "Loopback volume";
+                value: Audio.loopback-volume;
+                nav-focused: root.nav == SettingsSlot.loopback-volume;
+                grabbed: root.nav == SettingsSlot.loopback-volume && Nav.settings-grab;
+                maximum: 200;
+                mark: 100;
+                snap-width: 7px;
+                enabled: Audio.mirror-index > 0;
+                changed(v) => { Audio.loopback-volume-changed(v); }
+            }
+            // Registering only publishes the driver — each game still has to be
+            // pointed at it, so keep that reminder in the section.
+            if Platform.has-asio && Audio.available && Audio.registered : Text {
+                text: "Add -iidxasio \"Marquee ASIO\" or -sdvxasio \"Marquee ASIO\" to a game's launch parameters to use this driver.";
+                color: Theme.text3; font-size: Theme.font-caption; wrap: word-wrap;
+            }
+            if Platform.has-asio && Audio.available && Audio.registered && Audio.last-session != "" : Text {
+                text: "Last session: " + Audio.last-session;
+                color: Theme.text3; font-size: Theme.font-caption; wrap: word-wrap;
+            }
+        }
+
+        // Same collapsible as the Controls sections: whole-header click toggles,
+        // the eye reveals the masked addresses, refresh re-checks health.
+        if Platform.has-arcade : CollapsibleSection {
+            title: Servers.names.length > 0 ? "SERVERS (\{Servers.names.length})" : "SERVERS";
+            expanded <=> root.servers-expanded;
+            actions: Servers.names.length > 0 ? [
+                { icon: root.reveal-servers ? Icons.eye : Icons.eye-off, active: root.reveal-servers, nav-focused: false },
+                { icon: Icons.sync, active: false, nav-focused: root.nav == SettingsSlot.refresh },
+            ] : [];
+            action(i) => {
+                if (i == 0) {
+                    root.reveal-servers = !root.reveal-servers;
+                } else {
+                    Servers.check();
+                }
+            }
+
+            if Servers.names.length == 0 : Text {
+                text: "No servers yet. Add one to link online arcade games.";
+                color: Theme.text3; font-size: Theme.font-small; wrap: word-wrap;
+            }
+            for name[i] in Servers.names : Rectangle {
+                border-radius: Theme.radius-md;
+                border-width: 1px;
+                border-color: Theme.border;
+                background: Theme.field;
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 8px;
+                    padding-top: 8px;
+                    padding-bottom: 8px;
+                    spacing: 8px;
+                    VerticalLayout {
+                        alignment: center;
+                        health-dot := Rectangle {
+                            width: 8px;
+                            height: 8px;
+                            border-radius: Theme.radius-sm;
+                            property <bool> checking: Servers.health[i] == 0;
+                            property <bool> on: false;
+                            Timer {
+                                interval: 700ms;
+                                running: checking && root.servers-expanded && root.panel-open;
+                                triggered => { parent.on = !parent.on; }
+                            }
+                            background: Servers.health[i] == 1 ? Theme.ok
+                                : Servers.health[i] == 2 ? Theme.bad
+                                : checking ? Theme.accent-a
+                                : Theme.text3.with-alpha(0.35);
+                            opacity: checking ? (on ? 1.0 : 0.35) : 1.0;
+                            animate background, opacity { duration: Theme.dur-med; easing: ease-out; }
+                        }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        spacing: 2px;
+                        Text { text: name; color: Theme.text1; font-size: Theme.font-body; font-weight: 600; overflow: elide; }
+                        // Address masked until the eye is toggled on.
+                        Text {
+                            text: Servers.kinds[i] + " · " + (root.reveal-servers ? Servers.urls[i] : "••••••••");
+                            color: Theme.text3; font-size: Theme.font-caption; font-family: Theme.font-mono; overflow: elide;
+                        }
+                    }
+                    VerticalLayout { alignment: center; Btn { label: "Edit"; kind: ButtonKind.subtle; nav-focused: root.nav == SettingsSlot.server && Nav.settings-row == i; clicked => { Servers.edit(i); } } }
+                }
+            }
+            Btn { label: "Add server"; kind: ButtonKind.subtle; nav-focused: root.nav == SettingsSlot.add-server; clicked => { Servers.add(); } }
+        }
+
+        if Platform.has-arcade : VerticalLayout {
+            vertical-stretch: 0;
+            alignment: start;
+            spacing: 8px;
+            SectionLabel { text: "SPICE2X"; }
+            HorizontalLayout {
+                spacing: 10px;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    Text { text: "Version: " + (Prefs.spice-version == "" ? "Not downloaded" : Prefs.spice-version); color: Theme.text2; font-size: Theme.font-body; overflow: elide; }
+                }
+                Btn {
+                    label: Prefs.spice-updating ? "Updating… \{Math.round(Prefs.spice-progress)}%" : "Update now";
+                    kind: ButtonKind.subtle;
+                    enabled: !Prefs.spice-updating;
+                    nav-focused: root.nav == SettingsSlot.update-spice;
+                    clicked => { if (!Prefs.spice-updating) { Prefs.update-spice(); } }
+                }
+            }
+            if Prefs.spice-updating : ProgressBar { value: Prefs.spice-progress / 100; thickness: 5px; }
+            Check { label: "Check for updates before launch"; checked: Prefs.update-before; nav-focused: root.nav == SettingsSlot.update-before; toggled(v) => { Prefs.toggled(PrefToggle.update-before, v); } }
+            Check { label: "Include pre-releases"; checked: Prefs.include-pre; nav-focused: root.nav == SettingsSlot.include-pre; toggled(v) => { Prefs.toggled(PrefToggle.include-pre, v); } }
+        }
+
+        VerticalLayout {
+            vertical-stretch: 0;
+            alignment: start;
+            spacing: 10px;
+            SectionLabel { text: "KIOSK"; }
+            Text {
+                text: Kiosk.has-pin
+                    ? "PIN active — locks settings, game editing, and exiting."
+                    : "Set a PIN to lock settings, game editing, and exiting.";
+                color: Theme.text3; font-size: Theme.font-small; wrap: word-wrap;
+            }
+            // Changing or removing a PIN asks for the current one.
+            if Kiosk.has-pin : InputField {
+                property <int> focus-tick: root.focus-current;
+                changed focus-tick => { self.focus-input(); }
+                nav-focused: root.nav == SettingsSlot.pin-current;
+                placeholder: "Current PIN";
+                mono: true;
+                password: true;
+                max-length: 6;
+                text <=> root.pin-current;
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                pin-input := InputField {
+                    horizontal-stretch: 1;
+                    nav-focused: root.nav == SettingsSlot.pin-field;
+                    placeholder: Kiosk.has-pin ? "New PIN" : "4–6 digit PIN";
+                    mono: true;
+                    password: true;
+                    max-length: 6;
+                    text <=> root.pin-field;
+                }
+                if !Kiosk.has-pin : Btn { label: "Set PIN"; kind: ButtonKind.subtle; nav-focused: root.nav == SettingsSlot.pin-set; clicked => { root.submit-pin(); } }
+                if Kiosk.has-pin : Btn { label: "Change"; kind: ButtonKind.subtle; nav-focused: root.nav == SettingsSlot.pin-set; clicked => { root.submit-pin(); } }
+                if Kiosk.has-pin : Btn { label: "Remove"; kind: ButtonKind.danger; nav-focused: root.nav == SettingsSlot.pin-remove; clicked => { root.remove-pin(); } }
+            }
+            if Kiosk.settings-error != "" : ErrorText { text: Kiosk.settings-error; }
+            if Kiosk.has-pin : SettingRow {
+                label: "Stay unlocked";
+                CSelect {
+                    width: Theme.control-w;
+                    options: Kiosk.unlock-options;
+                    current: Kiosk.unlock-index;
+                    nav-focused: root.nav == SettingsSlot.unlock;
+                    selected(i) => { Kiosk.unlock-selected(i); }
+                }
+            }
+            Text {
+                text: "Forgot PIN? Delete kiosk_pin in settings.json.";
+                color: Theme.text3; font-size: Theme.font-caption; wrap: word-wrap;
+            }
+        }
+
+        // Read-only, so it takes no controller focus slot. The GPL asks that
+        // every copy say it is free software and where its source is.
+        VerticalLayout {
+            alignment: start;
+            spacing: 6px;
+            SectionLabel { text: "ABOUT"; }
+            Text {
+                text: "Marquee Launcher " + About.version;
+                color: Theme.text1; font-size: Theme.font-body; font-weight: 600;
+            }
+            Text {
+                text: "Copyright © 2026 Offbeat. Source licensed under GPL-3.0-or-later; binary distributed under GPL-3.0 with Slint, with no warranty.";
+                color: Theme.text2; font-size: Theme.font-small; wrap: word-wrap;
+            }
+            Text {
+                text: "Source: " + About.source;
+                color: Theme.text2; font-size: Theme.font-small; wrap: word-wrap;
+            }
+            Text {
+                text: "Third-party licenses are listed in THIRD-PARTY-NOTICES.txt.";
+                color: Theme.text3; font-size: Theme.font-caption; wrap: word-wrap;
+            }
+        }
+    }
+}

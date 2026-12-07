@@ -1,0 +1,483 @@
+import { Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { ButtonKind, BindRow, LiveDevice, PadProfile, ControlsSlot } from "types.slint";
+import { Controls, Nav } from "stores.slint";
+import { Icon, FocusRing } from "widgets.slint";
+import { Check, InputField, Btn } from "forms.slint";
+import { PanelShell } from "common.slint";
+import { SectionLabel, CollapsibleSection } from "panel-shared.slint";
+
+export component BindRowView inherits Rectangle {
+    in property <BindRow> entry;
+    in property <bool> capturing;
+    in property <string> capture-hint: "Press a key…";
+    // The controller focus is on the bind (accept captures) or its clear button.
+    in property <bool> nav-bind: false;
+    in property <bool> nav-clear: false;
+    callback capture();
+    callback clear();
+    height: 34px;
+    HorizontalLayout {
+        spacing: 10px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            Text { text: root.entry.label; color: Theme.text2; font-size: Theme.font-body; overflow: elide; }
+        }
+        VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+            Rectangle {
+                min-width: 78px;
+                height: 28px;
+                border-radius: Theme.radius-sm;
+                border-width: 1px;
+                border-color: (root.capturing || ca.has-hover) ? Theme.accent-a : Theme.border;
+                background: Theme.surface2.with-alpha(0.6);
+                drop-shadow-blur: root.capturing ? 10px : 0px;
+                drop-shadow-color: Theme.accent-a.with-alpha(root.capturing ? 0.4 : 0.0);
+                ca := TouchArea { clicked => { root.capture(); } }
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    alignment: center;
+                    VerticalLayout {
+                        alignment: center;
+                        Text {
+                            text: root.capturing ? root.capture-hint : root.entry.pretty;
+                            color: root.capturing ? Theme.accent-a
+                                 : (root.entry.bound ? Theme.text1 : Theme.text3);
+                            font-size: Theme.font-small;
+                            font-weight: root.capturing ? 700 : 500;
+                        }
+                    }
+                }
+                FocusRing { shown: root.nav-bind; radius: Theme.radius-sm; }
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+            Rectangle {
+                width: 28px;
+                height: 28px;
+                border-radius: Theme.radius-sm;
+                border-width: 1px;
+                border-color: cla.has-hover ? Theme.accent-a : Theme.border;
+                opacity: (root.entry.bound || root.capturing) ? 1.0 : 0.35;
+                cla := TouchArea { clicked => { root.clear(); } }
+                Icon {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    size: 11px;
+                    data: Icons.close;
+                    tint: (cla.has-hover || root.nav-clear) ? Theme.text1 : Theme.text3;
+                }
+                FocusRing { shown: root.nav-clear; radius: Theme.radius-sm; }
+            }
+        }
+    }
+}
+
+export component LiveDeviceView inherits Rectangle {
+    in property <LiveDevice> dev;
+    border-radius: Theme.radius-md;
+    border-width: 1px;
+    border-color: Theme.border;
+    background: Theme.field;
+    VerticalLayout {
+        padding: 10px;
+        spacing: 7px;
+        Text {
+            text: root.dev.added ? root.dev.name + "  ·  added" : root.dev.name;
+            color: Theme.text2;
+            font-size: Theme.font-small;
+            overflow: elide;
+        }
+        Flickable {
+            height: 22px;
+            content-width: max(self.width, root.dev.buttons.length * 24px);
+            content-height: 22px;
+            for b[i] in root.dev.buttons: Rectangle {
+                x: i * 24px;
+                width: 20px;
+                height: 20px;
+                y: 1px;
+                border-radius: Theme.radius-xs;
+                border-width: 1px;
+                border-color: b ? Theme.accent-a : Theme.border;
+                background: b ? Theme.accent-a : Theme.surface2;
+                Text {
+                    width: 100%;
+                    height: 100%;
+                    text: i;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    font-size: Theme.font-micro;
+                    color: b ? Theme.text-on-accent : Theme.text3;
+                }
+            }
+        }
+        for ax[i] in root.dev.axes: HorizontalLayout {
+            spacing: 8px;
+            height: 14px;
+            VerticalLayout {
+                horizontal-stretch: 0;
+                alignment: center;
+                Text { text: "a" + i; width: 20px; color: Theme.text3; font-size: Theme.font-micro; font-family: Theme.font-mono; }
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                Rectangle {
+                    height: 6px;
+                    border-radius: Theme.radius-xs;
+                    background: Theme.surface2;
+                    Rectangle {
+                        width: 9px;
+                        height: 9px;
+                        border-radius: Theme.radius-xs;
+                        background: Theme.accent-a;
+                        x: ((ax + 1) / 2) * (parent.width - self.width);
+                        y: (parent.height - self.height) / 2;
+                    }
+                }
+            }
+            VerticalLayout {
+                horizontal-stretch: 0;
+                alignment: center;
+                Text { text: "\{Math.round(ax * 100) / 100}"; width: 40px; horizontal-alignment: right; color: Theme.text3; font-size: Theme.font-micro; font-family: Theme.font-mono; }
+            }
+        }
+    }
+}
+
+component BindSection {
+    in property <string> title;
+    in property <[BindRow]> rows;
+    in property <string> capturing-action;
+    in property <string> capture-hint: "Press a key…";
+    // The row whose bind, or clear button, has the controller focus ("" none).
+    in property <string> nav-bind-action;
+    in property <string> nav-clear-action;
+    callback capture(string);
+    callback clear(string);
+    VerticalLayout {
+        Text { text: root.title; color: Theme.text3; font-size: Theme.font-micro; font-weight: 700; letter-spacing: 1.5px; }
+        for r in root.rows: BindRowView {
+            entry: r;
+            capturing: root.capturing-action == r.action;
+            capture-hint: root.capture-hint;
+            nav-bind: root.nav-bind-action != "" && root.nav-bind-action == r.action;
+            nav-clear: root.nav-clear-action != "" && root.nav-clear-action == r.action;
+            capture => { root.capture(r.action); }
+            clear => { root.clear(r.action); }
+        }
+    }
+}
+
+export component ControllerCard inherits Rectangle {
+    in property <PadProfile> profile;
+    in property <bool> connected;
+    in property <string> capturing-action;
+    callback capture(string);
+    callback clear(string);
+    callback set-relative(bool);
+    callback remove();
+    callback rename(string);
+    callback rename-done();
+    in property <bool> expanded: true;
+    callback toggle();
+    in property <int> rename-dismiss: 0;
+    // Its place in Controls.pad-profiles, which Nav.controls-pad names.
+    in property <int> index: -1;
+    property <ControlsSlot> nav-slot: Nav.controls-pad == root.index ? Nav.controls : ControlsSlot.none;
+    property <bool> nav-armed: root.nav-slot == ControlsSlot.pad-remove && Nav.controls-armed;
+    property <string> nav-bind: root.nav-slot == ControlsSlot.pad-bind ? Nav.controls-action : "";
+    property <string> nav-clear: root.nav-slot == ControlsSlot.pad-clear ? Nav.controls-action : "";
+    property <bool> editing: false;
+    property <string> display-name: root.profile.name;
+    function toggle-rename() {
+        if (root.editing) {
+            root.rename(root.display-name);
+            root.rename-done();
+            root.editing = false;
+        } else {
+            root.editing = true;
+        }
+    }
+    // Accept on the rename button from a controller (panel_nav.rs).
+    property <int> nav-accept: Nav.controls-accept;
+    changed nav-accept => {
+        if (root.nav-slot == ControlsSlot.pad-rename) { root.toggle-rename(); }
+    }
+    changed rename-dismiss => {
+        if (root.editing) {
+            root.rename(root.display-name);
+            root.rename-done();
+            root.editing = false;
+        }
+    }
+    // Flat, like the collapsible section headers — no card frame.
+    changed expanded => {
+        if (!self.expanded && root.editing) {
+            root.rename(root.display-name);
+            root.rename-done();
+            root.editing = false;
+        }
+    }
+
+    VerticalLayout {
+        Rectangle {
+            height: 34px;
+            border-radius: Theme.radius-md;
+            background: hta.has-hover ? Theme.surface2.with-alpha(0.35) : transparent;
+            hta := TouchArea { clicked => { root.toggle(); } }
+            HorizontalLayout {
+                spacing: 9px;
+                // The accent bar doubles as the connection light: lit while the
+                // controller is plugged in, dim when it isn't.
+                VerticalLayout {
+                    horizontal-stretch: 0;
+                    alignment: center;
+                    Rectangle {
+                        width: 3px;
+                        height: 22px;
+                        border-radius: Theme.radius-xs;
+                        background: root.connected ? Theme.accent-grad : Theme.text3.with-alpha(0.3);
+                    }
+                }
+                if !root.editing : VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    Text {
+                        text: root.display-name != "" ? root.display-name : "Controller";
+                        color: root.display-name != "" ? Theme.text1 : Theme.text3;
+                        font-size: Theme.font-body-lg;
+                        font-weight: 700;
+                        overflow: elide;
+                    }
+                }
+                if root.editing : VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    name-field := InputField {
+                        placeholder: "Controller name";
+                        init => { self.text = root.display-name; self.focus-input(); }
+                        edited => { root.display-name = self.text; }
+                        accepted => {
+                            root.rename(root.display-name);
+                            root.rename-done();
+                            root.editing = false;
+                        }
+                        focus-lost => {
+                            if (root.editing) {
+                                root.rename(root.display-name);
+                                root.rename-done();
+                                root.editing = false;
+                            }
+                        }
+                    }
+                }
+                VerticalLayout {
+                    horizontal-stretch: 0;
+                    alignment: center;
+                    Rectangle {
+                        width: 28px;
+                        height: 24px;
+                        border-radius: Theme.radius-md;
+                        border-width: (root.editing || pa.has-hover) ? 1px : 0px;
+                        border-color: Theme.accent-a;
+                        background: (root.editing || pa.has-hover) ? Theme.surface2 : transparent;
+                        pa := TouchArea { clicked => { root.toggle-rename(); } }
+                        Icon {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            size: 14px;
+                            data: Icons.edit;
+                            tint: (root.editing || pa.has-hover || root.nav-slot == ControlsSlot.pad-rename) ? Theme.text1 : Theme.text3;
+                        }
+                        FocusRing { shown: root.nav-slot == ControlsSlot.pad-rename; radius: Theme.radius-md; outset: 2px; }
+                    }
+                }
+                VerticalLayout {
+                    horizontal-stretch: 0;
+                    alignment: center;
+                    Rectangle {
+                        width: 28px;
+                        height: 24px;
+                        border-radius: Theme.radius-md;
+                        // Armed by a first press from a controller: the next removes.
+                        border-width: (ra.has-hover || root.nav-armed) ? 1px : 0px;
+                        border-color: Theme.danger;
+                        background: root.nav-armed ? Theme.danger.with-alpha(0.35)
+                            : ra.has-hover ? Theme.danger.with-alpha(0.15) : transparent;
+                        ra := TouchArea { clicked => { root.remove(); } }
+                        Icon {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            size: 13px;
+                            data: Icons.close;
+                            tint: (ra.has-hover || root.nav-armed) ? Theme.danger
+                                : root.nav-slot == ControlsSlot.pad-remove ? Theme.text1 : Theme.text3;
+                        }
+                        FocusRing { shown: root.nav-slot == ControlsSlot.pad-remove; radius: Theme.radius-md; outset: 2px; }
+                    }
+                }
+                VerticalLayout {
+                    horizontal-stretch: 0;
+                    alignment: center;
+                    Icon {
+                        data: root.expanded ? Icons.chevron-down : Icons.chevron-right;
+                        size: 15px;
+                        tint: (hta.has-hover || root.nav-slot == ControlsSlot.pad-header) ? Theme.text1 : Theme.text3;
+                    }
+                }
+            }
+            FocusRing { shown: root.nav-slot == ControlsSlot.pad-header; }
+        }
+        Rectangle {
+            clip: self.height < inner.preferred-height;
+            height: root.expanded ? inner.preferred-height : 0px;
+            animate height { duration: Theme.dur-med; easing: ease-out; }
+            inner := VerticalLayout {
+                y: 0;
+                width: parent.width;
+                height: self.preferred-height;
+                padding-top: 8px;
+                spacing: 8px;
+                Text { text: root.profile.id; color: Theme.text3; font-size: Theme.font-caption; overflow: elide; }
+                Check {
+                    label: "Relative axis (turntable / knob)";
+                    hint: "Track motion instead of stick position";
+                    checked: root.profile.relative-axis;
+                    nav-focused: root.nav-slot == ControlsSlot.pad-relative;
+                    toggled(v) => { root.set-relative(v); }
+                }
+
+                BindSection { title: "NAVIGATION"; rows: root.profile.nav; capturing-action: root.capturing-action; capture-hint: "Press a button…"; nav-bind-action: root.nav-bind; nav-clear-action: root.nav-clear; capture(a) => { root.capture(a); } clear(a) => { root.clear(a); } }
+                BindSection { title: "GAME";       rows: root.profile.game; capturing-action: root.capturing-action; capture-hint: "Press a button…"; nav-bind-action: root.nav-bind; nav-clear-action: root.nav-clear; capture(a) => { root.capture(a); } clear(a) => { root.clear(a); } }
+                BindSection { title: "APP";        rows: root.profile.app;  capturing-action: root.capturing-action; capture-hint: "Press a button…"; nav-bind-action: root.nav-bind; nav-clear-action: root.nav-clear; capture(a) => { root.capture(a); } clear(a) => { root.clear(a); } }
+            }
+        }
+    }
+}
+
+export component ControlsPanel inherits Rectangle {
+    callback close();
+    // Starting and cancelling a capture go through AppWindow, which has to put
+    // keyboard focus on its key handler so the next key becomes the bind.
+    callback start-capture(string);
+    callback pad-capture(string, string);
+    callback cancel-capture();
+    callback pad-rename-done();
+    property <int> rename-dismiss: 0;
+    // Controller/keyboard focus moves through the slots ui_model/panel_nav.rs
+    // lists (Nav.controls*); the rings scroll themselves into view. Accept on a
+    // bind waits for the new input, which Back from another controller (or
+    // Escape) cancels.
+    property <bool> kb-open: Controls.kb-expanded;
+    changed kb-open => { shell.clamp-scroll(); }
+    property <string> pad-open: Controls.expanded-pad-id;
+    changed pad-open => { shell.clamp-scroll(); }
+    property <string> kb-nav-bind: Nav.controls == ControlsSlot.kb-bind ? Nav.controls-action : "";
+    property <string> kb-nav-clear: Nav.controls == ControlsSlot.kb-clear ? Nav.controls-action : "";
+    // Called as the panel opens.
+    public function reset() { shell.scroll-to(0); }
+    shell := PanelShell {
+        title: "Controls";
+        content-spacing: 14px;
+        close => { root.rename-dismiss += 1; root.close(); }
+        // A click that misses every control also ends a controller rename.
+        background-clicked => { root.rename-dismiss += 1; }
+
+        CollapsibleSection {
+            title: "KEYBOARD";
+            expanded <=> Controls.kb-expanded;
+            nav-focused: Nav.controls == ControlsSlot.kb-section;
+            toggled(exp) => {
+                root.rename-dismiss += 1;
+                if (!exp && Controls.capturing-kb != "") { root.cancel-capture(); }
+            }
+            Text {
+                text: "Click a binding, then press a key or combo. Esc cancels.";
+                color: Theme.text3;
+                font-size: Theme.font-small;
+                wrap: word-wrap;
+            }
+            BindSection { title: "NAVIGATION"; rows: Controls.kb-nav; capturing-action: Controls.capturing-kb; nav-bind-action: root.kb-nav-bind; nav-clear-action: root.kb-nav-clear; capture(a) => { root.rename-dismiss += 1; root.start-capture(a); } clear(a) => { root.rename-dismiss += 1; Controls.clear-kb(a); } }
+            BindSection { title: "GAME";       rows: Controls.kb-game; capturing-action: Controls.capturing-kb; nav-bind-action: root.kb-nav-bind; nav-clear-action: root.kb-nav-clear; capture(a) => { root.rename-dismiss += 1; root.start-capture(a); } clear(a) => { root.rename-dismiss += 1; Controls.clear-kb(a); } }
+            BindSection { title: "APP";        rows: Controls.kb-app;  capturing-action: Controls.capturing-kb; nav-bind-action: root.kb-nav-bind; nav-clear-action: root.kb-nav-clear; capture(a) => { root.rename-dismiss += 1; root.start-capture(a); } clear(a) => { root.rename-dismiss += 1; Controls.clear-kb(a); } }
+
+            if Controls.elevated : VerticalLayout {
+                spacing: 6px;
+                Rectangle { height: 4px; }
+                Text { text: "GLOBAL"; color: Theme.text3; font-size: Theme.font-micro; font-weight: 700; letter-spacing: 1.5px; }
+                BindRowView {
+                    entry: {
+                        action: "__force_stop",
+                        label: "Force-stop game",
+                        pretty: Controls.force-stop-hotkey,
+                        bound: Controls.force-stop-hotkey != "Disabled",
+                    };
+                    capturing: Controls.capturing-kb == "__force_stop";
+                    nav-bind: Nav.controls == ControlsSlot.force-stop;
+                    nav-clear: Nav.controls == ControlsSlot.force-stop-clear;
+                    capture => { root.rename-dismiss += 1; root.start-capture("__force_stop"); }
+                    clear => { root.rename-dismiss += 1; Controls.clear-kb("__force_stop"); }
+                }
+                Text { text: "Stops a running game from anywhere, even fullscreen. Use a modifier + key, or any F-key."; color: Theme.text3; font-size: Theme.font-caption; wrap: word-wrap; }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 9px;
+            VerticalLayout {
+                horizontal-stretch: 0;
+                alignment: center;
+                SectionLabel { text: "CONTROLLERS"; }
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+                TouchArea { clicked => { root.rename-dismiss += 1; } }
+            }
+            VerticalLayout {
+                horizontal-stretch: 0;
+                alignment: center;
+                Btn { label: "Add controller"; kind: ButtonKind.subtle; nav-focused: Nav.controls == ControlsSlot.add-pad; clicked => { root.rename-dismiss += 1; Controls.pad-add(); } }
+            }
+        }
+        // Live preview of detected controllers — sits between the header
+        // and the profiles, and shows nothing when nothing is plugged in.
+        for dev in Controls.live-devices: LiveDeviceView { dev: dev; }
+        if Controls.pad-profiles.length == 0 : Text {
+            text: "No controllers yet. Plug one in and click Add controller.";
+            color: Theme.text3;
+            font-size: Theme.font-small;
+            wrap: word-wrap;
+        }
+        for prof[i] in Controls.pad-profiles: ControllerCard {
+            profile: prof;
+            index: i;
+            connected: i < Controls.pad-connected.length ? Controls.pad-connected[i] : false;
+            rename-dismiss: root.rename-dismiss;
+            capturing-action: Controls.pad-capturing-id == prof.id ? Controls.pad-capturing-action : "";
+            expanded: Controls.expanded-pad-id == prof.id;
+            capture(a) => { root.rename-dismiss += 1; root.pad-capture(prof.id, a); }
+            clear(a) => { root.rename-dismiss += 1; Controls.pad-clear(prof.id, a, ""); }
+            set-relative(v) => { root.rename-dismiss += 1; Controls.pad-set-relative(prof.id, v); }
+            remove => { root.rename-dismiss += 1; Controls.pad-remove(prof.id, ""); }
+            rename(n) => { Controls.pad-rename(prof.id, n); }
+            rename-done => { root.pad-rename-done(); }
+            toggle => {
+                root.rename-dismiss += 1;
+                if (Controls.expanded-pad-id == prof.id) {
+                    if (Controls.pad-capturing-id == prof.id) { root.cancel-capture(); }
+                    Controls.expanded-pad-id = "";
+                } else {
+                    Controls.expanded-pad-id = prof.id;
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,116 @@
+import { Theme } from "theme.slint";
+import { ButtonKind } from "types.slint";
+import { Kiosk, Nav } from "stores.slint";
+import { KeypadKey } from "widgets.slint";
+import { Btn } from "forms.slint";
+import { AccentHeader, ModalOverlay } from "common.slint";
+import { DeferredFocus } from "editor-chrome.slint";
+
+export component PinPad inherits Rectangle {
+    // Closed and playing its exit (common.slint Linger).
+    in property <bool> leaving: false;
+    callback cancel();
+    property <int> idle: 0;
+    // Controller focus slot, moved from Rust (ui_model/panel_nav.rs — keep in sync):
+    //   0-8 keys 1-9 · 9 Back · 10 key 0 · 11 Enter · 12 Cancel.  -1 = none.
+    property <int> nav-index: Nav.pin;
+    property <int> accept-tick: Nav.pin-accept;
+    changed nav-index => { root.idle = 0; }
+    changed accept-tick => { if (self.accept-tick > 0) { root.nav-activate(); } }
+    function nav-activate() {
+        root.idle = 0;
+        if (root.nav-index >= 0 && root.nav-index <= 8) { Kiosk.digit((root.nav-index + 1) + ""); }
+        else if (root.nav-index == 9) { Kiosk.back(); }
+        else if (root.nav-index == 10) { Kiosk.digit("0"); }
+        else if (root.nav-index == 11) { Kiosk.ok(); }
+        else if (root.nav-index == 12) { root.cancel(); }
+    }
+
+    DeferredFocus { do-focus => { fscope.focus(); } }
+    Timer {
+        interval: 1s;
+        running: true;
+        triggered => {
+            root.idle += 1;
+            if (root.idle >= 30) { root.cancel(); }
+        }
+    }
+
+    fscope := FocusScope {
+        width: 100%;
+        height: 100%;
+        key-pressed(event) => {
+            // Closed and on its way out: a quick next key isn't a digit.
+            if (root.leaving) { return accept; }
+            root.idle = 0;
+            if (event.text == Key.Escape) { root.cancel(); return accept; }
+            if (event.text == Key.Backspace) { Kiosk.back(); return accept; }
+            if (event.text == Key.Return) { Kiosk.ok(); return accept; }
+            if (event.text == "0" || event.text == "1" || event.text == "2" || event.text == "3"
+                || event.text == "4" || event.text == "5" || event.text == "6" || event.text == "7"
+                || event.text == "8" || event.text == "9") {
+                Kiosk.digit(event.text);
+                return accept;
+            }
+            return accept;
+        }
+
+        ModalOverlay {
+            leaving: root.leaving;
+            card-width: 320px;
+            shade: 0.55;
+            body-padding: 24px;
+            body-spacing: 16px;
+            cancel => { root.cancel(); }
+
+            AccentHeader { modal: true; title: "Enter PIN"; }
+
+            HorizontalLayout {
+                alignment: center;
+                spacing: 12px;
+                for d in [0, 1, 2, 3, 4, 5] : Rectangle {
+                    width: 14px;
+                    height: 14px;
+                    border-radius: self.width / 2;
+                    border-width: 1.5px;
+                    border-color: d < Kiosk.entry-len ? Theme.accent-a : Theme.border;
+                    background: d < Kiosk.entry-len ? Theme.accent-a : transparent;
+                }
+            }
+
+            if Kiosk.pad-error != "" : Text {
+                text: Kiosk.pad-error;
+                color: Theme.error-text;
+                horizontal-alignment: center;
+                font-size: Theme.font-body;
+            }
+
+            HorizontalLayout { alignment: center; spacing: 12px;
+                KeypadKey { label: "1"; key-height: 66px; nav-focused: root.nav-index == 0; activated => { root.idle = 0; Kiosk.digit("1"); } }
+                KeypadKey { label: "2"; key-height: 66px; nav-focused: root.nav-index == 1; activated => { root.idle = 0; Kiosk.digit("2"); } }
+                KeypadKey { label: "3"; key-height: 66px; nav-focused: root.nav-index == 2; activated => { root.idle = 0; Kiosk.digit("3"); } }
+            }
+            HorizontalLayout { alignment: center; spacing: 12px;
+                KeypadKey { label: "4"; key-height: 66px; nav-focused: root.nav-index == 3; activated => { root.idle = 0; Kiosk.digit("4"); } }
+                KeypadKey { label: "5"; key-height: 66px; nav-focused: root.nav-index == 4; activated => { root.idle = 0; Kiosk.digit("5"); } }
+                KeypadKey { label: "6"; key-height: 66px; nav-focused: root.nav-index == 5; activated => { root.idle = 0; Kiosk.digit("6"); } }
+            }
+            HorizontalLayout { alignment: center; spacing: 12px;
+                KeypadKey { label: "7"; key-height: 66px; nav-focused: root.nav-index == 6; activated => { root.idle = 0; Kiosk.digit("7"); } }
+                KeypadKey { label: "8"; key-height: 66px; nav-focused: root.nav-index == 7; activated => { root.idle = 0; Kiosk.digit("8"); } }
+                KeypadKey { label: "9"; key-height: 66px; nav-focused: root.nav-index == 8; activated => { root.idle = 0; Kiosk.digit("9"); } }
+            }
+            HorizontalLayout { alignment: center; spacing: 12px;
+                KeypadKey { label: "Back"; label-size: 18px; key-height: 66px; nav-focused: root.nav-index == 9; activated => { root.idle = 0; Kiosk.back(); } }
+                KeypadKey { label: "0"; key-height: 66px; nav-focused: root.nav-index == 10; activated => { root.idle = 0; Kiosk.digit("0"); } }
+                KeypadKey { label: "Enter"; label-size: 18px; key-height: 66px; nav-focused: root.nav-index == 11; activated => { root.idle = 0; Kiosk.ok(); } }
+            }
+
+            HorizontalLayout {
+                alignment: center;
+                Btn { label: "Cancel"; kind: ButtonKind.subtle; nav-focused: root.nav-index == 12; clicked => { root.cancel(); } }
+            }
+        }
+    }
+}
+

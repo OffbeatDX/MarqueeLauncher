@@ -1,0 +1,449 @@
+import { Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { ButtonKind } from "types.slint";
+import { TextLimits } from "format.slint";
+import { Icon, FocusRing } from "widgets.slint";
+
+// Every control here that can take controller/keyboard focus shows it the same
+// way: a `FocusRing` just outside its edge, driven by `nav-focused`.
+
+// A field's name, optionally followed by a quiet one-line explanation. Keeping
+// the explanation out of the label itself leaves the name short and scannable.
+export component FieldLabel {
+    in property <string> text;
+    in property <string> hint;
+    VerticalLayout {
+        HorizontalLayout {
+            spacing: Theme.spacing-xs;
+            Text { text: root.text; color: Theme.text3; font-size: Theme.font-caption; font-weight: 700; letter-spacing: 1.2px; vertical-alignment: center; }
+            if root.hint != "" : Text {
+                text: root.hint;
+                color: Theme.text3.with-alpha(0.75);
+                font-size: Theme.font-caption;
+                overflow: elide;
+                horizontal-stretch: 1;
+                vertical-alignment: center;
+            }
+        }
+        Rectangle { height: 6px; }
+    }
+}
+
+export component ErrorText {
+    in property <string> text;
+    Text { text: root.text; color: Theme.error-text; font-size: Theme.font-body; wrap: word-wrap; }
+}
+
+// A checkbox and its label (plus an optional wrapping hint under it). The box
+// sits flush with the row's left edge so it lines up with the labels of the
+// rows around it.
+export component Check inherits Rectangle {
+    in property <string> label;
+    in property <string> hint;
+    in property <bool> checked;
+    in property <bool> nav-focused: false;
+    callback toggled(bool);
+    min-height: 28px;
+    preferred-height: max(28px, layout.preferred-height);
+    horizontal-stretch: 1;
+    border-radius: Theme.radius-sm;
+    background: root.nav-focused ? Theme.focus-ring.with-alpha(0.10) : transparent;
+    TouchArea { width: 100%; height: 100%; clicked => { root.toggled(!root.checked); } }
+    layout := HorizontalLayout {
+        width: 100%;
+        spacing: 10px;
+        padding-top: root.hint != "" ? 4px : 0px;
+        padding-bottom: root.hint != "" ? 4px : 0px;
+        VerticalLayout {
+            alignment: root.hint != "" ? start : center;
+            padding-top: root.hint != "" ? 1px : 0px;
+            Rectangle {
+                width: 18px;
+                height: 18px;
+                border-radius: Theme.radius-xs;
+                border-width: 1.5px;
+                border-color: root.checked ? Theme.accent-a : Theme.border;
+                background: root.checked ? Theme.accent-a : transparent;
+                animate background, border-color { duration: Theme.dur-fast; easing: ease-out; }
+                if root.checked : Icon {
+                    size: 14px;
+                    data: Icons.check;
+                    tint: Theme.text-on-accent;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                }
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            Text { text: root.label; color: Theme.text2; font-size: Theme.font-body; wrap: word-wrap; }
+            if root.hint != "" : Text { text: root.hint; color: Theme.text3; font-size: Theme.font-caption; wrap: word-wrap; }
+        }
+    }
+    FocusRing { shown: root.nav-focused; radius: Theme.radius-sm; }
+}
+
+export component FootLink inherits Rectangle {
+    in property <string> label;
+    in property <bool> nav-focused: false;
+    callback clicked();
+    horizontal-stretch: 0;
+    ta := TouchArea { clicked => { root.clicked(); } }
+    Text {
+        text: root.label;
+        color: (root.nav-focused || ta.has-hover) ? Theme.accent-ink : Theme.text3;
+        font-size: Theme.font-small;
+        font-weight: root.nav-focused ? 700 : 400;
+    }
+    FocusRing { shown: root.nav-focused; radius: Theme.radius-sm; outset: 4px; }
+}
+
+export component CSelect inherits Rectangle {
+    in property <[string]> options;
+    in property <int> current;
+    in property <bool> nav-focused: false;
+    // `current` is a value picked by controller but not applied yet: drawn
+    // in the accent with a dot, until accept applies it.
+    in property <bool> pending: false;
+    callback selected(int);
+    height: Theme.control-h;
+    border-radius: Theme.radius-md;
+    border-width: 1px;
+    border-color: ta.has-hover || root.pending ? Theme.accent-a : Theme.border;
+    background: Theme.field;
+    animate border-color { duration: Theme.dur-fast; easing: ease-out; }
+
+    ta := TouchArea { clicked => { popup.show(); } }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: Theme.spacing-xs;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            Text {
+                text: root.current >= 0 && root.current < root.options.length ? root.options[root.current] : "";
+                color: root.pending ? Theme.accent-ink : Theme.text1;
+                font-size: Theme.font-body;
+                overflow: elide;
+            }
+        }
+        if root.pending : VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+            Rectangle { width: 6px; height: 6px; border-radius: 3px; background: Theme.accent-a; }
+        }
+        VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+            Icon { size: 11px; data: Icons.chevron-down; tint: ta.has-hover ? Theme.text1 : Theme.text3; }
+        }
+    }
+    FocusRing { shown: root.nav-focused; }
+
+    popup := PopupWindow {
+        x: 0;
+        y: root.height + 6px;
+        width: root.width;
+        height: min(root.options.length * 38px + 10px, 320px);
+        close-policy: close-on-click;
+        Rectangle {
+            background: Theme.surface2;
+            border-radius: Theme.radius-md;
+            border-width: 1px;
+            border-color: Theme.border;
+            drop-shadow-blur: 26px;
+            drop-shadow-color: Theme.shadow-soft;
+            Flickable {
+                content-height: root.options.length * 38px + 10px;
+                VerticalLayout {
+                    padding: 5px;
+                    spacing: 0px;
+                    for opt[i] in root.options: Rectangle {
+                        height: 38px;
+                        border-radius: Theme.radius-sm;
+                        background: oa.has-hover ? Theme.accent-a.with-alpha(0.14) : transparent;
+                        oa := TouchArea { clicked => { root.selected(i); } }
+                        HorizontalLayout {
+                            padding-left: 11px;
+                            padding-right: 11px;
+                            spacing: Theme.spacing-xs;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: center;
+                                Text {
+                                    text: opt;
+                                    color: i == root.current ? Theme.accent-ink : (oa.has-hover ? Theme.text1 : Theme.text2);
+                                    font-size: Theme.font-body;
+                                    font-weight: i == root.current ? 600 : 400;
+                                    overflow: elide;
+                                }
+                            }
+                            if i == root.current : VerticalLayout {
+                                horizontal-stretch: 0;
+                                alignment: center;
+                                Icon { size: 12px; data: Icons.check; tint: Theme.accent-ink; }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The editable text itself: one line, capped at `max-length` characters, and
+// scrolled so the cursor stays in view. `InputField` draws the frame around it.
+export component TextEntry inherits Rectangle {
+    in property <string> placeholder;
+    in property <bool> mono: false;
+    in property <bool> password: false;
+    in property <int> max-length: 70;
+    in-out property <string> text <=> ti.text;
+    out property <bool> focused: ti.has-focus;
+    callback accepted();
+    callback edited();
+    callback focus-lost();
+    public function focus-input() { ti.focus(); }
+    min-width: 0;
+    clip: true;
+    forward-focus: ti;
+
+    if ti.text == "" : Text {
+        width: 100%;
+        height: 100%;
+        text: root.placeholder;
+        color: Theme.text3;
+        font-size: Theme.font-body;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    ti := TextInput {
+        property <length> computed-x;
+        property <string> last-ok;
+        x: min(0px, max(parent.width - self.width - self.text-cursor-width, self.computed-x));
+        width: max(parent.width, self.preferred-width);
+        height: parent.height;
+        vertical-alignment: center;
+        // A password's glyphs are drawn by the mask below, not by the input.
+        color: root.password ? transparent : Theme.text1;
+        font-size: Theme.font-body;
+        font-family: root.mono ? Theme.font-mono : Theme.font-ui;
+        single-line: true;
+        selection-background-color: root.password ? transparent : Theme.accent-a;
+        selection-foreground-color: root.password ? transparent : Theme.text-on-accent;
+        accepted => { root.accepted(); }
+        init => {
+            self.last-ok = self.text;
+        }
+        changed has-focus => {
+            if (self.has-focus && (root.max-length <= 0 || self.text.character-count <= root.max-length)) {
+                self.last-ok = self.text;
+            }
+            if (!self.has-focus) { root.focus-lost(); }
+        }
+        key-pressed(event) => {
+            if (TextLimits.over-limit(event, self.text.character-count, root.max-length,
+                    self.cursor-position-byte-offset != self.anchor-position-byte-offset)) {
+                return EventResult.accept;
+            }
+            return EventResult.reject;
+        }
+        edited => {
+            if (root.max-length > 0 && self.text.character-count > root.max-length) {
+                if (!self.last-ok.is-empty) {
+                    self.text = self.last-ok;
+                }
+            } else {
+                self.last-ok = self.text;
+                root.edited();
+            }
+        }
+        cursor-position-changed(cpos) => {
+            if (cpos.x + self.computed-x < self.text-cursor-width) {
+                self.computed-x = -cpos.x + self.text-cursor-width;
+            } else if (cpos.x + self.computed-x > parent.width - self.text-cursor-width) {
+                self.computed-x = parent.width - cpos.x - self.text-cursor-width;
+            }
+        }
+    }
+    if root.password && ti.text != "" : Text {
+        width: 100%;
+        height: 100%;
+        text: TextLimits.mask(ti.text.character-count);
+        color: Theme.text1;
+        font-family: Theme.font-mono;
+        font-size: Theme.font-section;
+        letter-spacing: 2px;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+export component InputField inherits Rectangle {
+    in property <string> placeholder;
+    in property <bool> mono: false;
+    in property <bool> password: false;
+    in property <int> max-length: 70;
+    // Accept on a nav-focused field calls focus-input(), so the user can type
+    // (subscreen keypad or a physical keyboard).
+    in property <bool> nav-focused: false;
+    // Optional leading icon, and a clear (×) button once there is text.
+    in property <string> icon;
+    in property <bool> clearable: false;
+    in property <brush> fill: Theme.field;
+    in-out property <string> text <=> entry.text;
+    callback accepted();
+    callback edited();
+    callback focus-lost();
+    callback cleared();
+    public function focus-input() { entry.focus-input(); }
+    height: Theme.control-h;
+    min-width: 0;
+    border-radius: Theme.radius-md;
+    border-width: 1px;
+    border-color: entry.focused ? Theme.accent-a : (hover.has-hover ? Theme.text3 : Theme.border);
+    background: root.fill;
+    forward-focus: entry;
+    animate border-color { duration: Theme.dur-fast; easing: ease-out; }
+
+    hover := TouchArea {
+        mouse-cursor: MouseCursor.text;
+        clicked => { entry.focus-input(); }
+    }
+    HorizontalLayout {
+        padding-left: root.icon != "" ? 10px : 12px;
+        padding-right: root.clearable && root.text != "" ? 6px : 12px;
+        spacing: Theme.spacing-xs;
+        if root.icon != "" : VerticalLayout {
+            alignment: center;
+            Icon { size: 15px; data: root.icon; tint: entry.focused ? Theme.accent-a : Theme.text3; }
+        }
+        entry := TextEntry {
+            horizontal-stretch: 1;
+            placeholder: root.placeholder;
+            mono: root.mono;
+            password: root.password;
+            max-length: root.max-length;
+            accepted => { root.accepted(); }
+            edited => { root.edited(); }
+            focus-lost => { root.focus-lost(); }
+        }
+        if root.clearable && root.text != "" : VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 24px;
+                height: 24px;
+                border-radius: Theme.radius-sm;
+                background: xa.has-hover ? Theme.surface2 : transparent;
+                xa := TouchArea {
+                    clicked => {
+                        root.text = "";
+                        root.cleared();
+                    }
+                }
+                Icon {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    size: 12px;
+                    data: Icons.close;
+                    tint: xa.has-hover ? Theme.text1 : Theme.text3;
+                }
+            }
+        }
+    }
+    FocusRing { shown: root.nav-focused && !entry.focused; }
+}
+
+export component Btn inherits Rectangle {
+    in property <string> label;
+    in property <ButtonKind> kind: ButtonKind.subtle;
+    // Danger only: the armed "Confirm remove?" state.
+    in property <bool> confirm: false;
+    in property <bool> nav-focused: false;
+    in property <bool> enabled: true;
+    callback clicked;
+    property <bool> accent: root.kind == ButtonKind.accent;
+    property <bool> danger: root.kind == ButtonKind.danger;
+    property <bool> ghost: root.kind == ButtonKind.ghost;
+    property <bool> hover: root.enabled && ta.has-hover;
+    height: Theme.control-h;
+    horizontal-stretch: 0;
+    opacity: root.enabled ? 1.0 : 0.4;
+    border-radius: Theme.radius-md;
+    border-width: 1px;
+    border-color: (root.accent || root.ghost) ? transparent
+                : root.danger ? Theme.danger-border
+                : (root.hover ? Theme.accent-a : Theme.border);
+    background: root.accent ? Theme.accent-grad
+              : root.danger ? (root.confirm ? Theme.danger-bg-confirm : (root.hover ? Theme.danger-bg-hover : Theme.danger-bg))
+              : root.ghost ? (root.hover ? Theme.surface2 : transparent)
+              : (root.hover ? Theme.surface2 : Theme.surface2.with-alpha(0.7));
+    drop-shadow-blur: root.accent && root.enabled ? 22px : 0px;
+    drop-shadow-color: root.accent ? Theme.accent-a.with-alpha(0.32) : transparent;
+    ta := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
+    HorizontalLayout {
+        padding-left: root.accent ? 20px : (root.ghost ? 12px : 16px);
+        padding-right: self.padding-left;
+        VerticalLayout {
+            alignment: center;
+            Text {
+                text: root.label;
+                color: root.accent ? Theme.text-on-accent
+                     : root.danger ? (root.confirm ? Theme.media-ink : (root.hover ? Theme.danger-ink-hover : Theme.danger-ink))
+                     : (root.hover ? Theme.text1 : Theme.text2);
+                font-size: Theme.font-body;
+                font-weight: root.accent ? 800 : 600;
+                letter-spacing: root.accent ? 0.8px : 0px;
+            }
+        }
+    }
+    FocusRing { shown: root.nav-focused; }
+}
+
+export component InputWithBrowse {
+    in property <string> placeholder;
+    in property <bool> nav-focused-field: false;
+    in property <bool> nav-focused-browse: false;
+    in-out property <string> text;
+    callback browse();
+    public function focus-input() { field.focus-input(); }
+    HorizontalLayout {
+        spacing: Theme.spacing-xs;
+        field := InputField { horizontal-stretch: 1; placeholder: root.placeholder; mono: true; max-length: 512; text <=> root.text; nav-focused: root.nav-focused-field; }
+        Btn { label: "Browse"; nav-focused: root.nav-focused-browse; clicked => { root.browse(); } }
+    }
+}
+
+export component ArtPreview {
+    in property <length> box-width;
+    in property <bool> nav-focused-choose: false;
+    in property <bool> nav-focused-clear: false;
+    in-out property <string> path;
+    in property <image> img;
+    callback choose();
+    HorizontalLayout {
+        spacing: 10px;
+        height: 56px;
+        Rectangle {
+            width: root.box-width;
+            border-radius: Theme.radius-sm;
+            border-width: 1px;
+            border-color: Theme.border;
+            background: Theme.surface2;
+            clip: true;
+            if root.path != "" : Image { width: 100%; height: 100%; source: root.img; image-fit: cover; }
+            if root.path == "" : Text { width: 100%; height: 100%; text: "—"; horizontal-alignment: center; vertical-alignment: center; color: Theme.text3; font-size: Theme.font-section; }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            Text { text: root.path == "" ? "No image" : root.path; color: Theme.text3; font-size: Theme.font-small; overflow: elide; }
+        }
+        VerticalLayout { alignment: center; Btn { label: "Choose"; nav-focused: root.nav-focused-choose; clicked => { root.choose(); } } }
+        VerticalLayout { alignment: center; Btn { label: "Clear"; nav-focused: root.nav-focused-clear; clicked => { root.path = ""; } } }
+    }
+}

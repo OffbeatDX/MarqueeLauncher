@@ -1,0 +1,14 @@
+[package]
+name = "marquee-build-version"
+version = "0.1.0"
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+edition.workspace = true
+rust-version = "1.75"
+description = "The version both Marquee apps carry, worked out once for their build scripts."
+
+# No dependencies, on purpose: this is a build dependency of both apps, so
+# anything it pulled in would be compiled before either could start.
+[dependencies]

@@ -1,0 +1,111 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  schedule:
+    # Weekly, so a new RustSec advisory surfaces even when nothing is pushed.
+    - cron: "0 6 * * 1"
+
+# Nothing here writes to the repository.
+permissions:
+  contents: read
+
+# A newer push to the same branch or pull request replaces the run in progress.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # Format, tests, clippy and the per-crate builds, on Windows and Linux. The
+  # release workflow runs the same file before it builds a tag.
+  checks:
+    name: Checks
+    uses: ./.github/workflows/checks.yml
+
+  # The release profile is what create-release.bat ships (opt-level z, fat LTO,
+  # panic=abort) and nothing above builds it. Fat LTO makes it slow, so it runs
+  # on pushes to main and the weekly schedule, not on every pull request.
+  # Unnumbered, like any build that isn't a release: the exes come out as
+  # YYYY.M.D-dev (see docs/releases.md).
+  release:
+    name: Release profile
+    if: github.event_name != 'pull_request'
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Rust (rust-toolchain.toml)
+        run: |
+          toolchain=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$toolchain" --profile minimal --target i686-pc-windows-msvc
+          rustup default "$toolchain"
+          rustc --version
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: release
+          save-if: ${{ github.ref_name == github.event.repository.default_branch }}
+
+      - name: Release build with embedded drivers & manifests
+        shell: pwsh
+        env:
+          NOTICES: ${{ runner.temp }}\THIRD-PARTY-NOTICES-win.txt
+        run: |
+          $remap = Join-Path $PWD "target\release-remap.toml"
+          & .\.cargo\release-remap.ps1 -Out $remap
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:RUSTFLAGS = ""
+          $env:CARGO_ENCODED_RUSTFLAGS = ""
+
+          cargo build --profile driver --locked -p marquee-asio --target x86_64-pc-windows-msvc --config $remap
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --profile driver --locked -p marquee-asio --target i686-pc-windows-msvc --config $remap
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $env:MARQUEE_ASIO_DLL_X64  = Join-Path $PWD "target\x86_64-pc-windows-msvc\driver\marquee_asio.dll"
+          $env:MARQUEE_ASIO_DLL_X86  = Join-Path $PWD "target\i686-pc-windows-msvc\driver\marquee_asio.dll"
+          $env:MARQUEE_ASIO_HOST_X64 = Join-Path $PWD "target\x86_64-pc-windows-msvc\driver\MarqueeAsioHost.exe"
+          $env:MARQUEE_ASIO_HOST_X86 = Join-Path $PWD "target\i686-pc-windows-msvc\driver\MarqueeAsioHost.exe"
+
+          cargo build --release --locked -p marquee-slint -p marquee-asio-tray --config $remap
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          & .\.cargo\third-party-notices.ps1 -App "Marquee Launcher" -Roots "marquee-slint,marquee-asio-tray,marquee-asio" -Out $env:NOTICES
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  # Advisories only. cargo-deny would add license, duplicate-version and source
+  # checks, but its license gate needs an allow-list the project owner has to
+  # choose (Slint alone is triple-licensed), so it isn't wired up here.
+  audit:
+    name: Advisories
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      # cargo runs under the toolchain rust-toolchain.toml names, so it has to
+      # be there even for a job that compiles nothing.
+      - name: Rust (rust-toolchain.toml)
+        run: |
+          toolchain=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$toolchain" --profile minimal
+          rustup default "$toolchain"
+          rustc --version
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: cargo-audit
+      - name: cargo audit
+        run: cargo audit

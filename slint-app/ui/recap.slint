@@ -1,0 +1,267 @@
+import { Theme } from "theme.slint";
+import { ButtonKind } from "types.slint";
+import { Format } from "format.slint";
+import { Recap } from "stores.slint";
+import { Btn } from "forms.slint";
+import { Heatmap } from "widgets.slint";
+
+component RecapCell inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    in property <bool> lit;
+    in property <float> ui-scale: 1.0;
+    // Set once the card is up: a lit cell then plays its flourish once, a
+    // glow that swells and fades while a band of light crosses it. Both are
+    // driven by `s` (0 → 1, one animation), so they end together and nothing
+    // is left running; the glow is a fixed-blur plate whose opacity moves.
+    in property <bool> play;
+    property <float> s: root.lit && root.play ? 1 : 0;
+    animate s {
+        delay: Theme.recap-flourish-delay;
+        duration: Theme.dur-recap-flourish;
+        easing: ease-in-out;
+    }
+    property <bool> flourishing: root.s > 0 && root.s < 1;
+    horizontal-stretch: 1;
+    border-radius: Theme.radius-lg;
+    border-width: 1px;
+    border-color: root.lit ? Theme.accent-a : Theme.border;
+    background: root.lit ? Theme.accent-a.with-alpha(0.16) : Theme.surface2.with-alpha(0.6);
+    if root.flourishing : Rectangle {
+        border-radius: root.border-radius;
+        background: Theme.surface;
+        drop-shadow-blur: 22px;
+        drop-shadow-color: Theme.glow;
+        opacity: Math.sin(root.s * 180deg);
+    }
+    if root.flourishing : Rectangle {
+        border-radius: root.border-radius;
+        clip: true;
+        Rectangle {
+            width: parent.width * 0.6;
+            x: -self.width + root.s * (parent.width + self.width);
+            background: @linear-gradient(105deg, transparent 20%, Theme.accent-a.with-alpha(0.45) 50%, transparent 80%);
+        }
+    }
+    VerticalLayout {
+        padding: max(12px, 16px * root.ui-scale);
+        spacing: max(4px, 6px * root.ui-scale);
+        Text {
+            text: root.label;
+            color: root.lit ? Theme.accent-ink : Theme.text3;
+            font-size: max(9px, 11px * root.ui-scale);
+            font-weight: 700;
+            letter-spacing: 1.4px;
+            overflow: elide;
+        }
+        Text {
+            text: root.value;
+            color: Theme.text1;
+            font-size: max(15px, 24px * root.ui-scale);
+            font-weight: 700;
+            overflow: elide;
+        }
+    }
+}
+
+// The session recap: a card over the dimmed library after a game exits.
+export component SessionRecap inherits Rectangle {
+    in property <float> ui-scale: 1.0;
+    callback close();
+    callback play-again();
+
+    // Flipped a frame after creation so the card slides and fades in.
+    property <bool> up: false;
+    Timer {
+        interval: 16ms;
+        running: !root.up;
+        triggered => { root.up = true; }
+    }
+    // One-shot flourishes as it appears: the numbers count up from zero, the
+    // heatmap fills in, then a record or milestone is lit (RecapCell). Each
+    // is a single animated property, so each stops on its own; the card is
+    // static by about 1.4s, leaving only the close countdown.
+    property <float> count: root.up ? 1 : 0;
+    animate count {
+        delay: Theme.recap-count-delay;
+        duration: Theme.dur-recap-count;
+        easing: ease-out;
+    }
+    property <float> cascade: root.up ? 1 : 0;
+    animate cascade {
+        delay: Theme.recap-cascade-delay;
+        duration: Theme.dur-recap-cascade;
+        easing: ease-out;
+    }
+    // A value part-way through its count; exactly `v` once the count is in.
+    pure function counted(v: int) -> int {
+        return root.count >= 1 ? v : Math.round(v * root.count);
+    }
+
+    Rectangle {
+        background: Theme.bg.with-alpha(0.6);
+        opacity: root.up ? 1 : 0;
+        animate opacity { duration: Theme.dur-med; easing: ease-out; }
+        TouchArea { clicked => { root.close(); } }
+    }
+
+    card := Rectangle {
+        property <length> pad: max(20px, 36px * root.ui-scale);
+        width: min(root.width - 40px, max(560px, 900px * root.ui-scale));
+        height: min(body.preferred-height, root.height - 40px);
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2 + (root.up ? 0px : 28px);
+        opacity: root.up ? 1 : 0;
+        animate y { duration: Theme.dur-focus; easing: cubic-bezier(0.16, 1, 0.3, 1); }
+        animate opacity { duration: Theme.dur-med; easing: ease-out; }
+        border-radius: Theme.radius-xl;
+        background: Theme.surface;
+        border-width: 1px;
+        border-color: Theme.border;
+        drop-shadow-blur: 60px;
+        drop-shadow-color: Theme.shadow-pop;
+        clip: true;
+        // Swallow clicks on the card itself so they don't reach the scrim.
+        TouchArea { }
+
+        // The game's colour along the top edge.
+        Rectangle {
+            y: 0;
+            height: 4px;
+            background: Theme.accent-grad;
+        }
+
+        body := VerticalLayout {
+            padding: card.pad;
+            padding-top: card.pad + 4px;
+            spacing: max(14px, 22px * root.ui-scale);
+
+            HorizontalLayout {
+                spacing: max(12px, 20px * root.ui-scale);
+                VerticalLayout {
+                    alignment: end;
+                    spacing: max(2px, 4px * root.ui-scale);
+                    Text {
+                        text: "SESSION COMPLETE";
+                        color: Theme.accent-ink;
+                        font-size: max(10px, 13px * root.ui-scale);
+                        font-weight: 700;
+                        letter-spacing: 3px;
+                    }
+                    Text {
+                        text: Recap.game;
+                        color: Theme.text1;
+                        font-size: max(28px, 52px * root.ui-scale);
+                        font-weight: 900;
+                        font-italic: true;
+                        letter-spacing: -2px;
+                        overflow: elide;
+                    }
+                }
+                VerticalLayout {
+                    alignment: end;
+                    horizontal-stretch: 0;
+                    spacing: max(2px, 4px * root.ui-scale);
+                    Text {
+                        text: "THIS SESSION";
+                        color: Theme.text3;
+                        font-size: max(9px, 11px * root.ui-scale);
+                        font-weight: 700;
+                        letter-spacing: 1.4px;
+                        horizontal-alignment: right;
+                    }
+                    Text {
+                        text: Format.playtime(root.counted(Recap.session-secs));
+                        color: Theme.text1;
+                        font-size: max(26px, 48px * root.ui-scale);
+                        font-weight: 800;
+                        horizontal-alignment: right;
+                    }
+                }
+            }
+
+            if Recap.exit-note != "" : Text {
+                text: Recap.exit-note;
+                color: Theme.warning;
+                font-size: max(12px, 15px * root.ui-scale);
+                font-weight: 600;
+            }
+
+            HorizontalLayout {
+                spacing: max(8px, 14px * root.ui-scale);
+                RecapCell {
+                    ui-scale: root.ui-scale;
+                    label: "TOTAL PLAYTIME";
+                    value: Format.playtime(root.counted(Recap.total-secs));
+                }
+                RecapCell {
+                    ui-scale: root.ui-scale;
+                    label: "PLAYS";
+                    value: root.counted(Recap.plays);
+                }
+                RecapCell {
+                    ui-scale: root.ui-scale;
+                    label: Recap.new-record ? "NEW LONGEST" : "LONGEST";
+                    value: Format.playtime(root.counted(Recap.longest-secs));
+                    lit: Recap.new-record;
+                    play: root.up;
+                }
+                RecapCell {
+                    ui-scale: root.ui-scale;
+                    label: Recap.milestone != "" ? "MILESTONE" : "NEXT MILESTONE";
+                    value: Recap.milestone != "" ? Recap.milestone : Recap.next-milestone;
+                    lit: Recap.milestone != "";
+                    play: root.up;
+                }
+            }
+
+            VerticalLayout {
+                spacing: max(6px, 8px * root.ui-scale);
+                Text {
+                    text: "ACTIVITY · LAST 20 WEEKS";
+                    color: Theme.text3;
+                    font-size: max(9px, 11px * root.ui-scale);
+                    font-weight: 700;
+                    letter-spacing: 1.4px;
+                }
+                Heatmap {
+                    levels: Recap.heat;
+                    max-cell: max(10px, 16px * root.ui-scale);
+                    reveal: root.cascade;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: Theme.spacing-sm;
+                VerticalLayout {
+                    alignment: center;
+                    Text {
+                        text: "Closes in \{Recap.ticks}s";
+                        color: Theme.text3;
+                        font-size: max(11px, 13px * root.ui-scale);
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                Btn {
+                    label: "Close";
+                    clicked => { root.close(); }
+                }
+                Btn {
+                    label: "Play again";
+                    kind: ButtonKind.accent;
+                    clicked => { root.play-again(); }
+                }
+            }
+        }
+
+        // Drains as the recap counts down.
+        Rectangle {
+            y: card.height - self.height;
+            x: 0;
+            height: 3px;
+            width: card.width * Recap.ticks / Recap.seconds;
+            background: Theme.accent-a.with-alpha(0.7);
+            animate width { duration: 180ms; easing: ease-out; }
+        }
+    }
+}

@@ -1,0 +1,106 @@
+import { Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { ButtonKind } from "types.slint";
+import { ScanState, Nav } from "stores.slint";
+import { Icon, FocusRing } from "widgets.slint";
+import { Btn } from "forms.slint";
+import { AccentHeader, ModalOverlay } from "common.slint";
+
+export component ScanImport inherits Rectangle {
+    // Closed and playing its exit (common.slint Linger).
+    in property <bool> leaving: false;
+    callback cancel();
+    // Controller focus slot, moved by Rust (ui_model/panel_nav.rs, move_list_slot):
+    //   0 Pick folder · 1..rows.length rows (already-imported rows skipped)
+    //   rows.length+1 Cancel · rows.length+2 Import.  -1 = no controller focus.
+    property <int> nav-index: Nav.scan;
+    property <int> accept-tick: Nav.scan-accept;
+    changed accept-tick => { if (self.accept-tick > 0) { root.nav-activate(); } }
+    function nav-activate() {
+        if (root.nav-index == 0) { ScanState.pick-root(); }
+        else if (root.nav-index >= 1 && root.nav-index <= ScanState.rows.length) { ScanState.toggle(root.nav-index - 1); }
+        else if (root.nav-index == ScanState.rows.length + 1) { root.cancel(); }
+        else if (root.nav-index == ScanState.rows.length + 2) { if (ScanState.selected > 0) { ScanState.import(); } }
+    }
+
+    dialog := ModalOverlay {
+        leaving: root.leaving;
+        card-width: 560px;
+        cancel => { root.cancel(); }
+
+        AccentHeader { modal: true; title: "Scan arcade folder"; }
+        Rectangle { height: 12px; }
+
+        HorizontalLayout {
+            spacing: 10px;
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                Text { text: "Choose a folder to scan for spice2x and segatools games."; color: Theme.text3; font-size: Theme.font-small; wrap: word-wrap; }
+            }
+            Btn { label: "Choose folder…"; kind: ButtonKind.subtle; nav-focused: root.nav-index == 0; clicked => { ScanState.pick-root(); } }
+        }
+        Rectangle { height: 14px; }
+
+        if ScanState.busy : Text { text: "Scanning…"; color: Theme.text3; font-size: Theme.font-body; }
+        if !ScanState.busy && ScanState.rows.length == 0 : Text {
+            text: "No games found. Choose a folder above.";
+            color: Theme.text3; font-size: Theme.font-body; wrap: word-wrap;
+        }
+
+        for row[i] in ScanState.rows : Rectangle {
+            height: 54px;
+            border-radius: Theme.radius-md;
+            background: ((rowta.has-hover || root.nav-index == i + 1) && !row.already) ? Theme.surface2 : transparent;
+            FocusRing { shown: root.nav-index == i + 1; outset: 0px; }
+            rowta := TouchArea { enabled: !row.already; clicked => { ScanState.toggle(i); } }
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                spacing: 10px;
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 18px;
+                        height: 18px;
+                        border-radius: Theme.radius-xs;
+                        border-width: 1.5px;
+                        border-color: row.checked ? Theme.accent-a : Theme.border;
+                        background: row.checked ? Theme.accent-a : transparent;
+                        opacity: row.already ? 0.4 : 1.0;
+                        if row.checked : Icon {
+                            size: 14px;
+                            data: Icons.check;
+                            tint: Theme.text-on-accent;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                        }
+                    }
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: 3px;
+                    Text { text: row.name; color: Theme.text1; font-size: Theme.font-body-lg; font-weight: 600; overflow: elide; }
+                    Text { text: row.kind + "  ·  " + row.folder; color: Theme.text3; font-size: Theme.font-caption; font-family: Theme.font-mono; overflow: elide; }
+                }
+                if row.already : VerticalLayout { alignment: center; Text { text: "In library"; color: Theme.text3; font-size: Theme.font-caption; } }
+            }
+        }
+
+        Rectangle { height: 18px; }
+        HorizontalLayout {
+            spacing: 10px;
+            Btn { label: "Cancel"; kind: ButtonKind.subtle; nav-focused: root.nav-index == ScanState.rows.length + 1; clicked => { root.cancel(); } }
+            Rectangle { horizontal-stretch: 1; }
+            Btn {
+                label: ScanState.selected == 0 ? "Import" : ScanState.selected == 1 ? "Import 1 game" : "Import \{ScanState.selected} games";
+                kind: ButtonKind.accent;
+                enabled: ScanState.selected > 0;
+                nav-focused: root.nav-index == ScanState.rows.length + 2;
+                clicked => { if (ScanState.selected > 0) { ScanState.import(); } }
+            }
+        }
+    }
+}
+

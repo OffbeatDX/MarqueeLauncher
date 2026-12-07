@@ -1,0 +1,380 @@
+# A release (docs/releases.md): the two Windows zips and the Linux tarball,
+# built after the checks (checks.yml) have passed for the commit. The packages
+# and the Windows debug symbols are uploaded as this run's artifacts. A tag's
+# run then makes a DRAFT GitHub release with the packages and their checksums;
+# nothing is public until the owner publishes that draft. Nothing is signed.
+#
+# The release number (YYYY.M.D.count) is made once, by the first job, and given
+# to every build in MARQUEE_APP_VERSION, so the Windows and Linux builds cannot
+# come out numbered differently. A tag names it: pushing v2026.12.3.2 builds
+# 2026.12.3.2, and nothing but a tag of that shape starts a release. The build
+# scripts refuse any other kind of number (the marquee-build-version crate), and
+# each build job checks that what it built carries the one it was given.
+#
+# By hand (Actions > Release > Run workflow) the number may be given; without
+# one it is today's .1. A run by hand stops at the artifacts.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v[0-9][0-9][0-9][0-9].[0-9]*.[0-9]*.[0-9]*"
+  workflow_dispatch:
+    inputs:
+      release-number:
+        description: "The release number to build (YYYY.M.D.count); empty: today's (UTC) .1"
+        type: string
+        default: ""
+      skip-checks:
+        description: "A test build: package without running the checks first (never for a release to publish)"
+        type: boolean
+        default: false
+
+# Read-only by default. The publish job alone asks for more.
+permissions:
+  contents: read
+
+# Never cancel a release half made; a second one for the same ref waits.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # The number this release must get, from the tag or the input, checked before
+  # anything builds.
+  number:
+    name: Release number
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      # The release number every build takes (MARQUEE_APP_VERSION), always set.
+      expected: ${{ steps.n.outputs.expected }}
+    steps:
+      - id: n
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT: ${{ inputs.release-number }}
+        run: |
+          want=""
+          if [ "$REF_TYPE" = tag ]; then want=${REF_NAME#v}; else want=$INPUT; fi
+          today=$(date -u +%Y.%-m.%-d)
+          if [ -z "$want" ]; then
+            want=$today.1
+            echo "No release number given: this build is numbered today's (UTC) .1."
+          fi
+          # As the build scripts write it, the date without leading zeros
+          # (2026.1.5.3). They refuse anything else too.
+          if ! [[ "$want" =~ ^([0-9]{4}\.[1-9][0-9]?\.[1-9][0-9]?)\.([1-9][0-9]{0,4})$ ]] || [ "${BASH_REMATCH[2]}" -gt 65535 ]; then
+            echo "::error::$want is not a release number (YYYY.M.D.count, no leading zeros)"; exit 1
+          fi
+          day=${BASH_REMATCH[1]}
+          # A release is numbered by the day it is cut, where it is cut. The
+          # runners' clock is UTC, so that day is today here, or the day either
+          # side of it. Anything further off is a mistyped date.
+          yesterday=$(date -u -d yesterday +%Y.%-m.%-d)
+          tomorrow=$(date -u -d tomorrow +%Y.%-m.%-d)
+          if [ "$day" != "$today" ] && [ "$day" != "$yesterday" ] && [ "$day" != "$tomorrow" ]; then
+            echo "::error::$want is not dated today ($today, UTC), yesterday or tomorrow"; exit 1
+          fi
+          echo "expected=$want" >> "$GITHUB_OUTPUT"
+          echo "This release is $want."
+
+  # Format, tests and clippy on Windows and Linux, for this commit. Left out
+  # only when a run by hand asks for a test build; a tag's run has no such
+  # input, so a tagged release is always checked first.
+  checks:
+    name: Checks
+    needs: number
+    if: ${{ !inputs.skip-checks }}
+    uses: ./.github/workflows/checks.yml
+
+  windows:
+    name: Windows (zips)
+    needs: [checks, number]
+    if: ${{ !cancelled() && needs.number.result == 'success' && (needs.checks.result == 'success' || needs.checks.result == 'skipped') }}
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # The toolchain rust-toolchain.toml names, with the 32-bit target the
+      # driver also ships for.
+      - name: Rust (rust-toolchain.toml)
+        run: |
+          toolchain=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$toolchain" --profile minimal --target i686-pc-windows-msvc
+          rustup default "$toolchain"
+          rustc --version
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: release-win
+          save-if: ${{ github.ref_name == github.event.repository.default_branch }}
+
+      # The tests and clippy ran in the checks job, for this commit. The number
+      # is the one made once for the release, not this build's date.
+      - name: Build drivers and apps
+        shell: pwsh
+        env:
+          MARQUEE_APP_VERSION: ${{ needs.number.outputs.expected }}
+        run: |
+          $remap = Join-Path $PWD "target\release-remap.toml"
+          & .\.cargo\release-remap.ps1 -Out $remap
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:RUSTFLAGS = ""
+          $env:CARGO_ENCODED_RUSTFLAGS = ""
+
+          cargo build --profile driver --locked -p marquee-asio --target x86_64-pc-windows-msvc --config $remap
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --profile driver --locked -p marquee-asio --target i686-pc-windows-msvc --config $remap
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $env:MARQUEE_ASIO_DLL_X64  = Join-Path $PWD "target\x86_64-pc-windows-msvc\driver\marquee_asio.dll"
+          $env:MARQUEE_ASIO_DLL_X86  = Join-Path $PWD "target\i686-pc-windows-msvc\driver\marquee_asio.dll"
+          $env:MARQUEE_ASIO_HOST_X64 = Join-Path $PWD "target\x86_64-pc-windows-msvc\driver\MarqueeAsioHost.exe"
+          $env:MARQUEE_ASIO_HOST_X86 = Join-Path $PWD "target\i686-pc-windows-msvc\driver\MarqueeAsioHost.exe"
+
+          cargo build --release --locked -p marquee-slint -p marquee-asio-tray --config $remap
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # What the build scripts recorded, and what each exe says of itself in
+      # its version resource: all three must be the number this run was given.
+      - name: The number it was given
+        shell: pwsh
+        env:
+          EXPECTED: ${{ needs.number.outputs.expected }}
+        run: |
+          $recorded = (Get-Content "slint-app\.app-version" -Raw).Trim()
+          $built = [ordered]@{ ".app-version" = $recorded }
+          foreach ($exe in "marquee-slint.exe", "MarqueeAsio.exe") {
+            $built[$exe] = (Get-Item "target\release\$exe").VersionInfo.ProductVersion
+          }
+          $built.GetEnumerator() | ForEach-Object { "{0}: {1}" -f $_.Key, $_.Value }
+          $wrong = $built.GetEnumerator() | Where-Object { $_.Value -ne $env:EXPECTED }
+          if ($wrong) {
+            Write-Output "::error::built as something other than $($env:EXPECTED): $(($wrong | ForEach-Object Key) -join ', ')"
+            exit 1
+          }
+          Write-Output "Built Marquee Launcher $($env:EXPECTED)"
+
+      # The exact binaries and their PDBs, to resolve a crash address from a
+      # user's log. Never part of a release: an artifact of this run only.
+      - name: Archive Windows debug symbols
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.number.outputs.expected }}
+        run: |
+          $sym = "dist\symbols\$($env:VERSION)"
+          New-Item -ItemType Directory -Force -Path "$sym\x64", "$sym\x86" | Out-Null
+          Copy-Item "target\release\marquee-slint.exe" "$sym\MarqueeLauncher.exe" -Force
+          Copy-Item "target\release\marquee_slint.pdb" "$sym\marquee_slint.pdb" -Force
+          Copy-Item "target\release\MarqueeAsio.exe" "$sym\MarqueeAsio.exe" -Force
+          Copy-Item "target\release\MarqueeAsio.pdb" "$sym\MarqueeAsio.pdb" -Force
+          foreach ($a in @(@('x64', 'x86_64-pc-windows-msvc'), @('x86', 'i686-pc-windows-msvc'))) {
+            $d = "target\$($a[1])\driver"
+            Copy-Item "$d\marquee_asio.dll" "$sym\$($a[0])\marquee_asio.dll" -Force
+            Copy-Item "$d\marquee_asio.pdb" "$sym\$($a[0])\marquee_asio.pdb" -Force
+            Copy-Item "$d\MarqueeAsioHost.exe" "$sym\$($a[0])\MarqueeAsioHost.exe" -Force
+            Copy-Item "$d\MarqueeAsioHost.pdb" "$sym\$($a[0])\MarqueeAsioHost.pdb" -Force
+          }
+
+      - name: Package Windows archives
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.number.outputs.expected }}
+        run: |
+          $ver = $env:VERSION
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+          # Each zip carries a README written for the person who downloaded it
+          # and LICENSE.txt: the GPL under a short preamble saying whose program
+          # this is, under which version, and where its source is.
+
+          $stageL = "dist\_stage_launcher"
+          New-Item -ItemType Directory -Force -Path $stageL | Out-Null
+          Copy-Item "target\release\marquee-slint.exe" "$stageL\MarqueeLauncher.exe"
+          Copy-Item "target\release\MarqueeAsio.exe" "$stageL\MarqueeAsio.exe"
+          Copy-Item "packaging\user-README.md" "$stageL\README.md"
+          (Get-Content -Raw "packaging\licence-preamble-launcher.txt") + (Get-Content -Raw "LICENSE") | Set-Content -NoNewline -Encoding utf8NoBOM "$stageL\LICENSE.txt"
+          & .\.cargo\third-party-notices.ps1 -App "Marquee Launcher" -Roots "marquee-slint,marquee-asio-tray,marquee-asio" -Out "$stageL\THIRD-PARTY-NOTICES.txt"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Compress-Archive -Path "$stageL\*" -DestinationPath "dist\MarqueeLauncher-$ver-windows-x64.zip" -Force
+
+          # The tray app on its own, with its own README: it ships as a
+          # standalone product and must not carry the launcher's documentation.
+          $stageA = "dist\_stage_asio"
+          New-Item -ItemType Directory -Force -Path $stageA | Out-Null
+          Copy-Item "target\release\MarqueeAsio.exe" "$stageA\MarqueeAsio.exe"
+          Copy-Item "asio\marquee-asio-tray\README.md" "$stageA\README.md"
+          (Get-Content -Raw "packaging\licence-preamble-asio.txt") + (Get-Content -Raw "LICENSE") | Set-Content -NoNewline -Encoding utf8NoBOM "$stageA\LICENSE.txt"
+          & .\.cargo\third-party-notices.ps1 -App "Marquee ASIO" -Roots "marquee-asio-tray,marquee-asio" -Out "$stageA\THIRD-PARTY-NOTICES.txt"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Compress-Archive -Path "$stageA\*" -DestinationPath "dist\MarqueeAsio-$ver-windows-x64.zip" -Force
+
+          Remove-Item -Recurse -Force $stageL, $stageA
+
+      - name: Upload the Windows zips
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows-dist
+          path: dist/*.zip
+          if-no-files-found: error
+
+      - name: Upload the debug symbols
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows-symbols
+          path: dist/symbols/**
+          if-no-files-found: error
+
+  linux:
+    name: Linux (tarball)
+    needs: [checks, number]
+    if: ${{ !cancelled() && needs.number.result == 'success' && (needs.checks.result == 'success' || needs.checks.result == 'skipped') }}
+    # The release baseline. A binary needs at least the glibc of the system it
+    # was built on: 22.04's is 2.35, which Debian 12 and Ubuntu 22.04 can run;
+    # one built on the newest image would not start there.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig1-dev libxkbcommon-dev libwayland-dev libx11-dev \
+            libxcursor-dev libxi-dev libxrandr-dev libegl1-mesa-dev \
+            libgl1-mesa-dev pkg-config
+
+      - name: Rust (rust-toolchain.toml)
+        run: |
+          toolchain=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$toolchain" --profile minimal
+          rustup default "$toolchain"
+          rustc --version
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: release-linux
+          save-if: ${{ github.ref_name == github.event.repository.default_branch }}
+
+      # The runner's paths stay out of the binary, as release-remap.ps1 keeps
+      # the build machine's out on Windows.
+      - name: Build launcher
+        env:
+          MARQUEE_APP_VERSION: ${{ needs.number.outputs.expected }}
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=app --remap-path-prefix=$HOME/.cargo=/cargo --remap-path-prefix=$HOME/.rustup=/rustup"
+          cargo build --release --locked -p marquee-slint
+
+      - name: The number it was given
+        env:
+          EXPECTED: ${{ needs.number.outputs.expected }}
+        run: |
+          ver=$(tr -d '\r\n ' < slint-app/.app-version)
+          if [ "$ver" != "$EXPECTED" ]; then
+            echo "::error::built as $ver, not $EXPECTED"; exit 1
+          fi
+          echo "Built Marquee Launcher $ver"
+
+      - name: Package Linux archive
+        env:
+          VERSION: ${{ needs.number.outputs.expected }}
+        run: |
+          name="MarqueeLauncher-$VERSION-linux-x86_64"
+          stage="dist/$name"
+          mkdir -p "$stage"
+          cp target/release/marquee-slint "$stage/MarqueeLauncher"
+          cp packaging/user-README.md "$stage/README.md"
+          cat packaging/licence-preamble-launcher.txt LICENSE > "$stage/LICENSE.txt"
+          pwsh -NoProfile -File .cargo/third-party-notices.ps1 \
+            -App "Marquee Launcher" \
+            -Roots "marquee-slint" \
+            -Platforms "x86_64-unknown-linux-gnu" \
+            -Out "$stage/THIRD-PARTY-NOTICES.txt"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          rm -rf "$stage"
+
+      - name: Upload the Linux tarball
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: linux-dist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  # A tag's release becomes a DRAFT GitHub release with the three packages and
+  # their checksums attached (not the symbols, which stay this run's artifacts)
+  # and notes generated from the commits; the owner reads it and publishes it,
+  # or not. A draft made by an earlier run for the tag gets this run's files
+  # instead; a published release is never changed. Runs by hand stop at the
+  # artifacts. The one job that may write to the repository.
+  publish:
+    name: Draft GitHub release
+    needs: [number, windows, linux]
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref_type == 'tag' && needs.windows.result == 'success' && needs.linux.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download the Windows zips
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: windows-dist
+          path: packages
+      - name: Download the Linux tarball
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: linux-dist
+          path: packages
+
+      - name: Draft release
+        working-directory: packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.number.outputs.expected }}
+        run: |
+          ls -l
+          # The packages by name, and nothing else (a package unpacked, a file
+          # missing).
+          files=(
+            "MarqueeLauncher-$VERSION-windows-x64.zip"
+            "MarqueeAsio-$VERSION-windows-x64.zip"
+            "MarqueeLauncher-$VERSION-linux-x86_64.tar.gz"
+          )
+          for f in "${files[@]}"; do
+            [ -f "$f" ] || { echo "::error::$f is missing"; exit 1; }
+          done
+          found=(*)
+          if [ ${#found[@]} -ne ${#files[@]} ]; then
+            echo "::error::expected the ${#files[@]} packages alone, found ${#found[@]} files"; exit 1
+          fi
+          sha256sum "${files[@]}" > SHA256SUMS.txt
+          files+=(SHA256SUMS.txt)
+          # gh finds a draft by its tag name too.
+          if draft=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null); then
+            if [ "$draft" != true ]; then
+              echo "::error::the release $TAG is published already; its files are left as they are"; exit 1
+            fi
+            gh release upload "$TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+            echo "The draft release $TAG has this run's packages."
+          else
+            gh release create "$TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY" \
+              --draft --verify-tag --title "Marquee Launcher $VERSION" --generate-notes
+            echo "Draft release $TAG made: publish it from the repository's Releases page."
+          fi
+          echo "Draft release: Marquee Launcher $VERSION ($TAG), not yet public." >> "$GITHUB_STEP_SUMMARY"

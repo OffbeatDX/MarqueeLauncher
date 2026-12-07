@@ -1,0 +1,54 @@
+[package]
+name = "marquee-asio"
+version = "0.1.0"
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+edition.workspace = true
+rust-version = "1.82"
+description = "Marquee ASIO: a virtual ASIO driver DLL that routes any ASIO host through a hardware ASIO driver owned by a separate audio host process, with live volume and an optional WASAPI loopback."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "MarqueeAsioHost"
+path = "src/host_main.rs"
+
+[dependencies]
+marquee-asio-shared = { path = "../marquee-asio-shared" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+# Low-level bits: GUID for the COM identity, MessageBoxW,
+# DisableThreadLibraryCalls, plus raw CoCreateInstance + registry for loading a
+# downstream ASIO driver (ASIO→ASIO routing).
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Com",
+    "Win32_System_Registry",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+    "Win32_System_IO",
+    "Win32_Storage_FileSystem",
+    "Win32_Security",
+] }
+# High-level COM wrappers for the WASAPI engine (device enumeration, IAudioClient,
+# IAudioRenderClient, format negotiation, the Pro Audio render thread).
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_Devices_Properties",
+] }

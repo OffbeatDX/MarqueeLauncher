@@ -1,0 +1,144 @@
+import { Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { Icon, FocusRing } from "widgets.slint";
+
+export component SectionLabel inherits HorizontalLayout {
+    in property <string> text;
+    height: 22px;
+    spacing: 9px;
+    Rectangle { width: 3px; height: parent.height; border-radius: Theme.radius-xs; background: Theme.accent-grad; }
+    VerticalLayout {
+        alignment: center;
+        Text { text: root.text; color: Theme.text1; font-size: Theme.font-section; font-weight: 800; letter-spacing: 1.5px; }
+    }
+}
+
+// One icon button in a CollapsibleSection header. `nav-focused` draws the
+// keyboard/gamepad focus ring; `active` tints it with the accent (e.g. a
+// toggled-on state).
+export struct DiscAction {
+    icon: string,
+    active: bool,
+    nav-focused: bool,
+}
+
+// A flat, collapsible section header that matches the plain SectionLabel look
+// (accent bar + title), plus a chevron and click-to-collapse. No card frame —
+// bordered cards are reserved for the list items inside. Clicking anywhere on
+// the header toggles; the optional action buttons intercept their own taps.
+export component CollapsibleSection inherits Rectangle {
+    in property <string> title;
+    in-out property <bool> expanded: true;
+    in property <[DiscAction]> actions: [];
+    // The header has the controller focus (it expands or collapses on accept).
+    in property <bool> nav-focused: false;
+    callback toggled(bool);
+    callback action(int);
+    VerticalLayout {
+        spacing: 0px;
+        Rectangle {
+            height: 30px;
+            border-radius: Theme.radius-md;
+            // `hta` sits behind the row; the accent bar, title, and chevron are
+            // non-interactive so taps fall through to it. Only the action buttons
+            // have their own touch areas and intercept.
+            background: hta.has-hover ? Theme.surface2.with-alpha(0.35) : transparent;
+            hta := TouchArea {
+                clicked => {
+                    root.expanded = !root.expanded;
+                    root.toggled(root.expanded);
+                }
+            }
+            HorizontalLayout {
+                spacing: 9px;
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    Rectangle { width: 3px; height: 22px; border-radius: Theme.radius-xs; background: Theme.accent-grad; }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    Text { text: root.title; color: Theme.text1; font-size: Theme.font-section; font-weight: 800; letter-spacing: 1.5px; }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                for a[i] in root.actions : VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    Rectangle {
+                        width: 28px;
+                        height: 24px;
+                        border-radius: Theme.radius-md;
+                        background: (ata.has-hover || a.nav-focused) ? Theme.surface2 : transparent;
+                        Icon {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            size: 15px;
+                            data: a.icon;
+                            tint: a.active ? Theme.accent-a
+                                : ((ata.has-hover || a.nav-focused) ? Theme.text1 : Theme.text3);
+                        }
+                        FocusRing { shown: a.nav-focused; radius: Theme.radius-sm; outset: 2px; }
+                        ata := TouchArea { clicked => { root.action(i); } }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    Icon {
+                        data: root.expanded ? Icons.chevron-down : Icons.chevron-right;
+                        size: 15px;
+                        tint: (hta.has-hover || root.nav-focused) ? Theme.text1 : Theme.text3;
+                    }
+                }
+            }
+            FocusRing { shown: root.nav-focused; }
+        }
+        Rectangle {
+            clip: self.height < inner.preferred-height;
+            height: root.expanded ? inner.preferred-height : 0px;
+            animate height { duration: Theme.dur-med; easing: ease-out; }
+            inner := VerticalLayout {
+                y: 0;
+                width: parent.width;
+                height: self.preferred-height;
+                padding-top: 8px;
+                spacing: 8px;
+                @children
+            }
+        }
+    }
+}
+
+export component StatTile inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    height: 74px;
+    border-radius: Theme.radius-lg;
+    border-width: 1px;
+    border-color: Theme.border;
+    background: Theme.field;
+    VerticalLayout {
+        alignment: center;
+        spacing: 4px;
+        Text { text: root.value; color: Theme.text1; font-size: Theme.font-display; font-weight: 800; horizontal-alignment: center; }
+        Text { text: root.label; color: Theme.text3; font-size: Theme.font-micro; font-weight: 700; letter-spacing: 1.5px; horizontal-alignment: center; }
+    }
+}
+
+
+// A setting's label (plus an optional hint under it) with its control on the
+// right: a select, a button, a slider's readout.
+export component SettingRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> hint;
+    spacing: 10px;
+    VerticalLayout {
+        horizontal-stretch: 1;
+        alignment: center;
+        spacing: 2px;
+        Text { text: root.label; color: Theme.text2; font-size: Theme.font-body; overflow: elide; }
+        if root.hint != "" : Text { text: root.hint; color: Theme.text3; font-size: Theme.font-caption; wrap: word-wrap; }
+    }
+    @children
+}

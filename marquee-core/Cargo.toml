@@ -1,0 +1,65 @@
+[package]
+name = "marquee-core"
+version = "1.0.0"
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+edition.workspace = true
+rust-version = "1.92"
+description = "Framework-independent launcher core: library, config, art cache, gamepad, launch, and ASIO integration."
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+json5 = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+log = "0.4"
+image = { version = "0.25", default-features = false, features = ["webp", "ico", "png", "jpeg"] }
+ureq = { version = "3", default-features = false, features = ["gzip"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
+sha2 = "0.11"
+marquee-asio-shared = { path = "../asio/marquee-asio-shared" }
+marquee-asio-admin = { path = "../asio/marquee-asio-admin" }
+
+[target.'cfg(windows)'.dependencies]
+ureq = { version = "3", default-features = false, features = ["native-tls"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_SystemInformation",
+    "Win32_System_Power",
+    "Win32_System_Com",
+    "Win32_System_Time",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_Storage_FileSystem",
+    "Win32_Devices_HumanInterfaceDevice",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_Input_Pointer",
+    "Win32_UI_Controls",
+    "Win32_UI_Shell",
+    "Win32_UI_Input_Touch",
+    "Win32_UI_Input",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_HiDpi",
+    "Win32_Media",
+] }
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Media_Audio",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+] }
+
+[target.'cfg(not(windows))'.dependencies]
+ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

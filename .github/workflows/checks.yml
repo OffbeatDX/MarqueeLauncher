@@ -1,0 +1,118 @@
+# The checks a commit has to pass: rustfmt, the tests, clippy with -D warnings,
+# each crate built on its own and the driver profile on Windows, and the
+# launcher's tests, clippy and build on Linux.
+#
+# Not triggered by anything itself. CI (ci.yml) calls it for every push and pull
+# request; the release workflow (release.yml) calls it before it builds
+# anything, so a tag on a commit that fails these produces no packages.
+name: Checks
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # No manifest/icon embedding: these jobs only check the code.
+  MARQUEE_SKIP_MANIFEST: "1"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  windows:
+    name: Windows
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # The toolchain rust-toolchain.toml names. The driver ships for 32-bit
+      # games too, and x86 has its own ABI paths, hence the second target.
+      - name: Rust (rust-toolchain.toml)
+        run: |
+          toolchain=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$toolchain" --profile minimal --component clippy,rustfmt --target i686-pc-windows-msvc
+          rustup default "$toolchain"
+          rustc --version
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref_name == github.event.repository.default_branch }}
+
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Test (x64, whole workspace)
+        run: cargo test --workspace
+      - name: Test driver crates (x86)
+        run: cargo test -p marquee-asio -p marquee-asio-shared -p marquee-asio-admin --lib --target i686-pc-windows-msvc
+
+      - name: Clippy (x64)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Clippy driver crates (x86)
+        run: cargo clippy -p marquee-asio -p marquee-asio-shared -p marquee-asio-admin -p asio-test-host --all-targets --target i686-pc-windows-msvc -- -D warnings
+
+      # Features unify across the workspace, so a crate missing a windows(-sys)
+      # feature can still build above. Build each one on its own.
+      - name: Build each crate alone
+        run: |
+          for p in marquee-build-version marquee-asio-shared marquee-asio-admin marquee-asio marquee-asio-tray asio-test-host marquee-core marquee-slint; do
+            cargo build -p "$p"
+          done
+
+      # What create-release.bat ships: panic=unwind, both architectures.
+      - name: Driver profile (x64)
+        run: cargo build --profile driver -p marquee-asio -p asio-test-host --target x86_64-pc-windows-msvc
+      - name: Driver profile (x86)
+        run: cargo build --profile driver -p marquee-asio -p asio-test-host --target i686-pc-windows-msvc
+
+  # The launcher on Linux: the Windows-only crates (the ASIO driver, its host
+  # and the tray app) aren't built here, only marquee-core, marquee-slint and
+  # the version crate its build script uses.
+  linux:
+    name: Linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig1-dev libxkbcommon-dev libwayland-dev libx11-dev \
+            libxcursor-dev libxi-dev libxrandr-dev libegl1-mesa-dev \
+            libgl1-mesa-dev pkg-config
+
+      - name: Rust (rust-toolchain.toml)
+        run: |
+          toolchain=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$toolchain" --profile minimal --component clippy,rustfmt
+          rustup default "$toolchain"
+          rustc --version
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref_name == github.event.repository.default_branch }}
+
+      - name: Test
+        run: cargo test -p marquee-core -p marquee-slint -p marquee-build-version
+      - name: Clippy
+        run: cargo clippy -p marquee-core -p marquee-slint -p marquee-build-version --all-targets -- -D warnings
+      - name: Build
+        run: cargo build -p marquee-slint
+      - name: Notices script smoke check (Linux)
+        env:
+          OUT: ${{ runner.temp }}/THIRD-PARTY-NOTICES-linux.txt
+        run: |
+          pwsh -NoProfile -File .cargo/third-party-notices.ps1 \
+            -App "Marquee Launcher" \
+            -Roots "marquee-slint" \
+            -Platforms "x86_64-unknown-linux-gnu" \
+            -Out "$OUT"

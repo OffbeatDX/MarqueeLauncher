@@ -1,0 +1,14 @@
+# Normalize line endings: store text as LF in the repo and check it out as LF
+# everywhere (stops the CRLF<->LF churn on Windows).
+* text=auto eol=lf
+
+# Windows batch scripts expect CRLF.
+*.bat text eol=crlf
+
+# Treat these as binary — never normalize.
+*.exe   binary
+*.png   binary
+*.ico   binary
+*.webp  binary
+*.jpg   binary
+*.jpeg  binary

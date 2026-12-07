@@ -1,0 +1,363 @@
+import { Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { Nav } from "stores.slint";
+import { IconButton } from "widgets.slint";
+import { FootLink } from "forms.slint";
+
+export component Scrim inherits Rectangle {
+    in property <bool> shown: true;
+    in property <float> shade: 0.45;
+    in property <duration> fade: Theme.dur-med;
+    callback dismiss();
+    background: Colors.black;
+    opacity: shown ? shade : 0.0;
+    animate opacity { duration: root.fade; }
+    TouchArea {
+        enabled: root.shown;
+        clicked => { root.dismiss(); }
+        // Swallow the wheel so it can't reach the carousel underneath (a
+        // panel's Flickable passes it on once it has nothing left to scroll).
+        scroll-event(ev) => { return accept; }
+    }
+}
+
+export component AccentHeader inherits VerticalLayout {
+    in property <string> title;
+    in property <bool> modal: false;
+    in property <bool> show-close: false;
+    callback close();
+    vertical-stretch: 0;
+    spacing: modal ? 14px : 16px;
+    HorizontalLayout {
+        height: modal ? 30px : 44px;
+        spacing: 12px;
+        Rectangle { width: 4px; border-radius: Theme.radius-xs; background: Theme.accent-grad; }
+        VerticalLayout {
+            alignment: center;
+            Text {
+                text: root.title;
+                color: Theme.text1;
+                font-size: modal ? Theme.font-title : Theme.font-heading;
+                font-weight: 800;
+            }
+        }
+        Rectangle { }
+        if show-close : VerticalLayout {
+            alignment: center;
+            IconButton { icon: Icons.close; clicked => { root.close(); } }
+        }
+    }
+    Rectangle { height: 1px; background: Theme.border; }
+}
+
+// Draggable scrollbar for a Flickable. The root is a wide invisible hit strip
+// pinned to the parent's right edge (the thumb itself is too thin to hit), and
+// `scrolled` reports the new content-y for the caller to apply.
+export component ScrollBar inherits Rectangle {
+    in property <length> track-width;
+    in property <length> track-height;
+    in property <length> content-height;
+    in property <length> scroll-y;
+    in property <length> offset-y: 0px;
+    in property <length> inset-right: 4px;
+    in property <float> alpha: 0.45;
+    in property <length> min-thumb: 36px;
+    callback scrolled(length);
+
+    property <length> max-scroll: max(1px, content-height - track-height);
+    property <length> thumb-height: max(min-thumb, track-height * track-height / content-height);
+    property <length> travel: max(1px, track-height - thumb-height);
+    property <length> thumb-y: travel * (-scroll-y / max-scroll);
+    // content-y when the current drag started, so the drag tracks the grab point.
+    property <length> grab-base;
+    property <bool> active: ta.has-hover || ta.pressed;
+
+    width: 14px;
+    height: track-height;
+    x: track-width - self.width;
+    y: offset-y;
+
+    function clamped(v: length) -> length {
+        min(0px, max(-root.max-scroll, v));
+    }
+
+    ta := TouchArea {
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down) {
+                if (self.mouse-y < root.thumb-y || self.mouse-y > root.thumb-y + root.thumb-height) {
+                    // Clicked the bare track: jump so the thumb centres on the click.
+                    root.grab-base = root.clamped((root.thumb-height / 2 - self.mouse-y) / root.travel * root.max-scroll);
+                    root.scrolled(root.grab-base);
+                } else {
+                    root.grab-base = root.scroll-y;
+                }
+            }
+        }
+        moved => {
+            root.scrolled(root.clamped(root.grab-base - (self.mouse-y - self.pressed-y) / root.travel * root.max-scroll));
+        }
+    }
+
+    Rectangle {
+        x: parent.width - self.width - root.inset-right;
+        y: root.thumb-y;
+        width: root.active ? 6px : 4px;
+        height: root.thumb-height;
+        border-radius: self.width / 2;
+        background: Theme.accent-a.with-alpha(root.active ? 1.0 : root.alpha);
+        animate width, background { duration: Theme.dur-fast; }
+    }
+}
+
+export component ModalCard inherits Rectangle {
+    in property <length> card-width;
+    in property <length> card-height: 0;
+    width: card-width;
+    height: card-height > 0 ? card-height : self.preferred-height;
+    background: Theme.surface-grad;
+    border-radius: Theme.radius-lg;
+    border-width: 1px;
+    border-color: Theme.border;
+    drop-shadow-blur: 30px;
+    drop-shadow-offset-y: 10px;
+    drop-shadow-color: Theme.shadow-pop;
+    clip: true;
+    TouchArea { }
+    @children
+}
+
+export component SlidePanel inherits Rectangle {
+    in property <bool> open;
+    in property <length> panel-width: 380px;
+    in property <length> anchor-width;
+    width: panel-width;
+    height: 100%;
+    property <float> slide: root.open ? 0.0 : 1.0;
+    x: anchor-width - self.width + self.slide * self.width;
+    // Fully closed panels sit just off-viewport; hide them so drop shadows can't bleed in.
+    visible: self.slide < 1.0;
+    animate slide { duration: Theme.dur-slow; easing: cubic-bezier(0.16, 1, 0.3, 1); }
+    @children
+}
+
+// The frame of a slide-in side panel (Settings, Stats, Controls): header with
+// a close button, a scrolling body holding the children, an optional row of
+// footer links, and a draggable scrollbar on the right edge.
+export component PanelShell inherits Rectangle {
+    in property <string> title;
+    in property <length> content-spacing: 18px;
+    // Footer links under the scroll area. The last one sits at the right edge.
+    in property <[string]> footer-links;
+    in property <int> footer-focus: -1;
+    callback close();
+    callback footer-link(int);
+    // A click that missed every control.
+    callback background-clicked();
+
+    // Controller/keyboard scrolling for read-only or capture-driven panels.
+    public function nav-scroll(delta: int) {
+        flick.content-y = max(min(0px, flick.content-y - delta * 120px),
+            min(0px, flick.height - flick.content-height));
+    }
+    // Scroll a fraction of the way down (0 = top, 1 = bottom): keeps the
+    // controller-focused row roughly in view.
+    public function scroll-to(fraction: float) {
+        flick.content-y = -Math.clamp(fraction, 0, 1) * max(0px, flick.content-height - flick.height);
+    }
+    // Pull the scroll back in range after the content got shorter.
+    public function clamp-scroll() {
+        flick.content-y = max(min(0px, flick.content-y), min(0px, flick.height - flick.content-height));
+    }
+
+    // Scroll just enough to bring a newly focused control into view, if it's
+    // inside this scroll area (Nav.reveal-*, written by FocusRing).
+    property <int> reveal-tick: Nav.reveal-tick;
+    changed reveal-tick => {
+        let left = flick.absolute-position.x;
+        let top = flick.absolute-position.y;
+        let margin = 12px;
+        if (Nav.reveal-x < left || Nav.reveal-x > left + flick.width) { return; }
+        let lowest = min(0px, flick.height - flick.content-height);
+        if (Nav.reveal-y < top + margin) {
+            flick.content-y = min(0px, flick.content-y + (top + margin - Nav.reveal-y));
+        } else if (Nav.reveal-y + Nav.reveal-h > top + flick.height - margin) {
+            flick.content-y = max(lowest, flick.content-y - (Nav.reveal-y + Nav.reveal-h - (top + flick.height - margin)));
+        }
+    }
+
+    background: Theme.panel-grad;
+    border-width: 1px;
+    border-color: Theme.border;
+    drop-shadow-blur: 26px;
+    drop-shadow-color: Theme.shadow-panel;
+    // Swallow clicks that miss a control, so they can't reach the scrim behind
+    // the panel and dismiss it.
+    TouchArea { clicked => { root.background-clicked(); } }
+    Rectangle { x: 0; y: 0; width: 2px; height: 100%; background: Theme.accent-grad; }
+
+    VerticalLayout {
+        padding: Theme.spacing-lg;
+        spacing: 18px;
+
+        AccentHeader { title: root.title; show-close: true; close => { root.close(); } }
+
+        Rectangle {
+            vertical-stretch: 1;
+            flick := Flickable {
+                content-width: self.width;
+                content-height: body.preferred-height + 8px;
+                // Inset from the viewport edge so the focus ring just outside a
+                // full-width control isn't clipped by it.
+                body := VerticalLayout {
+                    x: 4px;
+                    y: 4px;
+                    width: flick.width - 18px;
+                    spacing: root.content-spacing;
+                    @children
+                }
+            }
+        }
+
+        if root.footer-links.length > 0 : HorizontalLayout {
+            spacing: 18px;
+            for link[i] in root.footer-links : HorizontalLayout {
+                alignment: end;
+                horizontal-stretch: i > 0 && i == root.footer-links.length - 1 ? 1 : 0;
+                FootLink {
+                    label: link;
+                    nav-focused: root.footer-focus == i;
+                    clicked => { root.footer-link(i); }
+                }
+            }
+        }
+    }
+
+    // Outside the padded layout so it can sit flush with the panel edge.
+    if flick.content-height > flick.height + 1px : ScrollBar {
+        track-width: root.width;
+        track-height: flick.height;
+        offset-y: flick.absolute-position.y - root.absolute-position.y;
+        content-height: flick.content-height;
+        scroll-y: flick.content-y;
+        scrolled(y) => { flick.content-y = y; }
+    }
+}
+
+// Keeps a closed dialog on screen while it plays its exit: `shown` stays true
+// for `Theme.dur-modal-out` after `open` goes false. Use it as the dialog's
+// `if` condition, and pass `!open` to the dialog as `leaving`. It holds on
+// through an animated property rather than a timer, so it is in step with the
+// condition it feeds and stops on its own.
+export component Linger {
+    in property <bool> open;
+    property <float> presence: root.open ? 1 : 0;
+    animate presence { duration: root.open ? 0ms : Theme.dur-modal-out; }
+    out property <bool> shown: root.open || root.presence > 0;
+}
+
+// A centred modal dialog over a scrim: Escape or a click on the scrim cancels.
+// The body holds the children and scrolls when it is taller than the window.
+//
+// It arrives with a short entrance: the scrim fades in and the card fades and
+// rises `Theme.modal-rise` into place, flipped a frame after creation (as the
+// session recap does). Nothing waits on it: the controls take clicks, keys and
+// controller input from the first frame. Rings reporting their place for
+// scroll-into-view (Nav.reveal-*) move with the scroll area they are in, so
+// the rise doesn't skew that. With `leaving` (see Linger) it plays the exit
+// instead, and takes no more input.
+export component ModalOverlay inherits Rectangle {
+    in property <length> card-width: 560px;
+    in property <float> shade: 0.5;
+    in property <length> body-padding: 26px;
+    in property <length> body-spacing: 0px;
+    in property <bool> leaving: false;
+    callback cancel();
+    property <bool> up: false;
+    Timer {
+        interval: 16ms;
+        running: !root.up;
+        triggered => { root.up = true; }
+    }
+    property <bool> present: root.up && !root.leaving;
+    property <duration> motion: root.leaving ? Theme.dur-modal-out : Theme.dur-modal-in;
+    // The card's offset from its place: only this animates, so a card that
+    // changes height still re-centres at once.
+    property <length> rise: root.present ? 0px : (root.leaving ? Theme.modal-drop : Theme.modal-rise);
+    // Same curve as SlidePanel: fast off the mark, soft landing.
+    animate rise { duration: root.motion; easing: cubic-bezier(0.16, 1, 0.3, 1); }
+    // Scroll a fraction of the way down (0 = top, 1 = bottom).
+    public function scroll-to(fraction: float) {
+        flick.content-y = -Math.clamp(fraction, 0, 1) * max(0px, flick.content-height - flick.height);
+    }
+    width: 100%;
+    height: 100%;
+
+    // Scroll just enough to bring a newly focused control into view, if it's
+    // inside this scroll area (Nav.reveal-*, written by FocusRing).
+    property <int> reveal-tick: Nav.reveal-tick;
+    changed reveal-tick => {
+        let left = flick.absolute-position.x;
+        let top = flick.absolute-position.y;
+        let margin = 12px;
+        if (Nav.reveal-x < left || Nav.reveal-x > left + flick.width) { return; }
+        let lowest = min(0px, flick.height - flick.content-height);
+        if (Nav.reveal-y < top + margin) {
+            flick.content-y = min(0px, flick.content-y + (top + margin - Nav.reveal-y));
+        } else if (Nav.reveal-y + Nav.reveal-h > top + flick.height - margin) {
+            flick.content-y = max(lowest, flick.content-y - (Nav.reveal-y + Nav.reveal-h - (top + flick.height - margin)));
+        }
+    }
+
+    FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Escape) { root.cancel(); return accept; }
+            return reject;
+        }
+
+        // Under the scrim: in the frame before the scrim turns on, a click
+        // there still cancels.
+        TouchArea {
+            clicked => { if (!root.leaving) { root.cancel(); } }
+        }
+        Scrim {
+            shown: root.present;
+            shade: root.shade;
+            fade: root.motion;
+            dismiss => { root.cancel(); }
+        }
+
+        ModalCard {
+            card-width: min(root.card-width, root.width - 32px);
+            card-height: min(body.preferred-height, root.height - 48px);
+            x: (root.width - self.width) / 2;
+            y: (root.height - self.height) / 2 + root.rise;
+            opacity: root.present ? 1 : 0;
+            animate opacity { duration: root.motion; easing: ease-out; }
+
+            flick := Flickable {
+                width: 100%;
+                height: 100%;
+                content-width: self.width;
+                content-height: body.preferred-height;
+                body := VerticalLayout {
+                    width: parent.width;
+                    padding: root.body-padding;
+                    spacing: root.body-spacing;
+                    @children
+                }
+            }
+            if flick.content-height > flick.height + 1px : ScrollBar {
+                track-width: parent.width;
+                track-height: flick.height;
+                content-height: flick.content-height;
+                scroll-y: flick.content-y;
+                scrolled(y) => { flick.content-y = y; }
+            }
+        }
+
+        // Leaving: the card is going, so its controls take no more clicks.
+        if root.leaving : TouchArea {
+            scroll-event(ev) => { return accept; }
+        }
+    }
+}

@@ -1,0 +1,681 @@
+//! End-to-end headless tests for Marquee Launcher (Slint UI + `marquee-core`).
+//!
+//! Runs the real `AppWindow`, `MarqueeWindow`, `wiring::*`, `ui_model::*`,
+//! `panel_nav`, art cache, and disk persistence against isolated temporary
+//! directories using Slint's headless `TestingBackend` with software rendering.
+//!
+//! Optional visual inspection:
+//!   `MARQUEE_E2E_SNAPSHOT_DIR=target/e2e-snapshots cargo test -p marquee-slint --test e2e`
+//! writes real rendered PNGs of key screens (720p, 1080p, portrait, light/dark,
+//! PIN pad, Settings FocusRing, Session Recap, No Matches) so layout/theme
+//! changes can be visually verified alongside functional assertions.
+
+use i_slint_backend_testing::{
+    mock_elapsed_time, ElementHandle, TestingBackend, TestingBackendOptions,
+};
+use marquee_slint::artcache;
+use marquee_slint::config::{self, Config, GameEntry, GameStats, ServerProfile};
+use marquee_slint::e2e::{cleanup_dir, scratch_dir, TestApp};
+use marquee_slint::gamepad::Action;
+use marquee_slint::{
+    AppWindow, GameEdit, GameKind, GuardedAction, Kiosk, MarqueeWindow, MultiTouch, Nav,
+    PrefToggle, Prefs, Recap, Selection, Servers, SettingsSlot, Theme,
+};
+use slint::platform::PointerEventButton;
+use slint::{ComponentHandle, Model, ModelRc, PhysicalSize, VecModel};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::Duration;
+
+fn init_headless_backend() {
+    slint::platform::set_platform(Box::new(TestingBackend::new(TestingBackendOptions {
+        mock_time: true,
+        threading: true,
+        renderer_name: Some("software".into()),
+    })))
+    .expect("initialize Slint headless testing backend");
+}
+
+fn write_solid_png(path: &Path, w: u32, h: u32, rgba: [u8; 4]) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    let buf: Vec<u8> = std::iter::repeat_n(rgba, (w * h) as usize)
+        .flatten()
+        .collect();
+    let img = image::RgbaImage::from_raw(w, h, buf).expect("valid rgba buffer");
+    img.save(path).expect("write test png");
+}
+
+fn seed_config(dir: &Path, cfg: &mut Config) {
+    config::set_config_dir_override(Some(dir.to_path_buf()));
+    cfg.save_settings().expect("seed settings");
+    cfg.save_library().expect("seed library");
+    cfg.save_stats().expect("seed stats");
+    config::flush_saves();
+    config::set_config_dir_override(None);
+}
+
+fn make_game(name: &str, exe: &str, icon: &str, banner: &str) -> GameEntry {
+    GameEntry {
+        name: name.to_string(),
+        generic: true,
+        exe: exe.to_string(),
+        icon_path: icon.to_string(),
+        banner: (!banner.is_empty()).then(|| banner.to_string()),
+        ..GameEntry::default()
+    }
+}
+
+/// Two-tick settle: the first short tick instantiates conditional overlays and
+/// fires 16 ms `ModalOverlay`/`SessionRecap` entrance timers; the second tick
+/// completes slide/fade animations so snapshots and layout queries reflect the
+/// settled state.
+fn settle_ui() {
+    mock_elapsed_time(Duration::from_millis(25));
+    mock_elapsed_time(Duration::from_millis(650));
+}
+
+fn render_at(app: &AppWindow, width: u32, height: u32, label: &str) -> (u32, u32, bool) {
+    app.window().set_size(PhysicalSize::new(width, height));
+    app.set_viewport_w(width as i32);
+    app.set_viewport_h(height as i32);
+    settle_ui();
+
+    let snap = app
+        .window()
+        .take_snapshot()
+        .expect("software renderer snapshot succeeds");
+    let (w, h) = (snap.width(), snap.height());
+    let bytes = snap.as_bytes();
+    let has_non_zero = bytes.iter().any(|&b| b != 0);
+
+    if let Ok(dir) = std::env::var("MARQUEE_E2E_SNAPSHOT_DIR") {
+        if !dir.trim().is_empty() {
+            let out_dir = PathBuf::from(dir);
+            let _ = std::fs::create_dir_all(&out_dir);
+            if let Some(img) = image::RgbaImage::from_raw(w, h, bytes.to_vec()) {
+                let _ = img.save(out_dir.join(format!("{label}.png")));
+            }
+        }
+    }
+    (w, h, has_non_zero)
+}
+
+fn render_720p(app: &AppWindow, label: &str) -> (u32, u32, bool) {
+    render_at(app, 1280, 720, label)
+}
+
+fn scenario_fresh_boot_and_onboarding_wizard() {
+    let dir = scratch_dir("fresh_boot");
+    let t = TestApp::mount(dir.clone()).expect("mount fresh app");
+
+    assert!(
+        t.app.get_first_run(),
+        "empty config dir starts in first-run"
+    );
+    assert!(t.app.get_show_wizard(), "wizard shows on fresh install");
+    assert_eq!(t.app.get_games().row_count(), 0);
+    assert!(t.app.global::<Theme>().get_dark(), "default theme is dark");
+
+    // Verify accessibility/DOM query API works on the real Slint tree.
+    let elems: Vec<ElementHandle> =
+        ElementHandle::find_by_element_type_name(&t.app, "Text").collect();
+    assert!(!elems.is_empty(), "Slint element tree is inspectable");
+
+    let (w, h, non_zero) = render_720p(&t.app, "01_welcome_dark");
+    assert_eq!((w, h), (1280, 720));
+    assert!(non_zero, "rendered frame should contain visible pixels");
+
+    // Walk through the first-run wizard steps: Welcome -> Controller -> Server -> Games -> Finish.
+    assert_eq!(t.app.get_onboarding_step(), 0);
+    t.app.invoke_wizard_activate(0); // Get started
+    assert_eq!(t.app.get_onboarding_step(), 1);
+    t.app.invoke_wizard_activate(2); // Next from Controller
+    let next_step = t.app.get_onboarding_step();
+    if next_step == 2 {
+        t.app.invoke_wizard_activate(2); // Next from Server (Windows arcade)
+    }
+    assert_eq!(t.app.get_onboarding_step(), 3);
+    let finish_slot = t.app.get_wizard_slots() - 1;
+    t.app.invoke_wizard_activate(finish_slot);
+    assert!(!t.app.get_show_wizard(), "wizard closes on Finish");
+    assert!(t.app.get_welcome(), "empty library shows welcome hub");
+
+    drop(t);
+    cleanup_dir(&dir);
+}
+
+fn scenario_carousel_nav_favorites_reorder_and_persistence() {
+    let dir = scratch_dir("carousel");
+    let cover_a = dir.join("art").join("a.png");
+    let banner_a = dir.join("art").join("a_banner.png");
+    let cover_b = dir.join("art").join("b.png");
+    write_solid_png(&cover_a, 64, 64, [230, 50, 60, 255]);
+    write_solid_png(&banner_a, 160, 90, [40, 140, 240, 255]);
+    write_solid_png(&cover_b, 64, 64, [50, 210, 120, 255]);
+
+    let mut cfg = Config::default();
+    cfg.settings.sort_mode = "manual".to_string();
+    cfg.library.games = vec![
+        make_game(
+            "Alpha Beat",
+            "alpha.exe",
+            cover_a.to_str().unwrap(),
+            banner_a.to_str().unwrap(),
+        ),
+        make_game("Beta Rhythm", "beta.exe", cover_b.to_str().unwrap(), ""),
+        make_game("Gamma Arcade", "gamma.exe", "", ""),
+    ];
+    seed_config(&dir, &mut cfg);
+
+    {
+        let t = TestApp::mount(dir.clone()).expect("mount seeded carousel");
+        assert!(!t.app.get_first_run());
+        assert_eq!(t.app.get_games().row_count(), 3);
+        assert_eq!(t.app.get_focused_index(), 0);
+        assert_eq!(t.app.get_games().row_data(0).unwrap().name, "Alpha Beat");
+
+        // All 3 games are Generic with 0 favorites -> no dead category/fav chips!
+        assert_eq!(t.app.get_filter_chips().row_count(), 0);
+
+        // Navigate right via gamepad -> focus moves to Beta Rhythm.
+        t.send_pad_action(Action::NavRight, true);
+        assert_eq!(t.app.get_focused_index(), 1);
+
+        // Favorite Beta Rhythm via gamepad -> ★ Favorites chip appears dynamically.
+        t.send_pad_action(Action::Favorite, true);
+        assert!(t.app.get_games().row_data(1).unwrap().favorite);
+        assert_eq!(t.app.get_filter_chips().row_count(), 1);
+        assert_eq!(t.app.get_filter_chips().row_data(0).unwrap().id, "fav");
+
+        // Reorder Beta Rhythm left to index 0 via gamepad.
+        t.send_pad_action(Action::MoveLeft, true);
+        assert_eq!(t.app.get_focused_index(), 0);
+        assert_eq!(t.app.get_games().row_data(0).unwrap().name, "Beta Rhythm");
+        assert_eq!(t.app.get_games().row_data(1).unwrap().name, "Alpha Beat");
+
+        let (w, h, non_zero) = render_720p(&t.app, "02_carousel_seeded");
+        assert_eq!((w, h), (1280, 720));
+        assert!(non_zero);
+
+        t.flush_saves();
+    }
+
+    // Remount on the same directory and verify favorite + reorder persisted.
+    {
+        let t = TestApp::mount(dir.clone()).expect("remount after save");
+        assert_eq!(t.app.get_games().row_count(), 3);
+        let first = t.app.get_games().row_data(0).unwrap();
+        assert_eq!(first.name, "Beta Rhythm");
+        assert!(first.favorite, "favorite persisted across reload");
+    }
+
+    cleanup_dir(&dir);
+}
+
+fn scenario_search_smart_chips_sort_and_selection_remove() {
+    let dir = scratch_dir("search_remove");
+    let mut g_sdvx = GameEntry {
+        id: uuid::Uuid::new_v4(),
+        name: "Sound Voltex".to_string(),
+        folder: "C:\\Games\\SDVX".to_string(),
+        ..GameEntry::default()
+    };
+    let g_iidx = GameEntry {
+        id: uuid::Uuid::new_v4(),
+        name: "Beatmania IIDX".to_string(),
+        steam_appid: 12345,
+        ..GameEntry::default()
+    };
+    let g_chuni = make_game("Chunithm", "chuni.exe", "", "");
+    g_sdvx.favorite = true;
+
+    let mut cfg = Config::default();
+    cfg.settings.sort_mode = "manual".to_string();
+    cfg.stats.games.insert(
+        g_iidx.id,
+        GameStats {
+            launch_count: 10,
+            play_seconds: 7200,
+            last_played: 1_700_000_200,
+            ..GameStats::default()
+        },
+    );
+    cfg.stats.games.insert(
+        g_sdvx.id,
+        GameStats {
+            launch_count: 3,
+            play_seconds: 1800,
+            last_played: 1_700_000_500,
+            ..GameStats::default()
+        },
+    );
+    cfg.library.games = vec![g_sdvx, g_iidx, g_chuni];
+    seed_config(&dir, &mut cfg);
+
+    let t = TestApp::mount(dir.clone()).expect("mount search/sort test");
+    assert_eq!(t.app.get_games().row_count(), 3);
+
+    // Mixed library (spice + steam + generic + favorite) populates only present kinds + series!
+    let chip_ids: Vec<String> = (0..t.app.get_filter_chips().row_count())
+        .map(|i| t.app.get_filter_chips().row_data(i).unwrap().id.to_string())
+        .collect();
+    assert!(chip_ids.contains(&"fav".to_string()));
+    assert!(chip_ids.contains(&"kind:spice".to_string()));
+    assert!(chip_ids.contains(&"kind:steam".to_string()));
+    assert!(chip_ids.contains(&"kind:generic".to_string()));
+    assert!(
+        !chip_ids.contains(&"kind:sega".to_string()),
+        "empty segatools category should be hidden"
+    );
+
+    // Cycle Sort mode: Manual -> Recently played -> Most played -> Manual.
+    let prefs = t.app.global::<Prefs>();
+    prefs.invoke_sort_selected(2); // Most played -> IIDX (7200s) first!
+    assert_eq!(
+        t.app.get_games().row_data(0).unwrap().name,
+        "Beatmania IIDX"
+    );
+    prefs.invoke_sort_selected(1); // Recently played -> SDVX (last_played 500) first!
+    assert_eq!(t.app.get_games().row_data(0).unwrap().name, "Sound Voltex");
+    prefs.invoke_sort_selected(0); // Back to Manual
+
+    // Filter by non-matching search string -> shows No matches + Clear search button.
+    t.app.set_search_text("zzzzzz".into());
+    t.app.invoke_search_changed();
+    assert_eq!(t.app.get_games().row_count(), 0);
+    let (w, h, non_zero) = render_720p(&t.app, "06_no_matches_clear");
+    assert_eq!((w, h), (1280, 720));
+    assert!(non_zero);
+
+    // Click the real rendered "Clear search" button via Slint hit-testing!
+    let clear_btn = ElementHandle::find_by_element_type_name(&t.app, "Text")
+        .find(|el| el.accessible_label().as_deref() == Some("Clear search"))
+        .expect("Clear search button text should be rendered in No matches state");
+    clear_btn.mock_single_click(PointerEventButton::Left);
+    assert!(
+        t.app.get_search_text().is_empty(),
+        "clicking Clear search clears active search"
+    );
+    assert_eq!(t.app.get_games().row_count(), 3);
+
+    // Controller/keyboard Launch & Back also clear an active No matches search.
+    t.app.set_search_text("zzzzzz".into());
+    t.app.invoke_search_changed();
+    assert_eq!(t.app.get_games().row_count(), 0);
+    t.send_pad_action(Action::Launch, true);
+    assert!(t.app.get_search_text().is_empty());
+    assert_eq!(t.app.get_games().row_count(), 3);
+
+    t.app.set_search_text("Chuni".into());
+    t.app.invoke_search_changed();
+    assert_eq!(t.app.get_games().row_count(), 1);
+    assert_eq!(t.app.get_games().row_data(0).unwrap().name, "Chunithm");
+
+    // Pressing Back (Escape / B) clears the active search in one press.
+    t.send_pad_action(Action::Back, true);
+    assert!(t.app.get_search_text().is_empty());
+    assert_eq!(t.app.get_games().row_count(), 3);
+
+    // Multi-select item 1 (Beatmania IIDX), request remove, confirm remove.
+    t.app.global::<Selection>().invoke_toggle(1);
+    assert_eq!(t.app.global::<Selection>().get_count(), 1);
+    t.app
+        .global::<Kiosk>()
+        .invoke_guarded(GuardedAction::Remove);
+    assert!(t.app.global::<Selection>().get_confirm_open());
+    assert_eq!(t.app.global::<Selection>().get_remove_count(), 1);
+
+    t.app.global::<Selection>().invoke_confirm_remove();
+    assert!(!t.app.global::<Selection>().get_confirm_open());
+    assert_eq!(t.app.get_games().row_count(), 2);
+    assert_eq!(t.app.get_games().row_data(0).unwrap().name, "Sound Voltex");
+    assert_eq!(t.app.get_games().row_data(1).unwrap().name, "Chunithm");
+
+    t.flush_saves();
+    drop(t);
+
+    let t2 = TestApp::mount(dir.clone()).expect("remount after remove");
+    assert_eq!(t2.app.get_games().row_count(), 2);
+    drop(t2);
+    cleanup_dir(&dir);
+}
+
+fn scenario_game_and_server_editors() {
+    let dir = scratch_dir("editors");
+    let exe = dir.join("my_game.exe");
+    std::fs::write(&exe, b"stub").unwrap();
+
+    let mut cfg = Config::default();
+    cfg.settings.sort_mode = "manual".to_string();
+    seed_config(&dir, &mut cfg);
+
+    {
+        let t = TestApp::mount(dir.clone()).expect("mount editors test");
+        assert_eq!(t.app.get_games().row_count(), 0);
+
+        t.app.invoke_game_add();
+        assert!(t.app.get_game_editor_open());
+        let ed = t.app.global::<GameEdit>();
+        ed.set_kind(GameKind::Generic);
+        ed.set_name("Test Rhythm Game".into());
+        ed.set_target(exe.to_str().unwrap().into());
+        ed.set_args("--fullscreen".into());
+        ed.invoke_save();
+
+        assert!(
+            !t.app.get_game_editor_open(),
+            "editor closes after valid save (error: {})",
+            ed.get_error()
+        );
+        assert_eq!(t.app.get_games().row_count(), 1);
+        assert_eq!(
+            t.app.get_games().row_data(0).unwrap().name,
+            "Test Rhythm Game"
+        );
+
+        let srv = t.app.global::<Servers>();
+        srv.invoke_add();
+        assert!(t.app.get_server_editor_open());
+        srv.set_name("Local Arcade".into());
+        srv.set_url("http://127.0.0.1:8080".into());
+        srv.set_pcbid("0120A0B1C2D3E4F5".into());
+        srv.set_segatools(false);
+        srv.invoke_save();
+
+        assert!(
+            !t.app.get_server_editor_open(),
+            "server editor closes after valid save (error: {})",
+            srv.get_error()
+        );
+        assert_eq!(srv.get_names().row_count(), 1);
+        assert_eq!(srv.get_names().row_data(0).unwrap(), "Local Arcade");
+
+        t.flush_saves();
+    }
+
+    {
+        let t = TestApp::mount(dir.clone()).expect("remount after editors");
+        assert_eq!(t.app.get_games().row_count(), 1);
+        assert_eq!(
+            t.app.get_games().row_data(0).unwrap().name,
+            "Test Rhythm Game"
+        );
+        let srv = t.app.global::<Servers>();
+        assert_eq!(srv.get_names().row_count(), 1);
+        assert_eq!(srv.get_names().row_data(0).unwrap(), "Local Arcade");
+    }
+
+    cleanup_dir(&dir);
+}
+
+fn scenario_settings_theme_clock_and_reload() {
+    let dir = scratch_dir("settings");
+    let mut cfg = Config::default();
+    cfg.library.servers.push(ServerProfile {
+        name: "Default".to_string(),
+        url: "http://127.0.0.1:8080".to_string(),
+        pcbid: String::new(),
+        segatools: false,
+        keychip: String::new(),
+        ..ServerProfile::default()
+    });
+    seed_config(&dir, &mut cfg);
+
+    {
+        let t = TestApp::mount(dir.clone()).expect("mount settings test");
+        assert!(t.app.global::<Theme>().get_dark());
+        assert!(
+            t.app.get_welcome(),
+            "empty library with a server still shows clean welcome hub"
+        );
+
+        let prefs = t.app.global::<Prefs>();
+        let light_idx = (0..prefs.get_theme_names().row_count())
+            .find(|&i| {
+                prefs
+                    .get_theme_names()
+                    .row_data(i)
+                    .is_some_and(|s| s.to_ascii_lowercase().contains("light"))
+            })
+            .expect("light theme choice exists") as i32;
+        prefs.invoke_theme_selected(light_idx);
+        assert!(
+            !t.app.global::<Theme>().get_dark(),
+            "theme switched to light"
+        );
+
+        let was_12h = t.cfg.borrow().settings.clock_12h;
+        t.app.invoke_toggle_clock();
+        assert_eq!(t.cfg.borrow().settings.clock_12h, !was_12h);
+
+        let was_attract = prefs.get_attract();
+        prefs.invoke_toggled(PrefToggle::Attract, !was_attract);
+        assert_eq!(prefs.get_attract(), !was_attract);
+
+        let (w, h, non_zero) = render_720p(&t.app, "03_light_theme");
+        assert_eq!((w, h), (1280, 720));
+        assert!(non_zero);
+
+        t.flush_saves();
+    }
+
+    {
+        let t = TestApp::mount(dir.clone()).expect("remount settings test");
+        assert!(
+            !t.app.global::<Theme>().get_dark(),
+            "light theme persisted across reload"
+        );
+    }
+
+    cleanup_dir(&dir);
+}
+
+fn scenario_kiosk_pin_gate_and_controller_panel_nav() {
+    let dir = scratch_dir("pin_and_nav");
+    let mut cfg = Config::default();
+    cfg.settings.kiosk_pin = marquee_slint::pin::make_record("1234");
+    cfg.settings.kiosk_unlock_secs = 0;
+    cfg.library.games = vec![make_game("Arcade One", "one.exe", "", "")];
+    seed_config(&dir, &mut cfg);
+
+    let t = TestApp::mount(dir.clone()).expect("mount pin/nav test");
+    assert!(t.app.global::<Kiosk>().get_has_pin());
+
+    // Requesting Settings while PIN-locked opens the PIN pad, not Settings.
+    t.send_pad_action(Action::Settings, true);
+    assert!(t.app.get_pin_open());
+    assert!(!t.app.get_settings_open());
+
+    let (w, h, non_zero) = render_720p(&t.app, "04_pin_pad");
+    assert_eq!((w, h), (1280, 720));
+    assert!(non_zero);
+
+    // Wrong PIN shows error and keeps Settings closed.
+    let kiosk = t.app.global::<Kiosk>();
+    for d in ["9", "9", "9", "9"] {
+        kiosk.invoke_digit(d.into());
+    }
+    kiosk.invoke_ok();
+    assert!(t.app.get_pin_open());
+    assert!(!t.app.get_settings_open());
+    assert!(!kiosk.get_pad_error().is_empty());
+
+    // Correct PIN unlocks and opens Settings!
+    for d in ["1", "2", "3", "4"] {
+        kiosk.invoke_digit(d.into());
+    }
+    kiosk.invoke_ok();
+    assert!(!t.app.get_pin_open());
+    assert!(t.app.get_settings_open());
+    // Let Settings open change-handler settle before sending controller nav.
+    settle_ui();
+
+    // 4-way gamepad panel navigation inside Settings -> FocusRing appears on Sort.
+    t.send_pad_action(Action::NavDown, true);
+    let slot_after_down = t.app.global::<Nav>().get_settings();
+    assert_ne!(
+        slot_after_down,
+        SettingsSlot::None,
+        "4-way NavDown focuses a Settings slot"
+    );
+    t.send_pad_action(Action::NavDown, true);
+    let slot_second = t.app.global::<Nav>().get_settings();
+    assert_ne!(
+        slot_second, slot_after_down,
+        "second NavDown advances to the next Settings slot"
+    );
+
+    let (w, h, non_zero) = render_720p(&t.app, "05_settings_panel_nav");
+    assert_eq!((w, h), (1280, 720));
+    assert!(non_zero);
+
+    // Back closes Settings.
+    t.send_pad_action(Action::Back, true);
+    assert!(!t.app.get_settings_open());
+
+    // Unlock again to test 2-button horizontal arcade pad (`vertical: false`).
+    t.send_pad_action(Action::Settings, false);
+    for d in ["1", "2", "3", "4"] {
+        kiosk.invoke_digit(d.into());
+    }
+    kiosk.invoke_ok();
+    assert!(t.app.get_settings_open());
+    settle_ui();
+
+    t.send_pad_action(Action::NavRight, false);
+    assert_ne!(
+        t.app.global::<Nav>().get_settings(),
+        SettingsSlot::None,
+        "2-button pad walks Settings slots with NavRight"
+    );
+    t.send_pad_action(Action::Back, false);
+    assert!(!t.app.get_settings_open());
+
+    // Stats panel (unguarded) opens and closes via controller.
+    t.send_pad_action(Action::Stats, true);
+    assert!(t.app.get_stats_open());
+    t.send_pad_action(Action::Back, true);
+    assert!(!t.app.get_stats_open());
+
+    drop(t);
+    cleanup_dir(&dir);
+}
+
+fn scenario_multi_resolution_and_session_recap() {
+    let dir = scratch_dir("multi_res_recap");
+    let mut g1 = GameEntry {
+        id: uuid::Uuid::new_v4(),
+        name: "Sound Voltex Exceed Gear".to_string(),
+        folder: "C:\\Games\\SDVX".to_string(),
+        favorite: true,
+        ..GameEntry::default()
+    };
+    let g2 = GameEntry {
+        id: uuid::Uuid::new_v4(),
+        name: "beatmania IIDX Pinky Crush".to_string(),
+        folder: "C:\\Games\\IIDX".to_string(),
+        ..GameEntry::default()
+    };
+    let g3 = make_game("DDR World", "ddr.exe", "", "");
+    g1.args = vec!["-ea".to_string()];
+
+    let mut cfg = Config::default();
+    cfg.stats.games.insert(
+        g1.id,
+        GameStats {
+            launch_count: 24,
+            play_seconds: 18_500,
+            last_played: 1_700_000_000,
+            last_session: 2_400,
+            longest_session: 5_400,
+            ..GameStats::default()
+        },
+    );
+    cfg.library.games = vec![g1, g2, g3];
+    seed_config(&dir, &mut cfg);
+
+    let t = TestApp::mount(dir.clone()).expect("mount multi-res test");
+
+    // 1920x1080 desktop/cabinet layout.
+    let (w, h, ok) = render_at(&t.app, 1920, 1080, "07_carousel_1080p");
+    assert_eq!((w, h), (1920, 1080));
+    assert!(ok);
+
+    // 720x1280 portrait layout (vertical arcade cabinet / tate).
+    let (w, h, ok) = render_at(&t.app, 720, 1280, "08_carousel_portrait");
+    assert_eq!((w, h), (720, 1280));
+    assert!(ok);
+
+    // Session Recap overlay with milestone & record flourish.
+    let recap = t.app.global::<Recap>();
+    recap.set_game("Sound Voltex Exceed Gear".into());
+    recap.set_session_secs(2415);
+    recap.set_total_secs(20915);
+    recap.set_plays(25);
+    recap.set_longest_secs(5400);
+    recap.set_new_record(true);
+    recap.set_milestone("25 plays".into());
+    recap.set_next_milestone("4h 11m to 10 hours".into());
+    let heat: Vec<i32> = (0..140).map(|i| i % 5).collect();
+    recap.set_heat(ModelRc::from(Rc::new(VecModel::from(heat))));
+    recap.invoke_open();
+    assert!(recap.get_shown());
+
+    let (w, h, ok) = render_720p(&t.app, "09_session_recap");
+    assert_eq!((w, h), (1280, 720));
+    assert!(ok);
+
+    drop(t);
+    cleanup_dir(&dir);
+}
+
+fn scenario_art_cache_mrg1_and_marquee_window() {
+    let dir = scratch_dir("art_and_marquee");
+    config::set_config_dir_override(Some(dir.clone()));
+
+    let banner = dir.join("red_banner.png");
+    write_solid_png(&banner, 128, 72, [225, 35, 45, 255]);
+
+    let first = artcache::ensure(banner.to_str().unwrap(), 128).expect("decode and cache art");
+    assert_eq!((first.width, first.height), (128, 72));
+    assert_eq!(first.rgba.len(), 128 * 72 * 4);
+    let (acc_a, _acc_b) = first.accents.expect("saturated red yields accent");
+    assert!(acc_a.0 > acc_a.1 && acc_a.0 > acc_a.2);
+
+    assert!(artcache::is_cached(banner.to_str().unwrap(), 128));
+    let second = artcache::ensure(banner.to_str().unwrap(), 128).expect("cache hit");
+    assert_eq!(second, first);
+
+    let marquee = MarqueeWindow::new().expect("create headless MarqueeWindow");
+    marquee.window().set_size(PhysicalSize::new(1280, 400));
+    settle_ui();
+    marquee.global::<MultiTouch>().set_pinch_active(false);
+    assert!(
+        !marquee.global::<MultiTouch>().get_pinch_active(),
+        "MultiTouch global accessible on MarqueeWindow"
+    );
+    let snap = marquee
+        .window()
+        .take_snapshot()
+        .expect("marquee software snapshot succeeds");
+    assert_eq!((snap.width(), snap.height()), (1280, 400));
+    assert!(snap.as_bytes().iter().any(|&b| b != 0));
+
+    config::set_config_dir_override(None);
+    cleanup_dir(&dir);
+}
+
+#[test]
+fn end_to_end_suite() {
+    init_headless_backend();
+    scenario_fresh_boot_and_onboarding_wizard();
+    scenario_carousel_nav_favorites_reorder_and_persistence();
+    scenario_search_smart_chips_sort_and_selection_remove();
+    scenario_game_and_server_editors();
+    scenario_settings_theme_clock_and_reload();
+    scenario_kiosk_pin_gate_and_controller_panel_nav();
+    scenario_multi_resolution_and_session_recap();
+    scenario_art_cache_mrg1_and_marquee_window();
+}

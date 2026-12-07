@@ -1,0 +1,83 @@
+import { Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { Game } from "types.slint";
+import { Icon, FallbackArt } from "widgets.slint";
+
+export component TileFace inherits Rectangle {
+    in property <Game> game;
+    in property <bool> highlighted;
+    in property <length> radius: Theme.radius-lg;
+    in property <length> letter-size: 74px;
+    in property <length> gradient-h: 80px;
+    in property <bool> show-favorite: false;
+    in property <bool> dim-unfocused: false;
+    // Picked for a bulk action: ringed and badged, and only lightly dimmed.
+    in property <bool> selected: false;
+    width: 100%;
+    height: 100%;
+    border-radius: radius;
+    border-width: selected ? 3px : 1.5px;
+    border-color: highlighted || selected ? Theme.accent-a : Theme.border;
+    background: Theme.surface;
+    clip: true;
+
+    FallbackArt {
+        game: root.game;
+        art: root.game.cover;
+        has-art: root.game.has-cover;
+        letter-size: root.letter-size;
+        opacity: !dim-unfocused || highlighted ? 1.0 : 0.86;
+    }
+    Rectangle {
+        y: parent.height - self.height;
+        height: gradient-h;
+        background: @linear-gradient(0deg, Theme.media-scrim, transparent);
+    }
+    if highlighted && dim-unfocused : Rectangle {
+        y: parent.height - self.height;
+        height: gradient-h;
+        background: @linear-gradient(0deg, Theme.accent-a.with-alpha(0.28), transparent);
+    }
+    Text {
+        x: 10px;
+        width: parent.width - 20px;
+        y: parent.height - self.height - 9px;
+        text: root.game.name;
+        color: Theme.media-ink;
+        font-size: Theme.font-body;
+        font-weight: 600;
+        horizontal-alignment: center;
+        overflow: elide;
+    }
+    if dim-unfocused : Rectangle {
+        background: Theme.media-bg;
+        opacity: highlighted ? 0.0 : (selected ? 0.2 : 0.48);
+    }
+    if selected : Rectangle {
+        background: Theme.accent-a.with-alpha(0.1);
+    }
+    if selected : Rectangle {
+        x: 8px;
+        y: 8px;
+        width: 24px;
+        height: 24px;
+        border-radius: self.width / 2;
+        background: Theme.accent-a;
+        drop-shadow-blur: 8px;
+        drop-shadow-color: Theme.shadow-soft;
+        Icon {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            size: 16px;
+            data: Icons.check;
+            tint: Theme.text-on-accent;
+        }
+    }
+    if show-favorite && root.game.favorite : Icon {
+        x: parent.width - self.width - 8px;
+        y: 8px;
+        size: 16px;
+        data: Icons.heart;
+        tint: Theme.favorite;
+    }
+}

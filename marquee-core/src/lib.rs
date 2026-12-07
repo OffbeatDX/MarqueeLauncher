@@ -1,0 +1,36 @@
+#![cfg_attr(not(test), warn(clippy::undocumented_unsafe_blocks))]
+
+pub mod appinfo;
+pub mod artcache;
+pub mod attract;
+pub mod chrome;
+pub mod clock;
+pub mod config;
+pub mod display;
+pub mod display_watch;
+pub mod gamepad;
+pub mod hints;
+pub mod hotkey_parse;
+pub mod http;
+pub mod input_fmt;
+pub mod launch;
+pub mod library;
+pub mod logging;
+pub mod monitor;
+pub mod palette;
+pub mod pin;
+pub mod platform;
+pub mod quickbind;
+pub mod scan;
+pub mod segatools;
+pub mod server;
+pub mod session;
+pub mod shuffle;
+pub mod sound;
+pub mod steam;
+pub mod timing;
+pub mod touch;
+pub mod touchroute;
+pub mod updater;
+pub mod window_math;
+pub mod zoom;

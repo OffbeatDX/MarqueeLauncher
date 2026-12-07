@@ -1,0 +1,64 @@
+import { Theme } from "theme.slint";
+import { ButtonKind } from "types.slint";
+import { FocusRing } from "widgets.slint";
+import { Btn } from "forms.slint";
+
+export component ModalFooter inherits HorizontalLayout {
+    in property <bool> is-new;
+    in-out property <bool> confirm-delete;
+    in property <bool> nav-focused-delete: false;
+    in property <bool> nav-focused-cancel: false;
+    in property <bool> nav-focused-save: false;
+    callback save();
+    callback delete();
+    callback cancel();
+    spacing: 10px;
+    if !root.is-new : Btn {
+        label: root.confirm-delete ? "Confirm remove?" : "Remove";
+        kind: ButtonKind.danger;
+        confirm: root.confirm-delete;
+        nav-focused: root.nav-focused-delete;
+        clicked => {
+            if (root.confirm-delete) { root.delete(); }
+            else { root.confirm-delete = true; }
+        }
+    }
+    Rectangle { horizontal-stretch: 1; }
+    Btn { label: "Cancel"; kind: ButtonKind.subtle; nav-focused: root.nav-focused-cancel; clicked => { root.cancel(); } }
+    Btn { label: "Save"; kind: ButtonKind.accent; nav-focused: root.nav-focused-save; clicked => { root.save(); } }
+}
+
+export component DeferredFocus {
+    callback do-focus();
+    property <bool> fired: false;
+    Timer {
+        interval: 1ms;
+        running: !root.fired;
+        triggered => { root.fired = true; root.do-focus(); }
+    }
+}
+
+export component SegPick inherits Rectangle {
+    in property <[string]> options;
+    // Ring around the whole picker; accept cycles the value from the editor.
+    in property <bool> nav-focused: false;
+    // The chosen option's index. The picker only reports picks; the owner
+    // stores the choice, so a value set elsewhere always shows.
+    in property <int> value;
+    callback picked(int);
+    height: Theme.control-h;
+    HorizontalLayout {
+        spacing: 10px;
+        for opt[i] in root.options : Rectangle {
+            property <bool> active: root.value == i;
+            border-radius: Theme.radius-md;
+            border-width: 1px;
+            border-color: self.active ? transparent : (ta.has-hover ? Theme.accent-a : Theme.border);
+            background: self.active ? Theme.accent-grad : Theme.surface2;
+            ta := TouchArea { clicked => { root.picked(i); } }
+            Text { width: 100%; height: 100%; text: opt; horizontal-alignment: center; vertical-alignment: center; font-size: Theme.font-body; font-weight: 700; color: parent.active ? Theme.text-on-accent : Theme.text2; }
+        }
+    }
+    FocusRing { shown: root.nav-focused; }
+}
+

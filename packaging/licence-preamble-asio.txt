@@ -1,0 +1,28 @@
+Marquee ASIO
+Copyright © 2026 Offbeat
+
+Marquee ASIO is free software: you can redistribute it and/or modify it under the
+terms of the GNU General Public License as published by the Free Software Foundation,
+either version 3 of the License, or (at your option) any later version.
+
+Marquee ASIO is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+PARTICULAR PURPOSE. See the GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License along with Marquee
+ASIO: it follows, below the line, and is at <https://www.gnu.org/licenses/>.
+
+Source code. The complete source code of this version, and of every other, is
+published with its release at <https://github.com/OffbeatDX/MarqueeLauncher>. If you
+pass this program on, the licence asks you to pass on the source with it or tell the
+recipient where to get it.
+
+Marquee ASIO includes open-source components, each under its own licence; they are
+listed, with their licence texts, in THIRD-PARTY-NOTICES.txt beside this file. Nothing
+here limits the rights those licences give you.
+
+ASIO is a trademark and software of Steinberg Media Technologies GmbH. Marquee ASIO
+does not include or derive from the Steinberg ASIO SDK.
+
+==============================================================================
+

@@ -1,0 +1,6 @@
+# The toolchain the workspace is built and checked with. rustup installs it on
+# the first cargo command in this folder, and the CI workflows read the version
+# from here, so a contributor's clippy and CI's agree on what is a warning.
+[toolchain]
+channel = "1.99.1"
+components = ["clippy", "rustfmt"]

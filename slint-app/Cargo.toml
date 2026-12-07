@@ -1,0 +1,59 @@
+[package]
+name = "marquee-slint"
+version = "1.0.0"
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+edition.workspace = true
+rust-version = "1.92"
+description = "Controller-driven game launcher for desktop and arcade cabinets."
+build = "build.rs"
+
+[dependencies]
+marquee-core = { path = "../marquee-core" }
+slint = { version = "1", default-features = false, features = [
+    "compat-1-2",
+    # The winit event filter: dead-key text Slint drops (see dead_keys.rs).
+    "unstable-winit-030",
+    "backend-winit",
+    "renderer-femtovg",
+] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+log = "0.4"
+rfd = "0.18"
+marquee-asio-shared = { path = "../asio/marquee-asio-shared" }
+# Driver registration, audio-endpoint enumeration and autostart, shared with the
+# standalone tray app. Also carries the embedded driver DLLs (its build.rs), so
+# both apps can only ever register the same bytes.
+marquee-asio-admin = { path = "../asio/marquee-asio-admin" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_Input_Pointer",
+    "Win32_UI_Shell",
+    "Win32_UI_Input_Touch",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_HiDpi",
+] }
+
+[dev-dependencies]
+i-slint-backend-testing = { version = "1", features = ["renderer-software"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[build-dependencies]
+slint-build = "1"
+# Works out APP_VERSION, for this build script and the tray app's alike.
+marquee-build-version = { path = "../build-version" }
+
+[target.'cfg(windows)'.build-dependencies]
+embed-manifest = "1"
+winresource = "0.1"
+
+# NOTE: build profiles ([profile.release] etc.) now live in the workspace-root
+# Cargo.toml — Cargo ignores profile sections in non-root workspace members.

@@ -1,0 +1,7 @@
+# Release builds remap this machine's paths (user profile, cargo and rustup
+# homes, the checkout) out of the binaries. The prefixes differ per machine, so
+# create-release.bat computes them at release time with release-remap.ps1 and
+# passes the result to cargo with --config, instead of hard-coding them here.
+#
+# Note for anything added here: a RUSTFLAGS environment variable replaces
+# config `rustflags` entirely; release-remap.ps1 folds it into its own file.

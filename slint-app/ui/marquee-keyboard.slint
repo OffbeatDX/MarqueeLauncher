@@ -1,0 +1,188 @@
+import { Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { MultiTouch } from "multitouch.slint";
+import { Icon } from "widgets.slint";
+import { CtlBtn } from "marquee-keypad.slint";
+
+component KbBtn inherits Rectangle {
+    in property <string> label;
+    in property <string> lo;
+    in property <string> up;
+    in property <bool> caps: false;
+    in property <int> vk;
+    in property <length> kw: 72px;
+    in property <length> kh: 72px;
+    in property <length> label-size: 24px;
+    in property <float> text-scale: 1.0;
+    in property <bool> repeat: false;
+    in property <bool> active: false;
+    // Cleared while the keyboard card is closed or animating shut (see KeypadKey).
+    in property <bool> interactive: true;
+    callback pressed(int);
+    // Extra contacts bypass `ka` entirely (see multitouch.slint); folding them
+    // into `down` gives them the same press semantics, auto-repeat included.
+    property <bool> mt: root.interactive && MultiTouch.inside(
+        root.absolute-position.x, root.absolute-position.y, root.width, root.height);
+    changed mt => { if (root.mt && !root.repeat) { root.pressed(root.vk); } }
+    property <bool> lit: ka.pressed || root.active || root.mt;
+    property <bool> down: ka.pressed || root.mt;
+    property <bool> auto: false;
+    property <string> shown: root.lo != "" ? (root.caps ? root.up : root.lo) : root.label;
+    width: kw;
+    height: kh;
+    border-radius: Theme.radius-md;
+    background: root.lit ? Theme.accent-a : Theme.surface2;
+    border-width: 1px;
+    border-color: root.lit ? Theme.accent-a : Theme.border;
+    animate background, border-color { duration: Theme.dur-fast; easing: ease-out; }
+    Text {
+        width: 100%;
+        height: 100%;
+        text: root.shown;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        color: root.lit ? Theme.text-on-accent : Theme.text1;
+        font-size: root.label-size * root.text-scale;
+        font-weight: 700;
+    }
+    changed down => {
+        if (root.down) { if (root.repeat) { root.pressed(root.vk); } }
+        else { root.auto = false; }
+    }
+    Timer {
+        interval: 1000ms;
+        running: root.repeat && root.down && !root.auto;
+        triggered => { root.auto = true; }
+    }
+    Timer {
+        interval: 60ms;
+        running: root.repeat && root.down && root.auto;
+        triggered => { root.pressed(root.vk); }
+    }
+    ka := TouchArea { enabled: root.interactive; clicked => { if (!root.repeat) { root.pressed(root.vk); } } }
+}
+
+export component Keyboard inherits Rectangle {
+    in-out property <bool> open: false;
+    in-out property <bool> ctrl-on: false;
+    in-out property <bool> alt-on: false;
+    in-out property <bool> caps: false;
+    callback key(int, bool, bool, bool);
+    function emit(vk: int) {
+        root.key(vk, root.ctrl-on, root.alt-on, root.caps && vk >= 65 && vk <= 90);
+        root.ctrl-on = false;
+        root.alt-on = false;
+    }
+    width: 100%;
+    height: 100%;
+    property <length> margin: 28px;
+    property <length> tgl-w: 176px;
+    property <length> tgl-h: 56px;
+    property <length> tgl-x: (root.width - root.tgl-w) / 2;
+    property <length> tgl-y: root.height - root.tgl-h - root.margin;
+    property <float> ks: min(1.0, max(320px, root.width - 2 * root.margin) / 984px);
+    property <length> kp: 16px * root.ks;
+    property <length> ku: 72px * root.ks;
+    property <length> kg: 8px * root.ks;
+    property <length> sx: root.ku + root.kg;
+    property <length> sy: 94px * root.ks;
+    // `out` so the window can tell what an open card covers.
+    out property <length> card-w: 984px * root.ks;
+    out property <length> card-h: 386px * root.ks;
+    out property <length> card-x: (root.width - root.card-w) / 2;
+    out property <length> card-y: root.tgl-y - 12px - root.card-h;
+
+    Rectangle {
+        x: root.tgl-x;
+        y: root.tgl-y;
+        width: root.tgl-w;
+        height: root.tgl-h;
+        border-radius: Theme.radius-md;
+        background: tgl.pressed ? Theme.surface2 : Theme.surface;
+        border-width: 1px;
+        border-color: root.open ? Theme.accent-a : Theme.border;
+        HorizontalLayout {
+            width: 100%;
+            height: 100%;
+            alignment: center;
+            spacing: 10px;
+            VerticalLayout {
+                alignment: center;
+                Icon { size: 28px; data: Icons.keyboard; tint: root.open ? Theme.accent-a : Theme.text1; }
+            }
+            VerticalLayout {
+                alignment: center;
+                Text {
+                    text: "Keyboard";
+                    color: root.open ? Theme.accent-ink : Theme.text1;
+                    font-size: Theme.font-section;
+                    font-weight: 700;
+                }
+            }
+        }
+        tgl := TouchArea { clicked => { root.open = !root.open; } }
+    }
+
+    // Slide up + fade in/out (see the Keypad card for the pattern); `interactive`
+    // gates every key on `open` so a fading or hidden key can't be tapped.
+    Rectangle {
+        property <float> t: root.open ? 0.0 : 1.0;
+        animate t { duration: Theme.dur-med; easing: cubic-bezier(0.16, 1, 0.3, 1); }
+        visible: root.open || self.t < 1.0;
+        opacity: 1.0 - self.t;
+        width: root.card-w;
+        height: root.card-h;
+        x: root.card-x;
+        y: root.card-y + self.t * 12px;
+        border-radius: Theme.radius-lg;
+        background: Theme.surface;
+        border-width: 1px;
+        border-color: Theme.border;
+        drop-shadow-blur: 30px;
+        drop-shadow-color: Theme.shadow-pop;
+        TouchArea { enabled: root.open; }
+
+        KbBtn { x: root.kp + 0 * root.sx; y: root.kp + 0 * root.sy; kw: root.ku; kh: root.ku; text-scale: root.ks; lo: "q"; up: "Q"; vk: 81; caps: root.caps; interactive: root.open; pressed(v) => { root.emit(v); } }
+        KbBtn { x: root.kp + 1 * root.sx; y: root.kp + 0 * root.sy; kw: root.ku; kh: root.ku; text-scale: root.ks; lo: "w"; up: "W"; vk: 87; caps: root.caps; interactive: root.open; pressed(v) => { root.emit(v); } }
+        KbBtn { x: root.kp + 2 * root.sx; y: root.kp + 0 * root.sy; kw: root.ku; kh: root.ku; text-scale: root.ks; lo: "e"; up: "E"; vk: 69; caps: root.caps; interactive: root.open; pressed(v) => { root.emit(v); } }
+        KbBtn { x: root.kp + 3 * root.sx; y: root.kp + 0 * root.sy; kw: root.ku; kh: root.ku; text-scale: root.ks; lo: "r"; up: "R"; vk: 82; caps: root.caps; interactive: root.open; pressed(v) => { root.emit(v); } }
+        KbBtn { x: root.kp + 4 * root.sx; y: root.kp + 0 * root.sy; kw: root.ku; kh: root.ku; text-scale: root.ks; lo: "t"; up: "T"; vk: 84; caps: root.caps; interactive: root.open; pressed(v) => { root.emit(v); } }
+        KbBtn { x: root.kp + 5 * root.sx; y: root.kp + 0 * root.sy; kw: root.ku; kh: root.ku; text-scale: root.ks; lo: "y"; up: "Y"; vk: 89; caps: root.caps; interactive: root.open; pressed(v) => { root.emit(v); } }
+        KbBtn { x: root.kp + 6 * root.sx; y: root.kp + 0 * root.sy; kw: root.ku; kh: root.ku; text-scale: root.ks; lo: "u"; up: "U"; vk: 85; caps: root.caps; interactive: root.open; pressed(v) => { root.emit(v); } }
+        KbBtn { x: root.kp + 7 * root.sx; y: root.kp + 0 * root.sy; kw: root.ku; kh: root.ku; text-scale: root.ks; lo: "i"; up: "I"; vk: 73; caps: root.caps; interactive: root.open; pressed(v) => { root.emit(v); } }
+        KbBtn { x: root.kp + 8 * root.sx; y: root.kp + 0 * root.sy; kw: root.ku; kh: root.ku; text-scale: root.ks; lo: "o"; up: "O"; vk: 79; caps: root.caps; interactive: root.open; pressed(v) => { root.emit(v); } }
+        KbBtn { x: root.kp + 9 * root.sx; y: root.kp + 0 * root.sy; kw: root.ku; kh: root.ku; text-scale: root.ks; lo: "p"; up: "P"; vk: 80; caps: root.caps; interactive: root.open; pressed(v) => { root.emit(v); } }
+        KbBtn { x: root.kp + 10 * root.sx; y: root.kp + 0 * root.sy; kw: root.sx + root.ku; kh: root.ku; text-scale: root.ks; label: "Back"; vk: 8; label-size: 18px; repeat: true; interactive: root.open; pressed(v) => { root.emit(v); } }
+
+        KbBtn { x: root.kp + root.sx / 2 + 0 * root.sx; y: root.kp + 1 * root.sy; kw: root.ku; kh: root.ku; text-scale: root.ks; lo: "a"; up: "A"; vk: 65; caps: root.caps; interactive: root.open; pressed(v) => { root.emit(v); } }
+        KbBtn { x: root.kp + root.sx / 2 + 1 * root.sx; y: root.kp + 1 * root.sy; kw: root.ku; kh: root.ku; text-scale: root.ks; lo: "s"; up: "S"; vk: 83; caps: root.caps; interactive: root.open; pressed(v) => { root.emit(v); } }
+        KbBtn { x: root.kp + root.sx / 2 + 2 * root.sx; y: root.kp + 1 * root.sy; kw: root.ku; kh: root.ku; text-scale: root.ks; lo: "d"; up: "D"; vk: 68; caps: root.caps; interactive: root.open; pressed(v) => { root.emit(v); } }
+        KbBtn { x: root.kp + root.sx / 2 + 3 * root.sx; y: root.kp + 1 * root.sy; kw: root.ku; kh: root.ku; text-scale: root.ks; lo: "f"; up: "F"; vk: 70; caps: root.caps; interactive: root.open; pressed(v) => { root.emit(v); } }
+        KbBtn { x: root.kp + root.sx / 2 + 4 * root.sx; y: root.kp + 1 * root.sy; kw: root.ku; kh: root.ku; text-scale: root.ks; lo: "g"; up: "G"; vk: 71; caps: root.caps; interactive: root.open; pressed(v) => { root.emit(v); } }
+        KbBtn { x: root.kp + root.sx / 2 + 5 * root.sx; y: root.kp + 1 * root.sy; kw: root.ku; kh: root.ku; text-scale: root.ks; lo: "h"; up: "H"; vk: 72; caps: root.caps; interactive: root.open; pressed(v) => { root.emit(v); } }
+        KbBtn { x: root.kp + root.sx / 2 + 6 * root.sx; y: root.kp + 1 * root.sy; kw: root.ku; kh: root.ku; text-scale: root.ks; lo: "j"; up: "J"; vk: 74; caps: root.caps; interactive: root.open; pressed(v) => { root.emit(v); } }
+        KbBtn { x: root.kp + root.sx / 2 + 7 * root.sx; y: root.kp + 1 * root.sy; kw: root.ku; kh: root.ku; text-scale: root.ks; lo: "k"; up: "K"; vk: 75; caps: root.caps; interactive: root.open; pressed(v) => { root.emit(v); } }
+        KbBtn { x: root.kp + root.sx / 2 + 8 * root.sx; y: root.kp + 1 * root.sy; kw: root.ku; kh: root.ku; text-scale: root.ks; lo: "l"; up: "L"; vk: 76; caps: root.caps; interactive: root.open; pressed(v) => { root.emit(v); } }
+        KbBtn { x: root.kp + root.sx / 2 + 9 * root.sx; y: root.kp + 1 * root.sy; kw: 1.5 * root.sx + root.ku; kh: root.ku; text-scale: root.ks; label: "Enter"; vk: 13; label-size: 18px; interactive: root.open; pressed(v) => { root.emit(v); } }
+
+        KbBtn { x: root.kp + 0 * root.sx; y: root.kp + 2 * root.sy; kw: root.ku; kh: root.ku; text-scale: root.ks; label: "Caps"; vk: 0; label-size: 16px; active: root.caps; interactive: root.open; pressed => { root.caps = !root.caps; } }
+        KbBtn { x: root.kp + 1 * root.sx; y: root.kp + 2 * root.sy; kw: root.ku; kh: root.ku; text-scale: root.ks; lo: "z"; up: "Z"; vk: 90; caps: root.caps; interactive: root.open; pressed(v) => { root.emit(v); } }
+        KbBtn { x: root.kp + 2 * root.sx; y: root.kp + 2 * root.sy; kw: root.ku; kh: root.ku; text-scale: root.ks; lo: "x"; up: "X"; vk: 88; caps: root.caps; interactive: root.open; pressed(v) => { root.emit(v); } }
+        KbBtn { x: root.kp + 3 * root.sx; y: root.kp + 2 * root.sy; kw: root.ku; kh: root.ku; text-scale: root.ks; lo: "c"; up: "C"; vk: 67; caps: root.caps; interactive: root.open; pressed(v) => { root.emit(v); } }
+        KbBtn { x: root.kp + 4 * root.sx; y: root.kp + 2 * root.sy; kw: root.ku; kh: root.ku; text-scale: root.ks; lo: "v"; up: "V"; vk: 86; caps: root.caps; interactive: root.open; pressed(v) => { root.emit(v); } }
+        KbBtn { x: root.kp + 5 * root.sx; y: root.kp + 2 * root.sy; kw: root.ku; kh: root.ku; text-scale: root.ks; lo: "b"; up: "B"; vk: 66; caps: root.caps; interactive: root.open; pressed(v) => { root.emit(v); } }
+        KbBtn { x: root.kp + 6 * root.sx; y: root.kp + 2 * root.sy; kw: root.ku; kh: root.ku; text-scale: root.ks; lo: "n"; up: "N"; vk: 78; caps: root.caps; interactive: root.open; pressed(v) => { root.emit(v); } }
+        KbBtn { x: root.kp + 7 * root.sx; y: root.kp + 2 * root.sy; kw: root.ku; kh: root.ku; text-scale: root.ks; lo: "m"; up: "M"; vk: 77; caps: root.caps; interactive: root.open; pressed(v) => { root.emit(v); } }
+        KbBtn { x: root.kp + 8 * root.sx; y: root.kp + 2 * root.sy; kw: root.ku; kh: root.ku; text-scale: root.ks; label: "-"; vk: 189; interactive: root.open; pressed(v) => { root.emit(v); } }
+        KbBtn { x: root.kp + 9 * root.sx; y: root.kp + 2 * root.sy; kw: root.ku; kh: root.ku; text-scale: root.ks; label: "."; vk: 190; interactive: root.open; pressed(v) => { root.emit(v); } }
+        KbBtn { x: root.kp + 10 * root.sx; y: root.kp + 2 * root.sy; kw: root.ku; kh: root.ku; text-scale: root.ks; label: "↑"; vk: 38; interactive: root.open; pressed(v) => { root.emit(v); } }
+        KbBtn { x: root.kp + 11 * root.sx; y: root.kp + 2 * root.sy; kw: root.ku; kh: root.ku; text-scale: root.ks; label: "Del"; vk: 46; label-size: 16px; interactive: root.open; pressed(v) => { root.emit(v); } }
+
+        KbBtn { x: root.kp; y: root.kp + 3 * root.sy; kw: 110px * root.ks; kh: root.ku; text-scale: root.ks; label: "Ctrl"; vk: 0; label-size: 16px; active: root.ctrl-on; interactive: root.open; pressed => { root.ctrl-on = !root.ctrl-on; } }
+        KbBtn { x: root.kp + 118px * root.ks; y: root.kp + 3 * root.sy; kw: 110px * root.ks; kh: root.ku; text-scale: root.ks; label: "Alt"; vk: 0; label-size: 16px; active: root.alt-on; interactive: root.open; pressed => { root.alt-on = !root.alt-on; } }
+        KbBtn { x: root.kp + 236px * root.ks; y: root.kp + 3 * root.sy; kw: 476px * root.ks; kh: root.ku; text-scale: root.ks; label: "Space"; vk: 32; label-size: 16px; repeat: true; interactive: root.open; pressed(v) => { root.emit(v); } }
+        KbBtn { x: root.kp + 9 * root.sx; y: root.kp + 3 * root.sy; kw: root.ku; kh: root.ku; text-scale: root.ks; label: "←"; vk: 37; interactive: root.open; pressed(v) => { root.emit(v); } }
+        KbBtn { x: root.kp + 10 * root.sx; y: root.kp + 3 * root.sy; kw: root.ku; kh: root.ku; text-scale: root.ks; label: "↓"; vk: 40; interactive: root.open; pressed(v) => { root.emit(v); } }
+        KbBtn { x: root.kp + 11 * root.sx; y: root.kp + 3 * root.sy; kw: root.ku; kh: root.ku; text-scale: root.ks; label: "→"; vk: 39; interactive: root.open; pressed(v) => { root.emit(v); } }
+    }
+}
