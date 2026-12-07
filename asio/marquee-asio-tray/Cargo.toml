@@ -23,7 +23,7 @@ serde_json = "1"
 [target.'cfg(windows)'.dependencies]
 # Pure Win32 — no Slint. This is a background-resident app, so it has no
 # business holding a GPU context and a windowing runtime open for two faders.
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",

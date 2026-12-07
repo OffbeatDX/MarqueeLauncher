@@ -25,7 +25,7 @@ serde_json = "1"
 # Low-level bits: GUID for the COM identity, MessageBoxW,
 # DisableThreadLibraryCalls, plus raw CoCreateInstance + registry for loading a
 # downstream ASIO driver (ASIO→ASIO routing).
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_System_LibraryLoader",
     "Win32_System_Com",
