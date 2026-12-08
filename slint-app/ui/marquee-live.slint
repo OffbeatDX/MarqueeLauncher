@@ -1,0 +1,149 @@
+import { Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { Game } from "types.slint";
+import { Format } from "format.slint";
+import { Icon, FallbackArt } from "widgets.slint";
+
+// The marquee while a game runs: the game's banner as a lit strip with what's
+// playing and the session timer, and the stop button under it. It dims and
+// blocks the grid behind; the fader rail, keypads, keyboard and clock are
+// declared after it in MarqueeWindow, so they stay on top and live.
+export component MarqueeLive inherits Rectangle {
+    in property <Game> game;
+    in property <int> elapsed;
+    in property <bool> can-stop: true;
+    in property <bool> stop-armed;
+    in property <length> strip-x;
+    in property <length> strip-y;
+    in property <length> strip-w;
+    in property <length> strip-h;
+    callback request-stop();
+
+    // Flipped a frame after creation so the strip slides and fades in.
+    property <bool> up: false;
+    Timer {
+        interval: 16ms;
+        running: !root.up;
+        triggered => { root.up = true; }
+    }
+
+    Rectangle { background: Theme.bg.with-alpha(0.88); }
+    TouchArea {
+        scroll-event(ev) => { return accept; }
+    }
+
+    Rectangle {
+        x: root.strip-x;
+        y: root.strip-y + (root.up ? 0px : 20px);
+        width: root.strip-w;
+        height: root.strip-h;
+        opacity: root.up ? 1.0 : 0.0;
+        animate y, opacity { duration: Theme.dur-slow; easing: cubic-bezier(0.16, 1, 0.3, 1); }
+
+        // Backlight: the game's colour glowing out around the strip.
+        Rectangle {
+            border-radius: Theme.radius-xl;
+            background: Theme.media-bg;
+            drop-shadow-blur: 60px;
+            drop-shadow-color: Theme.accent-a.with-alpha(0.45);
+        }
+        Rectangle {
+            border-radius: Theme.radius-xl;
+            clip: true;
+            FallbackArt {
+                game: root.game;
+                art: root.game.banner;
+                has-art: root.game.has-banner;
+                letter-size: 140px;
+            }
+            Rectangle {
+                background: @linear-gradient(90deg, Theme.media-scrim 0%, #00000055 50%, #000000cc 100%);
+            }
+            VerticalLayout {
+                x: 36px;
+                y: parent.height - self.height - 28px;
+                width: parent.width * 0.6;
+                height: self.preferred-height;
+                spacing: 4px;
+                Text {
+                    text: "NOW PLAYING";
+                    color: Theme.accent-a;
+                    font-size: 15px;
+                    font-weight: 700;
+                    letter-spacing: 3px;
+                }
+                Text {
+                    text: root.game.name;
+                    color: Theme.media-ink;
+                    font-size: 60px;
+                    font-weight: 900;
+                    font-italic: true;
+                    letter-spacing: -2px;
+                    overflow: elide;
+                }
+            }
+            VerticalLayout {
+                x: parent.width - self.width - 36px;
+                y: parent.height - self.height - 28px;
+                width: self.preferred-width;
+                height: self.preferred-height;
+                spacing: 2px;
+                Text {
+                    text: Format.elapsed(root.elapsed);
+                    color: Theme.media-ink;
+                    font-family: Theme.font-mono;
+                    font-size: 68px;
+                    horizontal-alignment: right;
+                }
+                Text {
+                    text: root.game.longest-session > 0
+                        ? "Longest " + Format.playtime(root.game.longest-session)
+                        : "First session";
+                    color: Theme.media-ink-2;
+                    font-size: Theme.font-body-lg;
+                    horizontal-alignment: right;
+                }
+            }
+        }
+        Rectangle {
+            border-radius: Theme.radius-xl;
+            border-width: 2px;
+            border-color: Theme.accent-a.with-alpha(0.7);
+        }
+    }
+
+    // Stop, with tap-again confirmation (MarqueeWindow.request-stop arms it).
+    Rectangle {
+        width: 360px;
+        height: 92px;
+        x: root.strip-x + (root.strip-w - self.width) / 2;
+        y: root.strip-y + root.strip-h + 36px;
+        opacity: root.can-stop ? (root.up ? 1.0 : 0.0) : 0.4;
+        animate opacity { duration: Theme.dur-slow; }
+        border-radius: Theme.radius-lg;
+        background: !root.can-stop ? Theme.media-disabled
+            : (sa.pressed ? Theme.danger-hover
+            : (root.stop-armed ? Theme.danger.brighter(0.2) : Theme.danger));
+        drop-shadow-blur: root.can-stop ? (root.stop-armed ? 36px : 16px) : 0px;
+        drop-shadow-color: Theme.danger-mid.with-alpha(root.stop-armed ? 0.7 : 0.4);
+        animate background, drop-shadow-blur { duration: Theme.dur-fast; easing: ease-out; }
+        HorizontalLayout {
+            alignment: center;
+            spacing: 12px;
+            VerticalLayout { alignment: center; Icon { size: 26px; data: Icons.stop; tint: Theme.media-ink; } }
+            VerticalLayout {
+                alignment: center;
+                Text {
+                    text: root.stop-armed ? "Tap again to stop" : "Stop game";
+                    color: Theme.media-ink;
+                    font-size: 26px;
+                    font-weight: 700;
+                }
+            }
+        }
+        sa := TouchArea {
+            enabled: root.can-stop;
+            clicked => { root.request-stop(); }
+        }
+    }
+}

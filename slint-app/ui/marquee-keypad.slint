@@ -1,0 +1,187 @@
+import { Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { Icon, KeypadKey } from "widgets.slint";
+
+struct KeyCell { col: int, row: int }
+
+export component CtlBtn inherits Rectangle {
+    in property <string> icon;
+    in property <string> label;
+    in property <bool> active;
+    callback clicked;
+    width: 44px;
+    height: 40px;
+    border-radius: Theme.radius-md;
+    background: ta.pressed ? Theme.surface2
+             : (root.active ? Theme.accent-a.with-alpha(0.18) : Theme.surface2.with-alpha(0.6));
+    border-width: 1px;
+    border-color: root.active ? Theme.accent-a : Theme.border;
+    animate background, border-color { duration: Theme.dur-fast; easing: ease-out; }
+    if root.icon != "" : Icon {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        size: 18px;
+        data: root.icon;
+        tint: root.active ? Theme.accent-ink : Theme.text1;
+    }
+    if root.label != "" : Text {
+        width: 100%;
+        height: 100%;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        text: root.label;
+        font-size: Theme.font-caption;
+        font-weight: 700;
+        color: root.active ? Theme.accent-ink : Theme.text1;
+    }
+    ta := TouchArea { clicked => { root.clicked(); } }
+}
+
+export component Keypad inherits Rectangle {
+    in-out property <bool> open: false;
+    in property <[int]> digits: [7, 8, 9, 4, 5, 6, 1, 2, 3, 0];
+    in property <bool> anchor-left: false;
+    in property <bool> phone-order: false;
+    in property <bool> random-on: false;
+    in property <string> title: "Numpad";
+    // Privacy toggle (the eye): while private the keys still send their digits
+    // but don't light up on press, so an onlooker can't read the entry. Closed
+    // (private) by default; UI-only, no need to persist.
+    in-out property <bool> private: true;
+    callback key(int);
+    callback toggle-order();
+    callback toggle-random();
+    callback opened();
+
+    width: 100%;
+    height: 100%;
+
+    property <length> margin: 28px;
+    // Wide enough for the icon and the card's title, so the toggle says which
+    // keypad it opens.
+    property <length> tgl-w: 168px;
+    property <length> tgl-h: 56px;
+    property <length> step-x: 90px;
+    property <length> step-y: 80px;
+    property <length> pad: 16px;
+    property <length> head: 44px;
+    // Card geometry is `out` so the window can tell what an open card covers.
+    out property <length> card-w: 292px;
+    out property <length> card-h: 386px;
+    property <length> tgl-x: root.anchor-left ? root.margin : root.width - root.tgl-w - root.margin;
+    property <length> tgl-y: root.height - root.tgl-h - root.margin;
+    out property <length> card-x: root.anchor-left
+        ? min(root.width - root.card-w - root.margin, root.tgl-x)
+        : max(root.margin, root.tgl-x + root.tgl-w - root.card-w);
+    out property <length> card-y: max(root.margin, root.tgl-y - 12px - root.card-h);
+
+    property <[KeyCell]> cells: [
+        { col: 0, row: 0 }, { col: 1, row: 0 }, { col: 2, row: 0 },
+        { col: 0, row: 1 }, { col: 1, row: 1 }, { col: 2, row: 1 },
+        { col: 0, row: 2 }, { col: 1, row: 2 }, { col: 2, row: 2 },
+        { col: 1, row: 3 },
+    ];
+
+    changed open => { if (root.open) { root.opened(); } }
+
+    Rectangle {
+        x: root.tgl-x;
+        y: root.tgl-y;
+        width: root.tgl-w;
+        height: root.tgl-h;
+        border-radius: Theme.radius-md;
+        background: tgl.pressed ? Theme.surface2 : Theme.surface;
+        border-width: 1px;
+        border-color: root.open ? Theme.accent-a : Theme.border;
+        HorizontalLayout {
+            width: 100%;
+            height: 100%;
+            alignment: center;
+            spacing: 10px;
+            VerticalLayout {
+                alignment: center;
+                Icon { size: 26px; data: Icons.keypad; tint: root.open ? Theme.accent-a : Theme.text1; }
+            }
+            VerticalLayout {
+                alignment: center;
+                Text {
+                    text: root.title;
+                    color: root.open ? Theme.accent-ink : Theme.text1;
+                    font-size: Theme.font-section;
+                    font-weight: 700;
+                }
+            }
+        }
+        tgl := TouchArea { clicked => { root.open = !root.open; } }
+    }
+
+    // Slide up + fade instead of popping. Kept in the tree while closed so the
+    // exit can animate; `open` (not the animation) gates interactivity, so keys
+    // stop responding the instant it closes even as they fade.
+    Rectangle {
+        property <float> t: root.open ? 0.0 : 1.0;
+        animate t { duration: Theme.dur-med; easing: cubic-bezier(0.16, 1, 0.3, 1); }
+        visible: root.open || self.t < 1.0;
+        opacity: 1.0 - self.t;
+        x: root.card-x;
+        y: root.card-y + self.t * 12px;
+        width: root.card-w;
+        height: root.card-h;
+        border-radius: Theme.radius-lg;
+        background: Theme.surface;
+        border-width: 1px;
+        border-color: Theme.border;
+        drop-shadow-blur: 30px;
+        drop-shadow-color: Theme.shadow-pop;
+        TouchArea { enabled: root.open; }
+
+        Text {
+            x: root.pad;
+            y: root.pad + 4px;
+            text: root.title;
+            color: Theme.text2;
+            font-size: Theme.font-body-lg;
+            font-weight: 700;
+        }
+
+        HorizontalLayout {
+            // Three 44px CtlBtns + 6px spacing.
+            x: root.card-w - root.pad - self.width;
+            y: root.pad - 2px;
+            width: 144px;
+            height: 30px;
+            spacing: 6px;
+            CtlBtn { icon: root.private ? Icons.eye-off : Icons.eye; active: root.private; clicked => { root.private = !root.private; } }
+            CtlBtn { icon: Icons.swap; active: root.phone-order; clicked => { root.toggle-order(); } }
+            CtlBtn { label: "RND"; active: root.random-on; clicked => { root.toggle-random(); } }
+        }
+
+        for c[i] in root.cells : KeypadKey {
+            x: root.pad + c.col * root.step-x;
+            y: root.pad + root.head + c.row * root.step-y;
+            label: "\{root.digits[i]}";
+            label-size: 28px;
+            interactive: root.open;
+            show-press: !root.private;
+            activated => { root.key(root.digits[i]); }
+        }
+        KeypadKey {
+            x: root.pad;
+            y: root.pad + root.head + 3 * root.step-y;
+            label: "Back";
+            label-size: 18px;
+            interactive: root.open;
+            show-press: !root.private;
+            activated => { root.key(10); }
+        }
+        KeypadKey {
+            x: root.pad + 2 * root.step-x;
+            y: root.pad + root.head + 3 * root.step-y;
+            label: "Enter";
+            label-size: 18px;
+            interactive: root.open;
+            show-press: !root.private;
+            activated => { root.key(11); }
+        }
+    }
+}

@@ -1,0 +1,20 @@
+[package]
+name = "asio-test-host"
+version = "0.1.0"
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+edition.workspace = true
+rust-version = "1.75"
+description = "Dev-only minimal ASIO host that loads the Marquee ASIO DLL and drives the protocol to verify vtable/ABI correctness. Never shipped."
+publish = false
+
+[dependencies]
+marquee-asio-shared = { path = "../marquee-asio-shared" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+] }

@@ -1,0 +1,91 @@
+import { ServerEditorSlot } from "types.slint";
+import { Servers, Nav } from "stores.slint";
+import { FieldLabel, ErrorText, InputField } from "forms.slint";
+import { AccentHeader, ModalOverlay } from "common.slint";
+import { ModalFooter, DeferredFocus, SegPick } from "editor-chrome.slint";
+
+export component ServerEditor inherits Rectangle {
+    // Closed and playing its exit (common.slint Linger).
+    in property <bool> leaving: false;
+    callback cancel();
+    property <bool> confirm-delete: false;
+    // Controller focus. Rust owns the slot order (ui_model/panel_nav.rs) and
+    // bumps Nav.server-editor-accept for accept, which runs here.
+    property <ServerEditorSlot> nav: Nav.server-editor;
+    property <int> accept-tick: Nav.server-editor-accept;
+    property <int> focus-req: 0;
+    changed accept-tick => { if (self.accept-tick > 0) { root.nav-activate(); } }
+    property <int> adjust-tick: Nav.server-editor-adjust;
+    // ←/→ on the type picker: spice2x on the left, segatools on the right.
+    changed adjust-tick => {
+        if (self.adjust-tick > 0 && root.nav == ServerEditorSlot.kind) { Servers.segatools = Nav.adjust-dir > 0; }
+    }
+    function nav-activate() {
+        if (root.nav == ServerEditorSlot.kind) { Servers.segatools = !Servers.segatools; }
+        else if (root.nav == ServerEditorSlot.name) { nf.focus-input(); }
+        else if (root.nav == ServerEditorSlot.url) { uf.focus-input(); }
+        else if (root.nav == ServerEditorSlot.pcbid || root.nav == ServerEditorSlot.keychip) { root.focus-req += 1; }
+        else if (root.nav == ServerEditorSlot.delete) {
+            if (root.confirm-delete) { Servers.delete(); } else { root.confirm-delete = true; }
+        }
+        else if (root.nav == ServerEditorSlot.cancel) { root.cancel(); }
+        else if (root.nav == ServerEditorSlot.save) { Servers.save(); }
+    }
+    DeferredFocus { do-focus => { nf.focus-input(); } }
+
+    dialog := ModalOverlay {
+        leaving: root.leaving;
+        card-width: 560px;
+        cancel => { root.cancel(); }
+
+        AccentHeader { modal: true; title: Servers.is-new ? "Add server" : "Edit — " + Servers.title; }
+        Rectangle { height: 18px; }
+
+        FieldLabel { text: "TYPE"; }
+        SegPick {
+            options: ["spice2x", "segatools"];
+            value: Servers.segatools ? 1 : 0;
+            nav-focused: root.nav == ServerEditorSlot.kind;
+            picked(i) => { Servers.segatools = i == 1; }
+        }
+        Rectangle { height: 14px; }
+
+        FieldLabel { text: "NAME"; }
+        nf := InputField { placeholder: "Server name"; text <=> Servers.name; nav-focused: root.nav == ServerEditorSlot.name; accepted => { Servers.save(); } }
+        Rectangle { height: 14px; }
+
+        FieldLabel { text: Servers.segatools ? "SERVER ADDRESS" : "SERVICE URL"; }
+        uf := InputField { placeholder: Servers.segatools ? "aime.example.com" : "http://localhost:8083/"; mono: true; text <=> Servers.url; nav-focused: root.nav == ServerEditorSlot.url; accepted => { Servers.save(); } }
+        Rectangle { height: 14px; }
+
+        if !Servers.segatools : FieldLabel { text: "PCBID"; }
+        if !Servers.segatools : InputField {
+            property <int> fr: root.nav == ServerEditorSlot.pcbid ? root.focus-req : 0;
+            changed fr => { if (self.fr > 0) { self.focus-input(); } }
+            placeholder: "e.g. 01234567890123456789"; mono: true; text <=> Servers.pcbid; nav-focused: root.nav == ServerEditorSlot.pcbid; accepted => { Servers.save(); }
+        }
+
+        if Servers.segatools : FieldLabel { text: "KEYCHIP"; }
+        if Servers.segatools : InputField {
+            property <int> fr: root.nav == ServerEditorSlot.keychip ? root.focus-req : 0;
+            changed fr => { if (self.fr > 0) { self.focus-input(); } }
+            placeholder: "e.g. A69E-01A12345678"; mono: true; text <=> Servers.keychip; nav-focused: root.nav == ServerEditorSlot.keychip; accepted => { Servers.save(); }
+        }
+
+        if Servers.error != "" : Rectangle { height: 8px; }
+        if Servers.error != "" : ErrorText { text: Servers.error; }
+
+        Rectangle { height: 22px; }
+        ModalFooter {
+            is-new: Servers.is-new;
+            confirm-delete <=> root.confirm-delete;
+            nav-focused-delete: root.nav == ServerEditorSlot.delete;
+            nav-focused-cancel: root.nav == ServerEditorSlot.cancel;
+            nav-focused-save: root.nav == ServerEditorSlot.save;
+            save => { Servers.save(); }
+            delete => { Servers.delete(); }
+            cancel => { root.cancel(); }
+        }
+    }
+}
+

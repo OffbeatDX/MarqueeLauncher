@@ -1,0 +1,29 @@
+[package]
+name = "marquee-asio-shared"
+version = "0.1.0"
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+edition.workspace = true
+rust-version = "1.75"
+description = "Shared constants and config/status schema between the Marquee ASIO driver DLL and the apps that configure it."
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+# The crate now reads and writes the shared handoff files itself (settings.rs),
+# not just describe their schema, so this is no longer dev-only.
+serde_json = "1"
+
+# Only for the live volume shared-memory block (volume.rs); everything else in
+# this crate stays platform-independent.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Memory",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Threading",
+] }

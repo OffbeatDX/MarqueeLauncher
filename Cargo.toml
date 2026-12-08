@@ -1,0 +1,48 @@
+# Virtual workspace root. The launcher (`marquee-core` + `slint-app`) plus the
+# ASIO driver and its helper crates live here. Cargo only honors `[profile.*]`
+# from the workspace root, so the launcher's release profile MUST live here (it
+# was moved out of slint-app/Cargo.toml when the workspace was introduced).
+[workspace]
+resolver = "2"
+members = [
+    "marquee-core",
+    "slint-app",
+    "build-version",
+    "asio/marquee-asio-shared",
+    "asio/marquee-asio-admin",
+    "asio/marquee-asio-tray",
+    "asio/marquee-asio",
+    "asio/asio-test-host",
+]
+
+[workspace.package]
+authors = ["Offbeat"]
+edition = "2021"
+license = "GPL-3.0-or-later"
+# Where the source is published, as the GPL asks of every binary copy.
+repository = "https://github.com/OffbeatDX/MarqueeLauncher"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+# Symbols go to a PDB beside the binary, not into it: on MSVC the exe only
+# carries the PDB's file name (rustc links with /PDBALTPATH:%_PDB%), so this
+# costs no shipped size. create-release.bat keeps each release's PDBs in
+# dist\symbols\<version>\, outside the zips, so a crash address from a user
+# can still be resolved. Line tables are enough for that and keep the fat-LTO
+# link from slowing down further.
+debug = "line-tables-only"
+strip = "none"
+
+# Profile for the in-process ASIO driver DLL. It is loaded into the *game* process,
+# so `panic = "abort"` (the release default) would take the game down on any driver
+# panic. The driver instead unwinds and every C-ABI boundary wraps its body in
+# `catch_unwind`, turning a panic into an ASIO error code + a log line. opt-level 3
+# (not "z") and thin LTO favor the real-time render path over binary size.
+[profile.driver]
+inherits = "release"
+panic = "unwind"
+opt-level = 3
+lto = "thin"

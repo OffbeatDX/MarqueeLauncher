@@ -1,0 +1,51 @@
+// Text helpers shared across the UI: input length limits (the pure callbacks
+// are implemented in Rust, wiring/editors.rs) and display formatting for
+// times and durations.
+
+export global TextLimits {
+    pure callback clamp-lines(string, int) -> string;
+    pure callback line-count(string) -> int;
+    pure callback mask(int) -> string;
+
+    public pure function over-limit(event: KeyEvent, count: int, max: int, has-selection: bool) -> bool {
+        return max > 0
+            && count >= max
+            && !has-selection
+            && !event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta
+            && event.text.character-count == 1
+            && !is-edit-key(event.text);
+    }
+
+    pure function is-edit-key(t: string) -> bool {
+        return t == Key.Backspace || t == Key.Delete || t == Key.Tab || t == Key.Return
+            || t == Key.Escape || t == Key.LeftArrow || t == Key.RightArrow || t == Key.UpArrow
+            || t == Key.DownArrow || t == Key.Home || t == Key.End || t == Key.PageUp
+            || t == Key.PageDown || t == Key.Insert;
+    }
+}
+
+export global Format {
+    pure function pad(n: int) -> string {
+        (n < 10 ? "0" : "") + n;
+    }
+    // A running clock: m:ss, then h:mm:ss past the hour. (A bare "11" for the
+    // first minute read as a count rather than a time.)
+    public pure function elapsed(secs: int) -> string {
+        secs < 3600 ? Math.floor(secs / 60) + ":" + pad(Math.mod(secs, 60))
+        : Math.floor(secs / 3600) + ":" + pad(Math.mod(Math.floor(secs / 60), 60)) + ":" + pad(Math.mod(secs, 60));
+    }
+    public pure function playtime(secs: int) -> string {
+        secs < 60 ? "<1m"
+        : secs < 3600 ? Math.floor(secs / 60) + "m"
+        : Math.floor(secs / 3600) + "h " + Math.mod(Math.floor(secs / 60), 60) + "m";
+    }
+    public pure function ago(then: int, now: int) -> string {
+        then <= 0 ? "never"
+        : (now - then) < 60 ? "just now"
+        : (now - then) < 3600 ? Math.floor((now - then) / 60) + "m ago"
+        : (now - then) < 86400 ? Math.floor((now - then) / 3600) + "h ago"
+        : (now - then) < 2592000 ? Math.floor((now - then) / 86400) + "d ago"
+        : (now - then) < 31536000 ? Math.floor((now - then) / 2592000) + "mo ago"
+        : Math.floor((now - then) / 31536000) + "y ago";
+    }
+}

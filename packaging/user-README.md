@@ -1,0 +1,107 @@
+# Marquee Launcher
+
+A game launcher for arcade cabinets and desktops, driven by a controller, a keyboard or a
+touchscreen. Pick a game from the carousel and press **Launch**. It starts spice2x games,
+segatools games, Steam games and any other program.
+
+It contains no game: it starts the ones you already have.
+
+## What you need
+
+- Windows 10 or 11, 64-bit. Nothing to install.
+
+## Getting started
+
+Extract the whole zip where you like and run `MarqueeLauncher.exe`.
+
+The first start offers three ways to add games:
+
+| Choice | Adds |
+| --- | --- |
+| **Scan arcade folder** | The spice2x and segatools games found in a folder |
+| **Import from Steam** | The installed Steam games you tick |
+| **Add manually** | Any program or script |
+
+Then plug in a controller, open **Controls**, choose **Add controller** and set your buttons.
+Every binding can be changed there.
+
+## "Windows protected your PC"
+
+Marquee Launcher has no code-signing certificate, so SmartScreen may stop it the first time.
+Choose **More info**, then **Run anyway**, only for a file from the project's own releases
+page. If your browser asks, choose **Keep**.
+
+## Administrator rights
+
+The launcher never asks for them. A game that needs them asks by itself when it starts, and
+the launcher then cannot stop that game for you (`Alt+F4` still can). Run the launcher as
+administrator if you want the **Stop** button and the force-stop hotkey to work for such games.
+
+## Marquee ASIO
+
+`MarqueeAsio.exe` is a virtual ASIO driver with volume faders, for games that output through
+ASIO. It is optional. Set it up in **Settings > Audio** (the first install asks for
+administrator rights), then name it in the game's launch arguments:
+
+    -iidxsounddevice asio -iidxasio "Marquee ASIO"
+
+Use `-sdvxasio "Marquee ASIO"` for SDVX. `MarqueeAsio.exe` also runs on its own, from the
+notification area, for any other ASIO program.
+
+## What goes online
+
+Only these:
+
+| Feature | Contacts |
+| --- | --- |
+| **Import from Steam** | Steam's servers, for the cover art of the games you import |
+| **spice2x updates** (on by default) | GitHub, before a spice2x game starts, for the latest spice2x release. A download is checked against its published checksum before it is used. Turn it off for all games with **Settings > spice2x > Check for updates before launch**, or for one game in its editor |
+| **Server status** | TCP reachability checks against the spice2x / segatools server URLs you configured |
+
+## Where your data is kept
+
+| What | Location |
+| --- | --- |
+| Settings, library, play stats, the log | `%APPDATA%\MarqueeLauncher` |
+| Cover art cache (safe to delete) | `%LOCALAPPDATA%\MarqueeLauncher` |
+| Marquee ASIO's settings, logs and driver | `%APPDATA%\MarqueeASIO` |
+
+**Portable.** If `settings.json`, `library.json` or `stats.json` is beside the program, that
+folder is used instead. Copy the three files there to make a portable copy.
+
+**Moving to another PC.** Quit the launcher and copy the settings folder to the same place
+there. Games are known by their paths, so keep them where they were.
+
+## Updating and removing
+
+**To update**, quit the launcher and replace the files with the new ones. Your settings are
+kept. A registered Marquee ASIO driver updates itself the next time either program starts.
+
+**To remove**, uninstall the driver first if you installed it (**Settings > Audio**), then
+delete the program's folder and the folders above.
+
+## If something goes wrong
+
+- **A message says a file couldn't be loaded.** The launcher started with defaults and kept
+  your file beside the original under the name the message gives (`library.json.corrupt.json`,
+  for example). Quit, repair or replace `library.json` with it, and start again. Your play
+  stats are kept meanwhile.
+- **A game doesn't start, or stops at once.** `launcher.log` in the settings folder says what
+  was run and how it ended.
+- **No sound through Marquee ASIO.** Check that the game's arguments name the driver, then
+  read `asio-driver.log` in `%APPDATA%\MarqueeASIO`.
+- **Forgot the kiosk PIN.** Quit, and delete the `kiosk_pin` line from `settings.json`.
+
+To report a problem, open an issue on the project's page (**Settings > About** gives the
+address) with the version shown there and the end of the log.
+
+## The fine print
+
+Copyright © 2026 Offbeat. Marquee Launcher is free software under the GNU General Public
+License, with no warranty: its source code under version 3 or later, the program as built
+here under version 3. `LICENSE.txt` has the licence, and `THIRD-PARTY-NOTICES.txt` lists every
+open-source component with its own. The source code is published with each release at
+<https://github.com/OffbeatDX/MarqueeLauncher>.
+
+Marquee Launcher is not affiliated with or endorsed by any game publisher, spice2x, segatools
+or Valve. ASIO is a trademark and software of Steinberg Media Technologies GmbH.

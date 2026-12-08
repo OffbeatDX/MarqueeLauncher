@@ -1,0 +1,43 @@
+[package]
+name = "marquee-asio-admin"
+version = "0.1.0"
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+edition.workspace = true
+rust-version = "1.88"
+description = "Driver registration, endpoint enumeration and autostart for the apps that front the Marquee ASIO driver."
+build = "build.rs"
+
+[dependencies]
+marquee-asio-shared = { path = "../marquee-asio-shared" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+log = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+# Registration (registry + the elevated self-relaunch) and autostart.
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+# High-level COM, only for WASAPI endpoint enumeration in audiodev.rs.
+# PropertiesSystem/Devices_Properties are what give IMMDevice::OpenPropertyStore
+# — without them this builds only when another crate in the graph happens to
+# enable them.
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_Devices_Properties",
+] }

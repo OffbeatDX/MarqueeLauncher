@@ -1,0 +1,35 @@
+# Rust build output (workspace target dir is at the repo root now)
+/target/
+/slint-app/target/
+
+# the day's release count and the last release's number (written by release builds
+# only, see docs/releases.md)
+/slint-app/.build-version
+/slint-app/.app-version
+
+# packaged release zips
+/dist/
+
+# portable / built exes
+/MarqueeLauncher.exe
+/MarqueeAsio.exe
+/marquee-slint.exe
+
+# spice2x cache (re-downloaded by the in-app updater)
+/spice-cache/
+
+# downscaled hero/banner art cache (regenerated on demand; lives in LocalAppData when shipped)
+/art-cache/
+
+# logs and personal config
+launcher.log
+slint-app/build_out.log
+.claude/settings.local.json
+.claude/worktrees/
+
+# OS cruft
+Thumbs.db
+.DS_Store
+
+# icon generator
+icon-gen

@@ -1,0 +1,607 @@
+import { Theme } from "theme.slint";
+import { Game } from "types.slint";
+import { MultiTouch } from "multitouch.slint";
+import { Nav } from "stores.slint";
+
+export component Icon inherits Rectangle {
+    in property <string> data;
+    in property <color> tint: Theme.text2;
+    in property <length> size: 18px;
+    width: size;
+    height: size;
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        commands: root.data;
+        fill: root.tint;
+    }
+}
+
+// A hover label for icon-only buttons. Fades in after a short pause so it
+// doesn't flash while the pointer merely crosses a row of buttons.
+export component Tip inherits Rectangle {
+    in property <string> text;
+    in property <bool> shown;
+    in property <bool> below: true;
+    in property <length> anchor-w;
+    in property <length> anchor-h;
+    width: label.preferred-width + 16px;
+    height: label.preferred-height + 10px;
+    x: (root.anchor-w - self.width) / 2;
+    y: root.below ? root.anchor-h + 6px : -self.height - 6px;
+    border-radius: Theme.radius-sm;
+    background: Theme.surface2;
+    border-width: 1px;
+    border-color: Theme.border;
+    drop-shadow-color: Theme.shadow-soft;
+    drop-shadow-blur: 8px;
+    opacity: 0;
+    visible: self.opacity > 0.01;
+    states [
+        up when root.shown : {
+            opacity: 1;
+            in { animate opacity { delay: 350ms; duration: Theme.dur-fast; } }
+            out { animate opacity { duration: 80ms; } }
+        }
+    ]
+    label := Text {
+        text: root.text;
+        color: Theme.text1;
+        font-size: Theme.font-small;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// The controller/keyboard focus ring. It fills its parent (so it must sit in
+// a plain element, not a layout) and draws the ring just outside the parent's
+// edge, one pixel clear of it, so it reads on any fill, accent buttons
+// included. An ancestor that clips would cut it off: use `outset: 0px` there
+// to draw the ring on the edge instead.
+export component FocusRing inherits Rectangle {
+    in property <bool> shown;
+    in property <length> radius: Theme.radius-md;
+    in property <length> outset: 3px;
+    // Tell the scrolling panel or dialog around us where we are (Nav.reveal-*),
+    // both when the ring turns on and when it's created on (rings inside a
+    // model that's rebuilt on each focus change never see `shown` change).
+    function reveal() {
+        Nav.reveal-x = root.absolute-position.x;
+        Nav.reveal-y = root.absolute-position.y;
+        Nav.reveal-h = root.height;
+        Nav.reveal-tick += 1;
+    }
+    init => { if (root.shown) { root.reveal(); } }
+    changed shown => { if (root.shown) { root.reveal(); } }
+    Rectangle {
+        x: -root.outset;
+        y: -root.outset;
+        width: root.width + 2 * root.outset;
+        height: root.height + 2 * root.outset;
+        border-radius: root.radius + root.outset;
+        border-width: Theme.ring-w;
+        border-color: Theme.focus-ring;
+        opacity: root.shown ? 1.0 : 0.0;
+        animate opacity { duration: Theme.dur-fast; easing: ease-out; }
+    }
+}
+
+// Lift for a focusable card or tile: scales up (and optionally rises) while
+// `active`, dips while `pressed`, and shows a soft accent glow. The glow is a
+// fixed-blur plate whose opacity animates, so the blur isn't re-rasterised
+// every frame. Children are drawn inside the scaled frame.
+export component FocusLift inherits Rectangle {
+    in property <bool> active;
+    in property <bool> pressed;
+    in property <float> active-scale: 1.07;
+    in property <float> pressed-scale: 0.97;
+    // Extra rise while active. Bottom-anchored tiles grow upwards instead of
+    // from their centre, so a row of them keeps a common baseline.
+    in property <length> lift: 0px;
+    in property <bool> bottom-anchored: false;
+    in property <length> radius: Theme.radius-lg;
+    in property <length> glow-blur: 28px;
+    in property <duration> duration: Theme.dur-focus;
+    // While active: a bright rim `ring-gap` outside the content (the gap shows
+    // the page through, so it reads on any cover), and one sweep of light
+    // across it as it takes focus. Drawn here rather than by the caller, since
+    // a child passed in measures against this element's unscaled size, not the
+    // scaled frame it's drawn in.
+    in property <bool> ring: false;
+    in property <length> ring-gap: 6px;
+    in property <bool> sheen: false;
+    property <float> sc: root.pressed ? root.pressed-scale : (root.active ? root.active-scale : 1.0);
+    property <length> up: root.active && !root.pressed ? root.lift : 0px;
+    animate sc, up { duration: root.duration; easing: ease-in-out; }
+
+    frame := Rectangle {
+        width: parent.width * root.sc;
+        height: parent.height * root.sc;
+        x: (parent.width - self.width) / 2;
+        y: root.bottom-anchored
+            ? parent.height - self.height - root.up
+            : (parent.height - self.height) / 2 - root.up;
+        Rectangle {
+            border-radius: root.radius;
+            background: Theme.surface;
+            drop-shadow-blur: root.glow-blur;
+            drop-shadow-color: Theme.glow;
+            opacity: root.active || root.pressed ? 1.0 : 0.0;
+            animate opacity { duration: root.duration; easing: ease-in-out; }
+        }
+        @children
+        if root.ring : Rectangle {
+            x: -root.ring-gap;
+            y: -root.ring-gap;
+            width: frame.width + 2 * root.ring-gap;
+            height: frame.height + 2 * root.ring-gap;
+            border-radius: root.radius + root.ring-gap;
+            border-width: 3px;
+            border-color: Theme.dark ? Theme.text1 : Theme.accent-ink;
+            opacity: root.active ? 1.0 : 0.0;
+            animate opacity { duration: root.duration; easing: ease-out; }
+        }
+        if root.sheen : Rectangle {
+            width: frame.width;
+            height: frame.height;
+            border-radius: root.radius;
+            clip: true;
+            // Snaps back unseen when focus leaves (no `out` transition).
+            Rectangle {
+                x: -frame.width * 1.3;
+                width: frame.width;
+                height: frame.height;
+                background: @linear-gradient(105deg, transparent 32%, Colors.white.with-alpha(0.34) 50%, transparent 68%);
+                states [
+                    lit when root.active : {
+                        x: frame.width * 1.3;
+                        in { animate x { duration: Theme.dur-sheen; easing: ease-out; } }
+                    }
+                ]
+            }
+        }
+    }
+}
+
+export component IconButton inherits Rectangle {
+    in property <string> icon;
+    in property <length> dim: 40px;
+    in property <length> icon-size: 18px;
+    // What the button does, shown on hover. Icon-only buttons are otherwise
+    // guesswork, especially on a cabinet the user didn't set up.
+    in property <string> tip;
+    in property <bool> tip-below: true;
+    // A toggled-on state (e.g. a favourite): the icon takes `active-tint`.
+    in property <bool> active;
+    in property <color> active-tint: Theme.accent-a;
+    in property <bool> nav-focused;
+    callback clicked;
+    width: dim;
+    height: dim;
+    border-radius: Theme.radius-md;
+    border-width: 1px;
+    border-color: ta.has-hover ? Theme.accent-a : Theme.border;
+    background: ta.has-hover ? Theme.surface2 : Theme.surface.with-alpha(0.85);
+    animate background, border-color { duration: Theme.dur-fast; easing: ease-out; }
+    ta := TouchArea {
+        clicked => { root.clicked(); }
+    }
+    Icon {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        size: root.icon-size;
+        data: root.icon;
+        tint: root.active ? root.active-tint : (ta.has-hover ? Theme.text1 : Theme.text2);
+    }
+    FocusRing { shown: root.nav-focused; }
+    if root.tip != "" : Tip {
+        text: root.tip;
+        shown: ta.has-hover;
+        below: root.tip-below;
+        anchor-w: root.width;
+        anchor-h: root.height;
+    }
+}
+
+// An activity heatmap: columns of seven days, Monday at the top, one cell per
+// day shaded by its level from Config::heat (0 none … 4 two hours or more).
+// Days still to come (-1) are left out. The grid fills the width, up to
+// `max-cell` per cell; the height follows from the cell size.
+export component Heatmap inherits Rectangle {
+    in property <[int]> levels;
+    in property <length> gap: 3px;
+    in property <length> max-cell: 24px;
+    // 0..1: how far the columns have filled in, oldest first, a few at a
+    // time (`spread`). 1, the default, shows them all; the session recap
+    // animates it once as it appears.
+    in property <float> reveal: 1;
+    property <float> spread: 4;
+    property <int> cols: max(1, Math.ceil(root.levels.length / 7));
+    property <length> cell: min(root.max-cell, (root.width - (root.cols - 1) * root.gap) / root.cols);
+    height: 7 * root.cell + 6 * root.gap;
+    for level[i] in root.levels : Rectangle {
+        property <float> shown: Math.clamp(root.reveal * (root.cols + root.spread) - Math.floor(i / 7), 0, root.spread) / root.spread;
+        opacity: self.shown;
+        x: Math.floor(i / 7) * (root.cell + root.gap);
+        y: Math.mod(i, 7) * (root.cell + root.gap) + (1 - self.shown) * 4px;
+        width: root.cell;
+        height: root.cell;
+        border-radius: Theme.radius-xs;
+        visible: level >= 0;
+        background: level <= 0 ? Theme.surface2
+            : Theme.accent-a.with-alpha(level == 1 ? 0.3 : level == 2 ? 0.55 : level == 3 ? 0.8 : 1.0);
+    }
+}
+
+export component SeriesPill inherits Rectangle {
+    in property <string> series;
+    height: 28px;
+    border-radius: Theme.radius-md;
+    border-width: 1px;
+    border-color: Theme.accent-a.with-alpha(0.4);
+    background: @linear-gradient(120deg, Theme.accent-a.with-alpha(0.16), Theme.accent-b.with-alpha(0.16));
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        Text { text: root.series; color: Theme.accent-ink; font-size: Theme.font-small; font-weight: 700; letter-spacing: 2px; vertical-alignment: center; }
+    }
+}
+
+export component FallbackArt inherits Rectangle {
+    in property <Game> game;
+    in property <image> art;
+    in property <bool> has-art;
+    in property <length> letter-size: 64px;
+    clip: true;
+    if !root.has-art : Rectangle {
+        Rectangle {
+            background: @linear-gradient(160deg, root.game.tint-a, root.game.tint-b);
+        }
+        Text {
+            text: root.game.letter;
+            color: Theme.media-ink-2;
+            font-size: root.letter-size;
+            font-weight: 800;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+    if root.has-art : Image {
+        width: 100%;
+        height: 100%;
+        source: root.art;
+        image-fit: cover;
+    }
+}
+
+export component KeypadKey inherits Rectangle {
+    in property <string> label;
+    in property <length> label-size: 28px;
+    in property <length> key-height: 70px;
+    in property <bool> nav-focused: false;
+    // Cleared while the containing card is closed or animating shut, so a key
+    // that is still on screen (fading out) or laid out but hidden can't be
+    // tapped or hit-tested — the MultiTouch path bypasses `ka` and would fire
+    // otherwise.
+    in property <bool> interactive: true;
+    // Cleared by the keypad's privacy toggle: the key still sends its digit but
+    // shows no press highlight, so an onlooker can't read what was entered.
+    in property <bool> show-press: true;
+    callback activated();
+    // An extra finger never reaches `ka` (see multitouch.slint), so the key
+    // hit-tests the spare contacts itself and taps as one enters it. Keys are
+    // momentary — keypad::tap sends the down/up pair — so entry is the whole
+    // interaction and there is nothing to do on the way out.
+    property <bool> mt: root.interactive && MultiTouch.inside(
+        root.absolute-position.x, root.absolute-position.y, root.width, root.height);
+    changed mt => { if (root.mt) { root.activated(); } }
+    property <bool> lit: root.show-press && (ka.pressed || root.mt);
+    width: 80px;
+    height: key-height;
+    border-radius: Theme.radius-md;
+    background: root.lit ? Theme.accent-a : Theme.surface2;
+    border-width: 1px;
+    border-color: root.lit ? Theme.accent-a : Theme.border;
+    animate background, border-color { duration: Theme.dur-fast; easing: ease-out; }
+    Text {
+        width: 100%;
+        height: 100%;
+        text: root.label;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        color: root.lit ? Theme.text-on-accent : Theme.text1;
+        font-size: root.label-size;
+        font-weight: 700;
+    }
+    FocusRing { shown: root.nav-focused; }
+    ka := TouchArea { enabled: root.interactive; clicked => { root.activated(); } }
+}
+
+// A touch-first slider. Sized for fingers on the marquee screen: the touch area
+// spans the component's full height, not just the visible track, and pressing
+// anywhere jumps straight to that value (no grab-the-knob-first).
+//
+// Two orientations off one set of value maths: a horizontal slider with a round
+// knob (settings panel), and a vertical mixer fader with a bar knob (marquee),
+// where a pair of them side by side reads as a mixer and keeps the travel long
+// without eating the tile grid's width.
+export component VolumeSlider inherits Rectangle {
+    in property <string> label;
+    in property <int> value;
+    in property <int> maximum: 100;
+    /// Vertical fader: value grows upwards, knob is a horizontal bar.
+    in property <bool> vertical: false;
+    /// Draw a tick at this value, if it is below `maximum`. Used to mark unity on
+    /// a slider that can boost, so 100% is findable without squinting.
+    in property <int> mark: 0;
+    /// Detent half-width around `mark`, as a *distance* rather than a value:
+    /// landing within it snaps exactly to `mark`. Hitting unity on the nose is
+    /// otherwise a sub-pixel target (the marquee rail is ~0.9px per percent), and
+    /// a value-based window would feel quite different on a wider slider. The
+    /// cost is that the handful of values inside the detent aren't selectable.
+    in property <length> snap-width: 0px;
+    in property <bool> enabled: true;
+    /// Cleared while an opened card covers the slider. Extra contacts are
+    /// hit-tested against opted-in widgets only, so unlike a TouchArea they see
+    /// straight through whatever is drawn on top of them.
+    in property <bool> mt-enabled: true;
+    // Controller focus, and the grab that lets ←/→ move it (ui_model/panel_nav.rs).
+    in property <bool> nav-focused;
+    in property <bool> grabbed;
+    // Emitted continuously while dragging, so the audio follows the finger.
+    callback changed(int);
+
+    // Above the mark is boost: the driver clamps there, so loud material clips.
+    property <bool> boosted: root.mark > 0 && root.value > root.mark;
+
+    // Extra touch contacts never reach `ta` (see multitouch.slint), so a fader
+    // hit-tests them itself: this is the finger's offset inside the component,
+    // or -1px when no spare finger is on it. Unlike `ta`, there is no grab —
+    // a contact that slides in from outside takes over, which is what you want
+    // when the other hand is already holding the neighbouring fader.
+    property <length> mt-pos: root.vertical
+        ? MultiTouch.local-y(
+            root.absolute-position.x, root.absolute-position.y, root.width, root.height)
+        : MultiTouch.local-x(
+            root.absolute-position.x, root.absolute-position.y, root.width, root.height);
+    property <bool> mt-active: root.enabled && root.mt-enabled && root.mt-pos >= 0px;
+    changed mt-pos => {
+        if (root.mt-active) {
+            root.set-from(root.vertical ? root.height - root.mt-pos : root.mt-pos);
+        }
+    }
+
+    height: root.vertical ? 260px : 62px;
+    // Thickness of the track, across the travel axis.
+    property <length> track-h: 12px;
+    // Extent of the knob *along* the travel axis. The bar is thinner than the
+    // round knob so the fader's readable travel isn't swallowed by the knob.
+    property <length> knob: root.vertical ? 14px : 26px;
+    // ...and across it: the bar spans most of the fader's width, clamped so a
+    // narrow column can't push it past the edges.
+    property <length> knob-across: root.vertical ? min(root.width, root.track-h + 28px) : root.knob;
+    // Label and readout stack above a vertical fader's track; the horizontal
+    // form puts the same texts on one line at the top instead.
+    property <length> head-h: root.vertical ? 58px : 32px;
+    // The track is inset by half a knob at each end, so the knob's centre can
+    // reach either extreme without overhanging the component.
+    property <length> pad: root.knob / 2;
+    property <length> track-len: root.vertical ? root.height - root.head-h : root.width;
+    property <length> span: max(1px, root.track-len - 2 * root.pad);
+    property <float> ratio: Math.clamp(root.value / root.maximum, 0, 1);
+
+    // `px` is measured along the travel axis from the track's start — left for
+    // the slider, bottom for the fader — so the maths below is orientation-free.
+    function set-from(px: length) {
+        if (!root.enabled) { return; }
+        let raw = Math.clamp(Math.round((px - root.pad) / root.span * root.maximum), 0, root.maximum);
+        let detent = root.snap-width / root.span * root.maximum;
+        let v = (detent > 0 && root.mark > 0 && Math.abs(raw - root.mark) <= detent)
+            ? root.mark : raw;
+        // Only on a real change: `moved` fires continuously through a drag, and
+        // each emission costs a settings write. Also de-duplicates the
+        // down/clicked pair for input paths that deliver both.
+        if (v != root.value) { root.changed(v); }
+    }
+
+    if root.vertical : VerticalLayout {
+        y: 0;
+        height: root.head-h;
+        spacing: 2px;
+        alignment: start;
+        Text {
+            text: root.label;
+            color: root.enabled ? Theme.text2 : Theme.text3;
+            font-size: Theme.font-body;
+            font-weight: 600;
+            horizontal-alignment: center;
+            overflow: elide;
+        }
+        Text {
+            text: "\{root.value}%";
+            color: !root.enabled ? Theme.text3 : (root.boosted ? Theme.bad : Theme.text1);
+            font-size: 16px;
+            font-weight: 700;
+            horizontal-alignment: center;
+        }
+        // Always laid out, faded rather than removed: dropping it would shift
+        // the track every time a drag crosses unity.
+        Text {
+            text: "BOOST";
+            color: Theme.bad;
+            font-size: Theme.font-micro;
+            font-weight: 800;
+            letter-spacing: 1px;
+            horizontal-alignment: center;
+            opacity: root.boosted && root.enabled ? 1.0 : 0.0;
+            animate opacity { duration: Theme.dur-fast; easing: ease-out; }
+        }
+    }
+
+    if !root.vertical : HorizontalLayout {
+        y: 0;
+        height: 20px;
+        spacing: 6px;
+        Text {
+            text: root.label;
+            color: root.enabled ? Theme.text2 : Theme.text3;
+            font-size: Theme.font-body-lg;
+            font-weight: 600;
+            horizontal-stretch: 1;
+        }
+        if root.grabbed : Text {
+            text: "◀ ▶";
+            color: Theme.accent-ink;
+            font-size: Theme.font-caption;
+            vertical-alignment: center;
+        }
+        // Always laid out, faded rather than removed: dropping it from the layout
+        // would shove the percentage sideways every time a drag crosses unity.
+        VerticalLayout {
+            alignment: center;
+            Text {
+                text: "BOOST";
+                color: Theme.bad;
+                font-size: Theme.font-micro;
+                font-weight: 800;
+                letter-spacing: 1px;
+                opacity: root.boosted && root.enabled ? 1.0 : 0.0;
+                animate opacity { duration: Theme.dur-fast; easing: ease-out; }
+            }
+        }
+        Text {
+            text: "\{root.value}%";
+            color: !root.enabled ? Theme.text3 : (root.boosted ? Theme.bad : Theme.text1);
+            font-size: Theme.font-body-lg;
+            font-weight: 700;
+        }
+    }
+
+    // Track
+    Rectangle {
+        x: root.vertical ? (root.width - root.track-h) / 2 : root.pad;
+        y: root.vertical ? root.head-h + root.pad : root.head-h;
+        width: root.vertical ? root.track-h : root.span;
+        height: root.vertical ? root.span : root.track-h;
+        border-radius: root.track-h / 2;
+        background: Theme.surface2;
+        border-width: 1px;
+        border-color: Theme.border;
+
+        // The fill grows rightwards or upwards, so the fader is anchored to the
+        // bottom of the track rather than the top.
+        Rectangle {
+            x: 0;
+            y: root.vertical ? parent.height * (1 - root.ratio) : 0;
+            width: root.vertical ? parent.width : parent.width * root.ratio;
+            height: root.vertical ? parent.height * root.ratio : parent.height;
+            border-radius: parent.border-radius;
+            // Past the mark is boost, which can clip — same red as the badge, so
+            // the two read as one signal rather than two different warnings.
+            background: !root.enabled ? Theme.border
+                : (root.boosted
+                    ? (root.vertical
+                        ? @linear-gradient(0deg, Theme.accent-a, Theme.bad)
+                        : @linear-gradient(90deg, Theme.accent-a, Theme.bad))
+                    : Theme.accent-grad);
+        }
+
+        // Unity tick.
+        if root.mark > 0 && root.mark < root.maximum : Rectangle {
+            x: root.vertical ? -3px : parent.width * (root.mark / root.maximum) - self.width / 2;
+            y: root.vertical ? parent.height * (1 - root.mark / root.maximum) - self.height / 2 : -3px;
+            width: root.vertical ? parent.width + 6px : 2px;
+            height: root.vertical ? 2px : parent.height + 6px;
+            background: Theme.text3;
+        }
+    }
+
+    // Knob: a circle on the slider, a fader bar on the vertical one.
+    Rectangle {
+        x: root.vertical
+            ? (root.width - root.knob-across) / 2
+            : root.pad + root.span * root.ratio - root.knob / 2;
+        y: root.vertical
+            ? root.head-h + root.pad + root.span * (1 - root.ratio) - root.knob / 2
+            : root.head-h + (root.track-h - root.knob) / 2;
+        width: root.vertical ? root.knob-across : root.knob;
+        height: root.vertical ? root.knob : root.knob-across;
+        border-radius: min(self.width, self.height) / 2;
+        background: root.enabled ? Theme.text1 : Theme.surface2;
+        border-width: 2px;
+        border-color: !root.enabled ? Theme.border : (root.boosted ? Theme.bad : Theme.accent-a);
+        // Lifts for a spare finger too, so the fader looks held whichever
+        // contact is driving it.
+        drop-shadow-blur: root.grabbed ? 14px : ((ta.pressed || root.mt-active) ? 10px : 4px);
+        drop-shadow-color: root.grabbed ? Theme.glow : Theme.shadow-soft;
+        animate drop-shadow-blur { duration: Theme.dur-fast; easing: ease-out; }
+    }
+
+    ta := TouchArea {
+        width: 100%;
+        height: 100%;
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        // Travel measured from the track's start: the fader's track ends at the
+        // component's bottom edge, so the header needs no correction here.
+        function travel() -> length {
+            return root.vertical ? root.height - self.mouse-y : self.mouse-x;
+        }
+        // No `ev.button` filter here: a touchscreen does not necessarily report
+        // PointerEventButton.left, and filtering on it made the slider ignore
+        // touch entirely while the keypads (which use `clicked`) kept working.
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down) { root.set-from(self.travel()); }
+        }
+        moved => {
+            if (self.pressed) { root.set-from(self.travel()); }
+        }
+        // Belt and braces for input paths that deliver only a synthesized click.
+        clicked => { root.set-from(self.travel()); }
+    }
+    FocusRing { shown: root.nav-focused; radius: Theme.radius-sm; outset: 4px; }
+}
+
+export component ClockButton inherits Rectangle {
+    in property <string> text;
+    in property <length> font-size: 18px;
+    in property <length> bar-height: 40px;
+    callback clicked();
+    width: clock-label.preferred-width + 28px;
+    height: bar-height;
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    clock-label := Text {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        text: root.text;
+        color: ta.has-hover ? Theme.text1 : Theme.text2;
+        font-family: Theme.font-mono;
+        font-size: root.font-size;
+        font-weight: 600;
+        animate color { duration: Theme.dur-fast; easing: ease-out; }
+    }
+}
+
+// A thin horizontal meter, 0..1. The fill never shrinks below a dot, so a
+// small but non-zero value is still visible.
+export component ProgressBar inherits Rectangle {
+    in property <float> value;
+    in property <length> thickness: 6px;
+    height: root.thickness;
+    vertical-stretch: 0;
+    border-radius: self.height / 2;
+    background: Theme.surface2;
+    Rectangle {
+        x: 0;
+        width: max(parent.height, parent.width * Math.clamp(root.value, 0, 1));
+        height: 100%;
+        border-radius: parent.border-radius;
+        background: Theme.accent-grad;
+        animate width { duration: Theme.dur-med; easing: ease-out; }
+    }
+}

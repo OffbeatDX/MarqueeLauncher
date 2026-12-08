@@ -1,0 +1,74 @@
+// Extra touch contacts, delivered outside Slint's pointer dispatch.
+//
+// Slint collapses multi-touch on purpose: the first finger becomes the
+// "primary" and is forwarded as mouse events, a second finger *cancels* it and
+// switches to pinch/rotation recognition, and further fingers are dropped
+// (i-slint-core `TouchState`). Underneath that a window has a single pointer
+// grab anyway, so two TouchAreas can never be pressed at once no matter how the
+// events are fed in.
+//
+// So the launcher intercepts WM_TOUCH before winit sees it (`touchbridge.rs`).
+// The primary contact is re-emitted as an ordinary pointer event and every
+// existing widget behaves exactly as before; the remaining contacts land in the
+// slots below instead of being turned into a gesture.
+//
+// Widgets opt in by hit-testing their own `absolute-position` rect against the
+// slots — geometry stays where it is authored, and a widget that ignores this
+// global is simply single-touch. Positions are window-logical, the same space
+// `absolute-position` reports, and are only meaningful while the slot is
+// active.
+export global MultiTouch {
+    // Set while something covers the whole marquee (the launch splash, which
+    // swallows ordinary input with a TouchArea). Extra contacts are hit-tested
+    // against opted-in widgets only, so unlike a TouchArea they see straight
+    // through whatever is drawn on top and have to be told.
+    in-out property <bool> suspended;
+
+    in property <bool> a0;
+    in property <length> x0;
+    in property <length> y0;
+    in property <bool> a1;
+    in property <length> x1;
+    in property <length> y1;
+    in property <bool> a2;
+    in property <length> x2;
+    in property <length> y2;
+
+    // A two-finger pinch on the marquee grid, resolved in the touchbridge (the
+    // one place that sees the primary contact and the extras together). While
+    // `pinch-active`, the primary's own moves are withheld so the grid does not
+    // scroll under the gesture, and `pinch-scale` is the live pinch factor
+    // (current span / span at the start of the pinch, clamped). The grid
+    // multiplies its committed tile scale by this; the committed value is only
+    // updated in Rust when the pinch ends.
+    in property <bool> pinch-active;
+    in property <float> pinch-scale: 1.0;
+
+    pure function hit(
+        active: bool, px: length, py: length,
+        x: length, y: length, w: length, h: length,
+    ) -> bool {
+        active && !suspended && px >= x && px < x + w && py >= y && py < y + h;
+    }
+
+    // True while any extra contact sits inside the given absolute rect.
+    public pure function inside(x: length, y: length, w: length, h: length) -> bool {
+        hit(a0, x0, y0, x, y, w, h) || hit(a1, x1, y1, x, y, w, h) || hit(a2, x2, y2, x, y, w, h);
+    }
+
+    // Position of the first extra contact inside the rect, relative to the
+    // rect's top left. Returns -1px when no contact is inside: a live one is
+    // always within [0, w) / [0, h), so callers can test for it with `>= 0px`.
+    public pure function local-x(x: length, y: length, w: length, h: length) -> length {
+        hit(a0, x0, y0, x, y, w, h) ? x0 - x
+            : hit(a1, x1, y1, x, y, w, h) ? x1 - x
+            : hit(a2, x2, y2, x, y, w, h) ? x2 - x
+            : -1px;
+    }
+    public pure function local-y(x: length, y: length, w: length, h: length) -> length {
+        hit(a0, x0, y0, x, y, w, h) ? y0 - y
+            : hit(a1, x1, y1, x, y, w, h) ? y1 - y
+            : hit(a2, x2, y2, x, y, w, h) ? y2 - y
+            : -1px;
+    }
+}

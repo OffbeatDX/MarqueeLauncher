@@ -1,0 +1,123 @@
+import { Theme } from "theme.slint";
+import { ButtonKind } from "types.slint";
+import { QuickBind } from "stores.slint";
+import { Btn } from "forms.slint";
+import { AccentHeader, ModalOverlay } from "common.slint";
+
+// Quick-bind (wiring/quickbind.rs): asks a new controller for its essential
+// buttons one at a time. The controller being bound can't navigate yet, so
+// this dialog has no focus ring: each press answers the prompt, and the
+// buttons are for the keyboard, mouse or touch.
+export component QuickBindDialog inherits Rectangle {
+    // Closed and playing its exit (common.slint Linger).
+    in property <bool> leaving: false;
+    width: 100%;
+    height: 100%;
+
+    ModalOverlay {
+        leaving: root.leaving;
+        card-width: 460px;
+        body-spacing: Theme.spacing-md;
+        cancel => { QuickBind.dismiss(); }
+
+        AccentHeader { modal: true; title: "Set up " + QuickBind.pad-name; }
+
+        Text {
+            text: QuickBind.question ? QuickBind.detail
+                : QuickBind.optional
+                ? "Optional — lets ↑/↓ move through menus and ←/→ change values. Press Back to skip."
+                : "Press a button or move an axis for:";
+            color: Theme.text2;
+            font-size: Theme.font-body;
+            wrap: word-wrap;
+        }
+
+        // The prompt, and how far along the flow is.
+        Rectangle {
+            height: 64px;
+            border-radius: Theme.radius-lg;
+            background: Theme.field;
+            border-width: 1px;
+            border-color: Theme.accent-a;
+            HorizontalLayout {
+                padding-left: Theme.spacing-md;
+                padding-right: Theme.spacing-md;
+                spacing: Theme.spacing-sm;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    Text {
+                        text: QuickBind.prompt;
+                        color: Theme.text1;
+                        font-size: Theme.font-display;
+                        font-weight: 800;
+                        overflow: elide;
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        for i in QuickBind.total : Rectangle {
+                            width: i == QuickBind.step ? 18px : 8px;
+                            height: 8px;
+                            border-radius: Theme.radius-sm;
+                            background: i < QuickBind.step ? Theme.accent-a
+                                : i == QuickBind.step ? Theme.accent-b
+                                : i < QuickBind.essential ? Theme.border : Theme.border.with-alpha(0.4);
+                            animate width, background { duration: Theme.dur-med; easing: ease-out; }
+                        }
+                    }
+                }
+            }
+        }
+
+        if QuickBind.error != "" : Text {
+            text: QuickBind.error;
+            color: Theme.error-text;
+            font-size: Theme.font-small;
+            wrap: word-wrap;
+        }
+
+        // What's been bound so far.
+        for row in QuickBind.done : HorizontalLayout {
+            spacing: Theme.spacing-xs;
+            Text { text: row.label; color: Theme.text3; font-size: Theme.font-small; horizontal-stretch: 1; overflow: elide; }
+            Text { text: row.pretty; color: Theme.accent-ink; font-size: Theme.font-small; font-weight: 700; font-family: Theme.font-mono; }
+        }
+
+        // The question's answers, for the mouse or touch.
+        if QuickBind.question : HorizontalLayout {
+            spacing: Theme.spacing-sm;
+            alignment: end;
+            Btn {
+                label: "No, it springs back";
+                clicked => { QuickBind.answer(false); }
+            }
+            Btn {
+                label: "Yes, it spins";
+                kind: ButtonKind.accent;
+                clicked => { QuickBind.answer(true); }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: Theme.spacing-sm;
+            alignment: end;
+            Btn {
+                label: "Ignore controller";
+                kind: ButtonKind.ghost;
+                clicked => { QuickBind.ignore(); }
+            }
+            Btn {
+                label: "Not now";
+                clicked => { QuickBind.dismiss(); }
+            }
+            if QuickBind.optional : Btn {
+                label: "Done";
+                kind: ButtonKind.accent;
+                clicked => { QuickBind.skip(); }
+            }
+        }
+    }
+}

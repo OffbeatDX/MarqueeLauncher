@@ -1,0 +1,159 @@
+// Design tokens. Components read sizes, colours and timings from here rather
+// than writing literals, so the two themes and the marquee window stay in step.
+// Values that scale with the window (`* ui-scale`) are the exception: they
+// start from the same numbers but are computed where they are used.
+export global Theme {
+    in property <bool> dark: true;
+
+    // ---- Shape ----------------------------------------------------------
+    out property <length> radius-xs: 2px;  // bars, ticks, check boxes
+    out property <length> radius-sm: 4px;  // tooltips, key caps, small chips
+    out property <length> radius-md: 6px;  // controls: buttons, inputs, selects, list rows
+    out property <length> radius-lg: 8px;  // tiles, cards, modals
+    out property <length> radius-xl: 12px; // the library rail's covers
+
+    // ---- Spacing --------------------------------------------------------
+    out property <length> spacing-xxs: 4px;
+    out property <length> spacing-xs: 8px;
+    out property <length> spacing-sm: 12px;
+    out property <length> spacing-md: 16px;
+    out property <length> spacing-lg: 24px;
+    out property <length> spacing-xl: 32px;
+
+    // ---- Controls -------------------------------------------------------
+    out property <length> control-h: 40px;  // buttons, inputs, selects
+    out property <length> control-w: 200px; // the value column of a settings row
+    out property <length> ring-w: 2px;      // controller/keyboard focus ring
+
+    // ---- Type -----------------------------------------------------------
+    // Set at startup on Linux, where the desktop's own fonts stand in
+    // (chrome::ui_font, platform::mono_font); Windows keeps these.
+    in-out property <string> font-ui: "Segoe UI";
+    in-out property <string> font-mono: "Cascadia Code";
+    out property <length> font-micro: 10px;   // badges, axis readouts
+    out property <length> font-caption: 11px; // field labels, hints, secondary meta
+    out property <length> font-small: 12px;   // helper text, chips, tooltips
+    out property <length> font-body: 13px;    // default UI text
+    out property <length> font-body-lg: 14px; // list row titles, toasts
+    out property <length> font-section: 15px; // section titles, card titles
+    out property <length> font-title: 19px;   // modal titles
+    out property <length> font-heading: 21px; // panel titles
+    out property <length> font-display: 24px; // big numbers
+
+    // ---- Motion ---------------------------------------------------------
+    out property <duration> dur-fast: 120ms;  // hover, press
+    out property <duration> dur-med: 200ms;   // fades, collapses
+    out property <duration> dur-focus: 280ms; // focus lift on tiles and cards
+    out property <duration> dur-slow: 320ms;  // carousel travel, slide-in panels
+    out property <duration> dur-art: 225ms;   // backdrop dissolve between games
+    out property <duration> dur-sheen: 900ms; // the light sweep across a newly focused cover
+    out property <duration> dur-settle: 600ms; // the backdrop easing into place for a newly selected game
+    // Library rail travel (carousel.slint). Each focus step restarts the
+    // animation from where the rail is, on a fast-start ease-out, so a held
+    // direction reads as one glide. Held steps get a *longer* travel: with a
+    // restarted ease-out that smooths the per-step velocity ripple, at the
+    // cost of the rail trailing focus by about a tile until it settles.
+    out property <duration> dur-travel: 300ms;      // a single step or page jump
+    out property <duration> dur-travel-held: 380ms; // steps arriving in quick succession
+    out property <duration> dur-travel-burst: 200ms; // steps closer together than this count as held
+    // Attract mode (attract.rs). The library leaves slowly, so a cabinet
+    // going quiet reads as a dissolve rather than a cut, and comes back fast
+    // on the first input, about as quick as a panel slides in.
+    out property <duration> dur-attract-fade: 900ms;   // the library fading out as it starts
+    out property <duration> dur-attract-wake: 320ms;   // ...and back in on the first input
+    out property <duration> dur-attract-return: 900ms; // the drifting art easing back to rest on wake
+    out property <duration> dur-attract-swap: 320ms;   // a game's title card leaving at a step
+    out property <duration> dur-attract-title: 800ms;  // ...and the next one arriving
+    out property <duration> dur-attract-pulse: 1400ms; // one breath (in or out) of "Press any button"
+    // How far the art pushes in over one game's drift, as a fraction of the
+    // window: the settle's 1.05 grows to about 1.13.
+    out property <float> attract-drift-zoom: 0.08;
+    // Dialogs (ModalOverlay). The card rises into place on the slide-in
+    // panels' fast-start ease-out, over a much shorter time since it travels
+    // a few pixels rather than a panel's width; the exit is quicker still,
+    // so closing never feels like waiting. Input is live from the first frame.
+    out property <duration> dur-modal-in: 180ms;  // scrim and card arriving
+    out property <duration> dur-modal-out: 120ms; // ...and leaving
+    out property <length> modal-rise: 8px;        // how far below its place the card starts
+    out property <length> modal-drop: 4px;        // how far it sinks as it leaves
+    // Session recap flourishes (recap.slint), timed from the card's entrance.
+    // Each plays once and is done by about 1.4s; after that only the
+    // close countdown moves. The counts land as the card settles, the
+    // heatmap fills in alongside, and a record or milestone is lit last.
+    out property <duration> recap-count-delay: 120ms;
+    out property <duration> dur-recap-count: 650ms;    // numbers counting up from zero
+    out property <duration> recap-cascade-delay: 200ms;
+    out property <duration> dur-recap-cascade: 600ms;  // heatmap columns filling in, oldest first
+    out property <duration> recap-flourish-delay: 750ms;
+    out property <duration> dur-recap-flourish: 650ms; // the light across a record or milestone
+
+    // ---- Surfaces and text ----------------------------------------------
+    out property <color> bg:       dark ? #070a12 : #eef1f7;
+    out property <color> bg-tint:  dark ? #0d1322 : #dfe5f0;
+    out property <color> surface:  dark ? #121829 : #ffffff;
+    out property <color> surface2: dark ? #1b2238 : #f1f4fb;
+    out property <color> border:   dark ? #2a3450 : #c9d2e4;
+    out property <color> text1:    dark ? #eef2fb : #141a28;
+    out property <color> text2:    dark ? #b9c2d8 : #3c4660;
+    out property <color> text3:    dark ? #7e8aa6 : #6c7793;
+    // Sunken fields (inputs, selects, list rows) sit a step below the panel.
+    out property <color> field:    dark ? #070a1280 : #eef1f780;
+
+    // ---- Accent ---------------------------------------------------------
+    out property <color> accent-a-base: dark ? #2ee6c8 : #0bb89b;
+    out property <color> accent-b-base: dark ? #7b5cff : #6a3cff;
+    // Follow the focused game's art (accent.rs); the bases are the fallback.
+    in-out property <color> accent-a: accent-a-base;
+    in-out property <color> accent-b: accent-b-base;
+
+    // Accent tuned for legibility as small text/badges on pale light surfaces.
+    // Dark theme keeps the vivid accent; light theme darkens it for contrast.
+    out property <color> accent-ink: dark ? accent-a : accent-a.darker(0.55);
+
+    out property <brush> accent-grad: @linear-gradient(120deg, accent-a, accent-b);
+    out property <brush> surface-grad: @linear-gradient(180deg, surface2, surface);
+    out property <brush> panel-grad: @linear-gradient(180deg, bg-tint, bg);
+
+    // Focus: one ring colour for every controller-focusable control, and the
+    // soft glow under a focused tile or card.
+    out property <color> focus-ring: accent-a;
+    out property <color> glow: accent-a.with-alpha(0.45);
+
+    // Elevation shadows. Dark theme needs deeper black to separate surfaces
+    // from the near-black bg; light theme uses a faint slate tint so floating
+    // cards don't look smudged.
+    out property <color> shadow-pop:   dark ? #00000080 : #1b263f30; // floating cards: keypad, keyboard, dialogs
+    out property <color> shadow-panel: dark ? #00000073 : #1b263f26; // slide-in panels
+    out property <color> shadow-soft:  dark ? #00000040 : #1b263f1f; // toasts, dropdown menus
+
+    // ---- Status ---------------------------------------------------------
+    out property <color> text-on-accent: #05121a;
+    out property <color> favorite: #ff4db8;
+    out property <color> warning: #ffb454;
+    out property <color> ok: #2ecc71;
+    out property <color> bad: #e74c3c;
+    out property <color> error-text: dark ? #ff7da3 : #c4204f;
+
+    // Destructive actions. The quiet form (tinted fill, danger text) is the
+    // default; `-confirm` is the armed "really delete?" state.
+    out property <color> danger:       #c83c58;
+    out property <color> danger-hover: #9c2b43;
+    out property <color> danger-mid:   #b3344e;
+    out property <color> danger-bg:         dark ? #3c0c1eb3 : #fce8ed;
+    out property <color> danger-bg-hover:   dark ? #5a122cd9 : #f8d0da;
+    out property <color> danger-bg-confirm: dark ? #96183ce6 : #c83c58;
+    out property <color> danger-border:     dark ? #ff5a8c66 : #c83c5866;
+    out property <color> danger-ink:        dark ? #ff8fb8 : #b3264a;
+    out property <color> danger-ink-hover:  dark ? #ffffff : #8a1733;
+
+    // ---- Media ----------------------------------------------------------
+    // Text and chrome drawn over cover art or the now-playing backdrop. Art is
+    // dark-ish in both themes, so these don't follow `dark`.
+    out property <color> media-bg: #06090f;
+    out property <color> media-ink: #ffffff;
+    out property <color> media-ink-2: #ffffffdd;
+    out property <color> media-scrim: #000000d9;
+    out property <color> media-chip: #ffffff14;
+    out property <color> media-chip-border: #ffffff26;
+    out property <color> media-disabled: #4a4f58;
+}

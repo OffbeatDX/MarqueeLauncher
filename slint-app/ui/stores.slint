@@ -1,0 +1,462 @@
+import { GameKind, ToastKind, GuardedAction, SettingsSlot, GameEditorSlot, ServerEditorSlot, ControlsSlot, PrefToggle, StatRow, ScanRow, SteamImportRow, BindRow, LiveDevice, PadProfile, HintItem } from "types.slint";
+
+// The launcher's UI state, one global per feature area. Rust (wiring/*) fills
+// the values and implements the callbacks; the panels and editors bind to
+// them directly. AppWindow keeps only the shell: the carousel and hero, which
+// overlay is open, the first-run flow, and keyboard input.
+
+// What this build of the launcher can do, and the copy that differs by OS.
+// Rust (ui_model::apply_config) fills it from crate::platform; the defaults
+// are the Windows values so previews match the shipping build.
+export global Platform {
+    in property <bool> has-asio: true;
+    in property <bool> has-arcade: true;
+    in property <bool> has-subscreen: true;
+    in property <bool> has-rotation: true;
+    in property <bool> has-sounds: true;
+    in property <string> autostart-label: "Start with Windows";
+    in property <string> program-hint: ".exe, .bat, or .ps1";
+    in property <string> program-placeholder: "C:\\path\\to\\program.exe";
+    in property <string> process-placeholder: "e.g. game.exe";
+}
+
+// The About block at the foot of Settings. Rust (main.rs) fills it once: the
+// version from build.rs, the source address from the workspace manifest.
+export global About {
+    in property <string> version: "dev";
+    in property <string> source;
+}
+
+// The toast in the bottom-right corner. Rust (ui_model::toast) queues them
+// and shows one at a time, for longer the longer the message (errors
+// longest); `next` asks for the following one when this one is done.
+export global Toast {
+    in-out property <string> msg;
+    in-out property <ToastKind> kind: ToastKind.info;
+    // Countdown to hiding, in 100ms ticks (driven by a Timer in app.slint).
+    in-out property <int> ticks;
+    out property <bool> shown: self.ticks > 0;
+    callback next();
+}
+
+// The button legend along the bottom of the main window, per context, with
+// the labels of whichever input was used last (ui_model/hints.rs).
+export global Hints {
+    // The labels are a pad's (false: the keyboard's).
+    in property <bool> pad;
+    in property <[HintItem]> library;
+    in property <[HintItem]> panel;
+    // The first-run wizard and the empty-library welcome hub.
+    in property <[HintItem]> hub;
+    // The remove confirmation.
+    in property <[HintItem]> dialog;
+    // The Controls panel, moving between binds; and waiting for the new
+    // input of a keyboard bind, of another controller's bind, or of the
+    // controller the legend is labelled for (`pad-id`), which can't cancel.
+    in property <[HintItem]> controls;
+    in property <[HintItem]> capture-kb;
+    in property <[HintItem]> capture-pad;
+    in property <[HintItem]> capture-self;
+    // The controller the labels are for, or "" for the keyboard.
+    in property <string> pad-id;
+    // Rebuild the lists (the input used changed).
+    callback refresh();
+}
+
+// Quick-bind: binding a new controller's essential buttons one at a time
+// (wiring/quickbind.rs). Opens by itself when a controller with no profile
+// connects, and from the first-run wizard's controller step.
+export global QuickBind {
+    in property <bool> open;
+    in property <string> pad-name;
+    // What to press now, e.g. "Browse left".
+    in property <string> prompt;
+    in property <int> step;
+    // Steps before `essential` are required; the rest are optional.
+    in property <int> essential;
+    in property <int> total;
+    in property <bool> optional;
+    // Browse-left went on an axis: asking whether it spins freely (a
+    // turntable or knob) or springs back (a stick). `detail` says how to answer.
+    in property <bool> question;
+    in property <string> detail;
+    in property <string> error;
+    // The binds made so far (label and pretty input).
+    in property <[BindRow]> done;
+    // For the wizard: the connected controller it would set up, and whether
+    // it already has binds.
+    in property <string> detected-name;
+    in property <bool> detected-bound;
+    // (id, name) of a controller that just connected, or empty: offer the
+    // flow if a connected controller has no profile.
+    callback check(string, string);
+    // Set up the detected controller (the wizard's button).
+    callback start();
+    callback poll();
+    // Finish without the optional steps.
+    callback skip();
+    // The question's answer from the mouse or touch: true = it spins.
+    callback answer(bool);
+    // Not now; or never ask about this controller.
+    callback dismiss();
+    callback ignore();
+}
+
+// Attract mode (attract.rs): after the idle time the library fades out and
+// the focused game is presented full-window, stepping on every few seconds.
+export global Attract {
+    // The presentation is on screen.
+    in property <bool> on;
+    // Every key, click and tap goes to `wake` instead of acting: set while
+    // the presentation shows and for a moment after, as the library fades
+    // back in.
+    in property <bool> swallow;
+    // How long each game's art drifts: its step plus a little, so it is
+    // still moving as the next game cross-fades in.
+    in property <duration> drift-time: 10s;
+    // Input while `swallow` is set: the key's text, or "" for a pointer.
+    callback wake(string);
+}
+
+// The card over the library when a game exits: what the session added up to.
+// Filled by wiring/launch.rs from the stats before and after the session. It
+// closes after `ticks` seconds (a Timer in app.slint), on a click, or on the
+// first controller or keyboard action (ui_model::apply_action).
+export global Recap {
+    in-out property <bool> shown;
+    // Seconds left before it closes; it opens with `seconds`.
+    in-out property <int> ticks;
+    out property <int> seconds: 12;
+    public function open() {
+        self.ticks = self.seconds;
+        self.shown = true;
+    }
+    in property <string> game;
+    in property <int> session-secs;
+    in property <int> total-secs;
+    in property <int> plays;
+    in property <int> longest-secs;
+    // Beat the previous longest session (never set on a first session).
+    in property <bool> new-record;
+    // A playtime or play-count milestone this session crossed, or "".
+    in property <string> milestone;
+    // How far the next playtime milestone is, e.g. "8h 20m to 50 hours".
+    in property <string> next-milestone;
+    // Set when the game exited with an error code, e.g. "Exited with code 3".
+    in property <string> exit-note;
+    // This game's last 20 weeks (Config::heat), today included.
+    in property <[int]> heat;
+}
+
+// Settings that aren't audio, kiosk or servers (wiring/settings.rs).
+export global Prefs {
+    in property <[string]> theme-names;
+    in-out property <int> theme-index;
+    in property <[string]> zoom-names;
+    in-out property <int> zoom-index;
+    in property <[string]> sort-names;
+    in-out property <int> sort-index;
+    in property <[string]> monitor-options;
+    in-out property <int> monitor-index;
+    in-out property <bool> update-before;
+    in-out property <bool> include-pre;
+    in-out property <bool> fullscreen;
+    in-out property <bool> attract;
+    in-out property <bool> attract-shuffle;
+    in-out property <bool> second-screen;
+    in-out property <bool> second-screen-no-touch;
+    // Settings.touch_routing (touchroute.rs), and whether this Windows has the
+    // function it needs.
+    in-out property <bool> touch-routing;
+    in property <bool> touch-routing-available;
+    in-out property <bool> autostart;
+    in-out property <bool> relaunch-crash;
+    // The spice2x cache and its updater.
+    in property <string> spice-version;
+    in-out property <bool> spice-updating;
+    // Set while an update is downloading ahead of a launch (the blocking dialog).
+    in-out property <bool> spice-downloading;
+    in-out property <float> spice-progress;
+    callback theme-selected(int);
+    callback zoom-selected(int);
+    callback sort-selected(int);
+    callback monitor-selected(int);
+    callback toggled(PrefToggle, bool);
+    callback update-spice();
+    callback open-log();
+    callback open-config();
+    callback reload();
+}
+
+// Settings → Appearance: interface sounds (an experiment; wiring/sounds.rs).
+export global Sounds {
+    in-out property <bool> enabled;
+    in property <[string]> level-names;
+    in-out property <int> level-index;
+    callback toggled(bool);
+    callback level-selected(int);
+}
+
+// Settings → Audio: the Marquee ASIO driver (wiring/asio.rs).
+export global Audio {
+    // False when this build has no driver embedded.
+    in property <bool> available;
+    in property <string> reg-status;
+    // "Install driver" / "Update driver", or empty when there's nothing to do.
+    in property <string> reg-action;
+    in property <bool> registered;
+    in-out property <bool> reg-busy;
+    in property <[string]> driver-options;
+    in-out property <int> driver-index;
+    in property <[string]> buffer-options;
+    in-out property <int> buffer-index;
+    in property <[string]> mirror-options;
+    in-out property <int> mirror-index;
+    in-out property <int> output-volume: 100;
+    in-out property <int> loopback-volume: 100;
+    in property <string> last-session;
+    callback install();
+    callback uninstall();
+    callback driver-selected(int);
+    callback buffer-selected(int);
+    callback mirror-selected(int);
+    callback output-volume-changed(int);
+    callback loopback-volume-changed(int);
+}
+
+// Multi-select in the carousel and the bulk remove it feeds
+// (wiring/selection.rs). Indices are display indices.
+export global Selection {
+    // How many games are picked; the selection bar shows while it's above 0.
+    in property <int> count;
+    // Ctrl-click: flip one tile. Shift-click: pick the run from the anchor (the
+    // last tile clicked) to this one, instead of the current picks or, with
+    // Ctrl held too (the bool), on top of them.
+    callback toggle(int);
+    callback extend(int, bool);
+    callback clear();
+    // Ask to remove the picked games, or the focused one when none are picked.
+    // Reached through Kiosk.guarded(GuardedAction.remove).
+    callback request-remove();
+    // The confirmation dialog, and its controller focus: 0 Cancel, 1 Remove.
+    in-out property <bool> confirm-open;
+    in-out property <int> confirm-focus;
+    in property <int> remove-count;
+    in property <string> remove-names;
+    callback confirm-remove();
+}
+
+// The kiosk PIN: its settings, and the PIN pad that guards actions
+// (wiring/pin.rs).
+export global Kiosk {
+    in property <bool> has-pin;
+    in property <string> settings-error;
+    in property <[string]> unlock-options;
+    in-out property <int> unlock-index;
+    // (current PIN, new PIN): the current one is checked once a PIN is set.
+    callback set-pin(string, string);
+    callback remove-pin(string);
+    callback unlock-selected(int);
+    // Ask for the PIN before `action` when one is set; otherwise just do it.
+    callback guarded(GuardedAction);
+    // The PIN pad.
+    in-out property <GuardedAction> pending;
+    in property <string> pad-error;
+    in property <int> entry-len;
+    callback digit(string);
+    callback back();
+    callback ok();
+}
+
+// Servers: the Settings list, its health checks, and the server editor
+// (wiring/settings.rs, wiring/editors.rs).
+export global Servers {
+    in property <[string]> names;
+    in property <[string]> urls;
+    in property <[string]> kinds;
+    // Per server: 0 checking · 1 reachable · 2 unreachable.
+    in property <[int]> health;
+    // Per server: how long the last reachable check took to connect, in ms.
+    in property <[int]> ping-ms;
+    // The server pickers in the game editor, per game kind.
+    in property <[string]> names-spice;
+    in property <[string]> names-sega;
+    callback check();
+    // (generation, server index, status, connect ms)
+    callback health-result(int, int, int, int);
+    callback edit(int);
+    callback add();
+    // The editor.
+    in property <bool> is-new;
+    in property <string> title;
+    in property <string> error;
+    in-out property <string> name;
+    in-out property <string> url;
+    in-out property <string> pcbid;
+    in-out property <bool> segatools;
+    in-out property <string> keychip;
+    callback save();
+    callback delete();
+}
+
+// The game editor (wiring/editors.rs).
+export global GameEdit {
+    in property <bool> is-new;
+    in property <string> title;
+    in property <string> error;
+    in-out property <GameKind> kind;
+    in-out property <string> name;
+    in-out property <string> folder;
+    in-out property <int> server-index;
+    in-out property <int> server-index-sega;
+    in-out property <int> exe-index;
+    in-out property <int> rotation-index;
+    in-out property <bool> autoupdate;
+    // GameEntry.touch_main: touch on the main screen while it runs.
+    in-out property <bool> touch-main;
+    in-out property <string> args;
+    in-out property <string> target;
+    in-out property <string> workdir;
+    in-out property <string> track;
+    in-out property <string> steam-appid;
+    in-out property <string> cover-path;
+    in-out property <string> banner-path;
+    in property <image> cover-img;
+    in property <image> banner-img;
+    callback save();
+    callback delete();
+    callback browse-folder();
+    callback browse-target();
+    callback browse-workdir();
+    callback choose-cover();
+    callback choose-banner();
+    // Hop back onto the event loop after a background Steam art fetch.
+    callback steam-art-fetched(string, int, string, string);
+}
+
+// The Controls panel: keyboard binds, controller profiles and the live
+// device preview (wiring/controls.rs).
+export global Controls {
+    in property <bool> elevated;
+    in property <string> force-stop-hotkey;
+    in property <[BindRow]> kb-nav;
+    in property <[BindRow]> kb-game;
+    in property <[BindRow]> kb-app;
+    // The keyboard action waiting for a key, or empty.
+    in-out property <string> capturing-kb;
+    in property <[LiveDevice]> live-devices;
+    in property <[PadProfile]> pad-profiles;
+    in property <[bool]> pad-connected;
+    // The controller action waiting for a button, or empty.
+    in-out property <string> pad-capturing-id;
+    in-out property <string> pad-capturing-action;
+    in-out property <string> expanded-pad-id;
+    in-out property <bool> kb-expanded;
+    callback clear-kb(string);
+    callback kb-capture(string, bool, bool, bool);
+    callback poll-gamepad();
+    // The pad-* edits take the controller that asked for them (its profile
+    // id, "" for the mouse or keyboard): a controller can't take away its
+    // own essential binds, or remove itself (see wiring/controls.rs).
+    // (id, action, from)
+    callback pad-capture(string, string, string);
+    // Stop waiting for a bind, keyboard or controller.
+    callback cancel-capture();
+    // (id, action, from)
+    callback pad-clear(string, string, string);
+    callback pad-set-relative(string, bool);
+    // (id, from)
+    callback pad-remove(string, string);
+    callback pad-rename(string, string);
+    callback pad-add();
+    // Hop back onto the event loop from the gamepad thread.
+    callback device-toast(string, string, string, ToastKind);
+}
+
+export global Stats {
+    in property <string> total-games;
+    in property <string> total-playtime;
+    in property <string> total-launches;
+    // The whole library's last 20 weeks (Config::heat) and the run of days in
+    // a row with play, ending today or yesterday.
+    in property <[int]> heat;
+    in property <int> streak;
+    in property <[StatRow]> top;
+    in property <[StatRow]> recent;
+}
+
+// "Scan for Arcade Games" (wiring/scan.rs).
+export global ScanState {
+    in property <bool> busy;
+    in property <[ScanRow]> rows;
+    in property <int> selected;
+    callback pick-root();
+    callback toggle(int);
+    callback import();
+}
+
+// "Import Steam Games" (wiring/steam_import.rs).
+export global SteamState {
+    in property <bool> busy;
+    in property <[SteamImportRow]> rows;
+    in property <int> selected;
+    callback open-scan();
+    callback rescan();
+    callback add-library();
+    callback toggle(int);
+    callback confirm();
+    // Hop back onto the event loop after a background Steam art fetch.
+    callback art-fetched(string, int, string, string);
+}
+
+// Controller/keyboard focus inside the panels and dialogs. Rust
+// (ui_model/panel_nav.rs) moves it and handles accept; the panels draw the
+// ring. For controls Rust can't reach — text fields to focus, the dialogs'
+// `if`-built contents — it bumps an `*-accept` counter instead and the panel
+// runs the action itself.
+export global Nav {
+    in-out property <SettingsSlot> settings: SettingsSlot.none;
+    in-out property <int> settings-row: -1;
+    // A volume slider has the controller: ←/→ move it until accept or Back.
+    in-out property <bool> settings-grab;
+    // The focused select's value picked by controller but not applied yet
+    // (interface size and the audio selects), or -1.
+    in-out property <int> settings-pending: -1;
+    // Settings shows or hides controls: keep the focus on a surviving one.
+    callback settings-layout-changed();
+    in-out property <int> settings-accept;
+    in-out property <GameEditorSlot> game-editor: GameEditorSlot.none;
+    in-out property <int> game-editor-accept;
+    in-out property <ServerEditorSlot> server-editor: ServerEditorSlot.none;
+    in-out property <int> server-editor-accept;
+    // ←/→ on an editor's select or toggle: Rust sets the direction (-1/+1)
+    // and bumps the editor's counter; the editor changes the value.
+    in-out property <int> adjust-dir;
+    in-out property <int> game-editor-adjust;
+    in-out property <int> server-editor-adjust;
+    // The list dialogs: 0 is the header button, then one slot per row, then
+    // Cancel and the confirm button. -1 = no focus.
+    in-out property <int> scan: -1;
+    in-out property <int> scan-accept;
+    in-out property <int> steam: -1;
+    in-out property <int> steam-accept;
+    // PIN pad: keys 1-9, Back, 0, Enter, Cancel. -1 = no focus.
+    in-out property <int> pin: -1;
+    in-out property <int> pin-accept;
+    // The Controls panel: the focused slot, the controller it belongs to
+    // (index in Controls.pad-profiles, -1 for none) and the bind row's action.
+    in-out property <ControlsSlot> controls: ControlsSlot.none;
+    in-out property <int> controls-pad: -1;
+    in-out property <string> controls-action;
+    // Accept on a controller's rename button (the card edits its name).
+    in-out property <int> controls-accept;
+    // The focused remove button was pressed once: the next accept removes.
+    in-out property <bool> controls-armed;
+    // Where the focus ring just appeared, in window coordinates, so the panel
+    // or dialog around it can scroll it into view. Written by FocusRing;
+    // `reveal-tick` changes on every write.
+    in-out property <length> reveal-x;
+    in-out property <length> reveal-y;
+    in-out property <length> reveal-h;
+    in-out property <int> reveal-tick;
+}

@@ -1,0 +1,33 @@
+Marquee Launcher
+Copyright © 2026 Offbeat
+
+Marquee Launcher is free software: you can redistribute it and/or modify it under the
+terms of the GNU General Public License as published by the Free Software Foundation.
+Its source code is offered under version 3 of the License or (at your option) any later
+version. The MarqueeLauncher program in this package is built with Slint, used under
+version 3 only, so that program is distributed under version 3. Marquee ASIO
+(MarqueeAsio.exe) is under version 3 or any later version.
+
+Marquee Launcher is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+PARTICULAR PURPOSE. See the GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License along with Marquee
+Launcher: it follows, below the line, and is at <https://www.gnu.org/licenses/>.
+
+Source code. The complete source code of this version, and of every other, is
+published with its release at <https://github.com/OffbeatDX/MarqueeLauncher>. If you
+pass this program on, the licence asks you to pass on the source with it or tell the
+recipient where to get it.
+
+Marquee Launcher includes open-source components, each under its own licence; they are
+listed, with their licence texts, in THIRD-PARTY-NOTICES.txt beside this file. Nothing
+here limits the rights those licences give you.
+
+Marquee Launcher starts programs you already have. It contains no game, and no part of
+one, and is not affiliated with or endorsed by any game publisher, spice2x, segatools
+or Valve. ASIO is a trademark and software of Steinberg Media Technologies GmbH;
+Marquee ASIO does not include or derive from the Steinberg ASIO SDK.
+
+==============================================================================
+

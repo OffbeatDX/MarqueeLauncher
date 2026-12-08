@@ -1,0 +1,469 @@
+import { Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { Icon, FocusLift, SeriesPill } from "widgets.slint";
+import { Game } from "types.slint";
+import { Format } from "format.slint";
+import { InputField } from "forms.slint";
+
+export component SearchField inherits Rectangle {
+    in-out property <string> text <=> field.text;
+    out property <bool> focused: field.focused;
+    callback escape();
+    callback submit();
+    public function focus-input() { field.focus-input(); }
+    preferred-width: 220px;
+    min-width: 120px;
+    max-width: 220px;
+    horizontal-stretch: 1;
+    height: 36px;
+    FocusScope {
+        key-pressed(e) => {
+            if (e.text == Key.Escape) { root.escape(); return accept; }
+            return reject;
+        }
+        field := InputField {
+            width: 100%;
+            height: 100%;
+            icon: Icons.search;
+            clearable: true;
+            placeholder: "Search (/)";
+            fill: Theme.surface.with-alpha(0.6);
+            accepted => { root.submit(); }
+            // Clearing ends the search, same as Escape.
+            cleared => { root.escape(); }
+        }
+    }
+}
+
+export component ThemedBackground inherits Rectangle {
+    property <length> glow-size: 1.6 * max(root.width, root.height);
+    Rectangle {
+        background: @linear-gradient(160deg, Theme.bg, Theme.bg-tint);
+    }
+    Rectangle {
+        width: root.glow-size;
+        height: root.glow-size;
+        x: 0.12 * root.width - self.width / 2;
+        y: 0.10 * root.height - self.height / 2;
+        background: @radial-gradient(circle, Theme.accent-a.with-alpha(Theme.dark ? 0.16 : 0.14), Theme.accent-a.with-alpha(0.0) 48%);
+    }
+    Rectangle {
+        width: root.glow-size;
+        height: root.glow-size;
+        x: 0.88 * root.width - self.width / 2;
+        y: 0.90 * root.height - self.height / 2;
+        background: @radial-gradient(circle, Theme.accent-b.with-alpha(Theme.dark ? 0.18 : 0.14), Theme.accent-b.with-alpha(0.0) 48%);
+    }
+}
+
+// One of the two slots of the library's full-window art. The art for a newly
+// focused game arrives from the side the carousel moved towards: it starts
+// zoomed and offset that way, dissolves in over the old art and eases into
+// place once, then holds still, while the old art slides off the other way
+// beneath it. wiring/hero.rs starts one reveal at a time and never reuses a
+// slot before its fade is over, so every reveal plays from the start.
+export component BackdropSlot inherits Rectangle {
+    in property <image> source;
+    in property <bool> shown;
+    // Whether this is the upper slot. The upper one does all the dissolving
+    // (in over the lower slot, and out to reveal it), so the two directions
+    // look the same; the lower one cuts in beneath it and holds until it is
+    // covered. With no art at all (`has` false) either one fades out; hero.rs
+    // brings the first art back in the upper slot.
+    in property <bool> top: false;
+    in property <bool> has: true;
+    // The side this slot's art arrives from (-1 left, 1 right, 0 straight
+    // on), and the same for the art replacing it, which it slides away from.
+    in property <float> dir: 0;
+    in property <float> exit-dir: 0;
+    property <float> enter-reach: 0.03;
+    property <float> exit-reach: 0.015;
+    property <float> gone: 1;
+    // Parallax: -1..1, the rail's travel lean (Carousel.travel-lean). The art
+    // shifts by up to `lean-reach` of the width the opposite way to the rail,
+    // and is back in place when the rail rests. It is clamped to the art's
+    // overscan, so it never opens a gap at an edge.
+    in property <float> lean: 0;
+    property <float> lean-reach: 0.012;
+    // Attract mode: while set, the shown art keeps going after it settles,
+    // pushing in and carrying on in the settle's direction for `drift-time`
+    // (a slow Ken Burns move that starts afresh with each game). Cleared, it
+    // eases back to rest and holds still. The slot fading out keeps its
+    // place until it is gone, like `t`.
+    in property <bool> drift: false;
+    in property <duration> drift-time: 10s;
+    property <float> t: 0;
+    property <float> k: root.shown && root.drift ? 1 : 0;
+    animate k {
+        duration: root.shown && root.drift ? root.drift-time : (root.shown ? Theme.dur-attract-return : 0ms);
+        delay: root.shown ? 0ms : Theme.dur-art;
+        easing: ease-in-out;
+    }
+    states [
+        on when root.shown : {
+            t: 1;
+            gone: 0;
+            // A gentle ease-out: most of the move happens after the dissolve
+            // has made the art visible, not before.
+            in { animate t { duration: Theme.dur-settle; easing: cubic-bezier(0.33, 1, 0.68, 1); } }
+            out {
+                animate t { delay: Theme.dur-art; duration: 0ms; }
+                animate gone { duration: Theme.dur-art; easing: ease-out; }
+            }
+        }
+    ]
+    Image {
+        // The overscan (6% a side arriving, 3% at rest, more while drifting)
+        // always covers the offsets below: 3% arriving, then at most 1.5%
+        // leaving plus the lean.
+        width: root.width * (1.12 - 0.06 * root.t + Theme.attract-drift-zoom * root.k);
+        height: root.height * (1.12 - 0.06 * root.t + Theme.attract-drift-zoom * root.k);
+        x: Math.clamp((root.width - self.width) * (0.5 - 0.35 * root.k)
+                + (root.dir * root.enter-reach * (1 - root.t) - root.exit-dir * root.exit-reach * root.gone
+                    + root.lean * root.lean-reach) * root.width,
+            root.width - self.width, 0px);
+        y: (root.height - self.height) * (0.5 - 0.2 * root.k);
+        source: root.source;
+        image-fit: cover;
+        opacity: root.shown ? 1 : 0;
+        animate opacity {
+            duration: root.top || !root.has ? Theme.dur-art : 0ms;
+            delay: !root.top && root.has && !root.shown ? Theme.dur-art : 0ms;
+            easing: ease-out;
+        }
+    }
+}
+
+// Attract mode's title card: the presented game's name large in the lower
+// left (centred in a portrait window), its series and play history, and a
+// slowly breathing "Press any button". At each step the card fades out, takes
+// the next game, and rises back in a beat after its art starts to cross-fade.
+// Nothing here runs once attract mode ends: the breath's timer stops, and the
+// card fades out and stops drawing.
+export component AttractCard inherits Rectangle {
+    in property <Game> game;
+    // The focused index: a change while `on` brings on the next title.
+    in property <int> key;
+    in property <bool> on;
+    in property <bool> centered: false;
+    in property <float> ui-scale: 1.0;
+    in property <length> pad-x: 34px;
+    in property <length> pad-y: 22px;
+    in property <int> now;
+    // The game on the card: held through a step's fade-out, so the old title
+    // doesn't change under it.
+    property <Game> shown-game;
+    property <bool> swapping: false;
+    property <bool> lit: root.on && !root.swapping;
+    changed on => {
+        if (root.on) {
+            root.shown-game = root.game;
+            root.swapping = false;
+        }
+    }
+    changed key => {
+        if (root.on) {
+            root.swapping = true;
+            swap.restart();
+        }
+    }
+    // One-shot: stops itself on its first tick.
+    swap := Timer {
+        interval: Theme.dur-attract-swap;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.shown-game = root.game;
+            root.swapping = false;
+        }
+    }
+    // The breath: flips while the card is up, eased over the whole interval.
+    property <bool> breathe: false;
+    Timer {
+        interval: Theme.dur-attract-pulse;
+        running: root.on;
+        triggered => { root.breathe = !root.breathe; }
+    }
+
+    opacity: root.lit ? 1 : 0;
+    animate opacity {
+        duration: root.lit ? Theme.dur-attract-title : (root.on ? Theme.dur-attract-swap : Theme.dur-attract-wake);
+        easing: ease-out;
+    }
+    visible: self.opacity > 0;
+
+    property <length> title-size: max(48px, 112px * root.ui-scale);
+    property <length> meta-size: max(14px, 19px * root.ui-scale);
+    property <string> meta: root.shown-game.play-count <= 0 ? "Never played"
+        : (root.shown-game.play-count == 1 ? "Played once" : "Played \{root.shown-game.play-count} times")
+            + "  ·  " + Format.playtime(root.shown-game.play-seconds)
+            + "  ·  last played " + Format.ago(root.shown-game.last-played, root.now);
+
+    VerticalLayout {
+        // Rises a few pixels as it fades in.
+        y: root.lit ? 0px : 14px;
+        animate y {
+            duration: root.lit ? Theme.dur-attract-title : 0ms;
+            easing: cubic-bezier(0.16, 1, 0.3, 1);
+        }
+        height: parent.height;
+        alignment: end;
+        padding-left: root.centered ? root.pad-x : root.pad-x + max(6px, 26px * root.ui-scale);
+        padding-right: root.pad-x;
+        padding-bottom: max(36px, 72px * root.ui-scale);
+        spacing: 0px;
+
+        if root.shown-game.series != "" : HorizontalLayout {
+            alignment: root.centered ? center : start;
+            SeriesPill { series: root.shown-game.series; }
+        }
+        Rectangle { height: max(10px, 20px * root.ui-scale); }
+        Text {
+            text: root.shown-game.name;
+            color: Theme.text1;
+            font-size: root.title-size;
+            font-weight: 900;
+            font-italic: true;
+            letter-spacing: -3px;
+            horizontal-alignment: root.centered ? center : left;
+            overflow: elide;
+        }
+        Rectangle { height: max(8px, 14px * root.ui-scale); }
+        Text {
+            text: root.meta;
+            color: Theme.text2;
+            font-size: root.meta-size;
+            horizontal-alignment: root.centered ? center : left;
+            overflow: elide;
+        }
+        Rectangle { height: max(26px, 54px * root.ui-scale); }
+        Rectangle {
+            opacity: root.breathe ? 1.0 : 0.45;
+            animate opacity { duration: Theme.dur-attract-pulse; easing: ease-in-out; }
+            HorizontalLayout {
+                alignment: root.centered ? center : start;
+                spacing: Theme.spacing-sm;
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 4px;
+                        height: max(14px, 18px * root.ui-scale);
+                        border-radius: Theme.radius-xs;
+                        background: Theme.accent-grad;
+                    }
+                }
+                Text {
+                    text: "PRESS ANY BUTTON";
+                    color: Theme.text1;
+                    font-size: max(13px, 17px * root.ui-scale);
+                    font-weight: 700;
+                    letter-spacing: max(3px, 5px * root.ui-scale);
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+}
+
+// The branded "MARQUEE LAUNCHER" lockup (accent bar + wordmark), shared by the
+// warm-up Splash and the first-run welcome hub so they read as the same product.
+export component WordmarkLockup inherits HorizontalLayout {
+    in property <length> bar-height: 34px;
+    in property <length> wordmark-size: 28px;
+    in property <length> tracking: 4px;
+    in property <bool> show-bar: true;
+    alignment: center;
+    spacing: 14px;
+    if root.show-bar : Rectangle {
+        width: 5px;
+        height: root.bar-height;
+        border-radius: Theme.radius-xs;
+        background: Theme.accent-grad;
+    }
+    VerticalLayout {
+        alignment: center;
+        Text {
+            text: "MARQUEE LAUNCHER";
+            color: Theme.text1;
+            font-size: root.wordmark-size;
+            font-weight: 800;
+            letter-spacing: root.tracking;
+        }
+    }
+}
+
+// A large tappable "path" card for the welcome hub: icon + title + one-line
+// subtitle, styled like the carousel's add-tile (accent border + glow on
+// hover/focus). `row-layout` lays the content out horizontally for narrow
+// stacked lists; otherwise it stacks vertically.
+export component PathCard inherits Rectangle {
+    in property <string> icon;
+    in property <string> title;
+    in property <string> subtitle;
+    in property <bool> nav-focused: false;
+    in property <bool> row-layout: false;
+    callback clicked();
+    property <bool> active: ta.has-hover || root.nav-focused;
+
+    ta := TouchArea { clicked => { root.clicked(); } }
+
+    FocusLift {
+        active: root.active;
+        pressed: ta.pressed;
+        active-scale: 1.04;
+        glow-blur: 26px;
+        duration: Theme.dur-fast;
+
+        Rectangle {
+            border-radius: Theme.radius-lg;
+            border-width: 1.5px;
+            border-color: root.active ? Theme.accent-a : Theme.border;
+            background: Theme.surface;
+            animate border-color { duration: Theme.dur-fast; easing: ease-out; }
+
+            if !root.row-layout : VerticalLayout {
+                property <bool> tight-card: root.height < 138px;
+                padding: tight-card ? 12px : 16px;
+                spacing: tight-card ? 6px : 9px;
+                alignment: center;
+                HorizontalLayout { alignment: center; Icon { size: tight-card ? 30px : 36px; data: root.icon; tint: root.active ? Theme.accent-a : Theme.text2; } }
+                HorizontalLayout { alignment: center; Text { text: root.title; color: root.active ? Theme.text1 : Theme.text2; font-size: tight-card ? Theme.font-body-lg : Theme.font-section; font-weight: 700; } }
+                HorizontalLayout {
+                    alignment: center;
+                    Text {
+                        text: root.subtitle;
+                        color: Theme.text3;
+                        font-size: tight-card ? Theme.font-caption : Theme.font-small;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+            if root.row-layout : HorizontalLayout {
+                padding-left: 18px;
+                padding-right: 18px;
+                spacing: 14px;
+                VerticalLayout { alignment: center; Icon { size: 30px; data: root.icon; tint: root.active ? Theme.accent-a : Theme.text2; } }
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 3px;
+                    Text { text: root.title; color: root.active ? Theme.text1 : Theme.text2; font-size: Theme.font-section; font-weight: 700; overflow: elide; }
+                    Text { text: root.subtitle; color: Theme.text3; font-size: Theme.font-small; overflow: elide; }
+                }
+            }
+        }
+    }
+}
+
+// The row/list of PathCards shared by the first-run welcome hub and the carousel's
+// "Add a game" screen: a row of stacked cards when there's width for it, a centered
+// vertical list of row-layout cards when there isn't. `compact` shrinks the cards for
+// the add screen, where the hero region is smaller than the full-screen hub.
+export component PathCardGrid inherits VerticalLayout {
+    in property <[{icon: string, title: string, sub: string}]> cards;
+    in property <int> viewport-w;
+    in property <float> ui-scale: 1.0;
+    in property <length> row-width: 420px;
+    in property <bool> compact: false;
+    in property <int> focus-index: -1;
+    callback activated(int);
+    alignment: center;
+
+    if root.viewport-w >= 900 : HorizontalLayout {
+        alignment: center;
+        spacing: max(12px, (root.compact ? 14px : 18px) * root.ui-scale);
+        for card[i] in root.cards : PathCard {
+            width: root.compact ? max(156px, 190px * root.ui-scale) : max(176px, 210px * root.ui-scale);
+            height: root.compact ? max(122px, 138px * root.ui-scale) : max(148px, 164px * root.ui-scale);
+            icon: card.icon;
+            title: card.title;
+            subtitle: card.sub;
+            nav-focused: root.focus-index == i;
+            clicked => { root.activated(i); }
+        }
+    }
+    if root.viewport-w < 900 : VerticalLayout {
+        alignment: center;
+        spacing: root.compact ? 8px : 10px;
+        for card[i] in root.cards : HorizontalLayout {
+            alignment: center;
+            PathCard {
+                width: root.row-width;
+                height: root.compact ? 66px : 80px;
+                row-layout: true;
+                icon: card.icon;
+                title: card.title;
+                subtitle: card.sub;
+                nav-focused: root.focus-index == i;
+                clicked => { root.activated(i); }
+            }
+        }
+    }
+}
+
+export component Splash inherits Rectangle {
+    in property <bool> active: true;
+    property <bool> mounted: true;
+    width: 100%;
+    height: 100%;
+    visible: root.mounted;
+    opacity: root.active ? 1.0 : 0.0;
+    animate opacity { duration: 420ms; easing: ease-in-out; }
+    changed active => { if (root.active) { root.mounted = true; } }
+    Timer {
+        interval: 470ms;
+        running: !root.active && root.mounted;
+        triggered => { root.mounted = false; }
+    }
+
+    ThemedBackground { }
+    TouchArea { enabled: root.active; }
+
+    VerticalLayout {
+        alignment: center;
+        spacing: 30px;
+
+        WordmarkLockup { }
+
+        // Only while mounted: the spin never ends, and a hidden element's
+        // endless animation is one nothing should be left to keep alive.
+        if root.mounted : HorizontalLayout {
+            alignment: center;
+            orbit := Rectangle {
+                property <angle> spin: 0deg;
+                property <length> radius: 20px;
+                width: 52px;
+                height: 52px;
+                init => { orbit.spin = 360deg; }
+                animate spin { duration: 1100ms; iteration-count: -1; easing: linear; }
+                Rectangle {
+                    width: 100%;
+                    height: 100%;
+                    border-radius: self.width / 2;
+                    border-width: 3px;
+                    border-color: Theme.text1.with-alpha(0.10);
+                }
+                Rectangle {
+                    width: 12px;
+                    height: 12px;
+                    border-radius: self.width / 2;
+                    x: (parent.width - self.width) / 2 + orbit.radius * Math.cos(orbit.spin);
+                    y: (parent.height - self.height) / 2 + orbit.radius * Math.sin(orbit.spin);
+                    background: Theme.accent-a;
+                    drop-shadow-blur: 10px;
+                    drop-shadow-color: Theme.accent-a;
+                }
+            }
+        }
+
+        HorizontalLayout {
+            alignment: center;
+            Text {
+                text: "Warming up…";
+                color: Theme.text3;
+                font-size: Theme.font-body-lg;
+                letter-spacing: 1px;
+            }
+        }
+    }
+}

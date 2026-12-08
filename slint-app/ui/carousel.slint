@@ -1,0 +1,714 @@
+import { Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { Game, GameKind } from "types.slint";
+import { Format } from "format.slint";
+import { Platform, Servers } from "stores.slint";
+import { Icon, FocusLift, IconButton, SeriesPill, FallbackArt } from "widgets.slint";
+import { TileFace } from "tiles.slint";
+
+export component GameTile inherits Rectangle {
+    in property <Game> game;
+    in property <bool> focused;
+    in property <float> ui-scale: 1.0;
+    in property <length> tile-w: max(124px, 176px * ui-scale);
+    in property <length> tile-h: max(172px, 246px * ui-scale);
+    width: tile-w;
+    height: tile-h;
+
+    // Focused tile renders at 1.1 scale plus a 12px lift, with its ring 6px
+    // outside the cover; Carousel (and app.slint's carousel-h) reserve that.
+    FocusLift {
+        active: root.focused;
+        active-scale: 1.1;
+        lift: 12px;
+        bottom-anchored: true;
+        radius: Theme.radius-xl;
+        glow-blur: 40px;
+        ring: true;
+        sheen: true;
+        TileFace {
+            game: root.game;
+            highlighted: root.focused;
+            radius: Theme.radius-xl;
+            letter-size: max(52px, 80px * root.ui-scale);
+            gradient-h: 90px;
+            show-favorite: true;
+            dim-unfocused: true;
+            selected: root.game.selected;
+        }
+    }
+}
+
+export component Carousel inherits Rectangle {
+    in property <[Game]> games;
+    in-out property <int> focused-index;
+    in property <bool> input-enabled: true;
+    in property <bool> reorder-enabled: false;
+    in property <float> ui-scale: 1.0;
+    // A plain click on a tile; the wheel steps with `scrolled-to`.
+    callback tile-clicked(int);
+    callback scrolled-to(int);
+    // Ctrl-click and Shift-click: multi-select (Selection.toggle / extend).
+    callback tile-toggled(int);
+    callback tile-extended(int, bool);
+    callback add-clicked();
+    callback reorder(int, int);
+    property <length> tw: max(124px, 176px * ui-scale);
+    property <length> gap: max(14px, 22px * ui-scale);
+    property <length> lift: max(10px, 18px * ui-scale);
+    // Focused tile renders at 1.1 scale plus 12px lift and a 6px ring — reserve
+    // that headroom.
+    property <length> th: min(246px * ui-scale, (root.height - root.lift - 26px) / 1.1);
+    // Room at each end for the focused tile: it grows 5% of its width each
+    // way, and its ring sits 6px (scaled) outside that.
+    property <length> edge: root.tw * 0.05 + 10px;
+    property <length> content-w: edge * 2 + (games.length + 1) * (tw + gap) - gap;
+    property <length> track-offset: root.content-w <= root.width
+        ? 0px
+        : min(0px, max(root.width - root.content-w,
+              root.width / 2 - (root.edge + root.focused-index * (root.tw + root.gap) + root.tw / 2)));
+    property <int> drag-from: -1;
+    property <int> drag-target: 0;
+    property <length> drag-x: 0;
+    property <length> grab-dx: 0;
+    property <int> press-idx: -1;
+    property <length> drag-min: 14px;
+    // Whether focus steps are arriving in quick succession (a held direction,
+    // autorepeat, a spun wheel): set on each step from whether the previous
+    // one was under `Theme.dur-travel-burst` ago, cleared once one isn't.
+    property <bool> held: false;
+    // How far the rail trails its target, as -1..1 (positive while the rail
+    // travels left, i.e. focus moving right); 0 at rest. app.slint leans the
+    // backdrop on it. `lean-tiles` is the trail that counts as a full lean.
+    property <float> lean-tiles: 2;
+    out property <float> travel-lean: Math.clamp((track.x - root.track-offset) / ((root.tw + root.gap) * root.lean-tiles), -1, 1);
+    clip: true;
+
+    changed focused-index => {
+        root.held = burst.running;
+        burst.restart();
+    }
+    // One-shot: stops itself on its first tick, so it never runs idle.
+    burst := Timer {
+        interval: Theme.dur-travel-burst;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.held = false;
+        }
+    }
+
+    pure function hit-index(mx: length) -> int {
+        let rel = mx - root.edge;
+        if (rel < 0px) { return 0; }
+        return Math.clamp(Math.round(rel / (root.tw + root.gap) - 0.5), 0, root.games.length);
+    }
+
+    pure function tile-x(i: int) -> length {
+        return (root.drag-from < 0 || i == root.drag-from)
+            ? root.edge + i * (root.tw + root.gap)
+            : ((i < root.drag-from ? i : i - 1) < root.drag-target
+                ? (i < root.drag-from ? i : i - 1)
+                : (i < root.drag-from ? i : i - 1) + 1) * (root.tw + root.gap) + root.edge;
+    }
+
+    pure function tile-live(i: int) -> bool {
+        if (root.drag-from >= 0) { return true; }
+        let half = Math.ceil(root.width / (root.tw + root.gap)) + 3;
+        return i >= root.focused-index - half && i <= root.focused-index + half;
+    }
+
+    track := Rectangle {
+        width: 100%;
+        height: 100%;
+        x: root.track-offset;
+        // Fast-start ease-out with no overshoot (y never passes 1): a step
+        // snaps off (about 70% of the way within 60ms) and settles softly.
+        // A retarget mid-travel restarts it at full speed rather than from
+        // rest, which is what made the old ease-in-out stick on a held key.
+        animate x {
+            duration: root.held ? Theme.dur-travel-held : Theme.dur-travel;
+            easing: cubic-bezier(0.2, 0.8, 0.2, 1);
+        }
+
+        for game[i] in root.games: GameTile {
+            visible: root.tile-live(i);
+            ui-scale: root.ui-scale;
+            tile-w: root.tw;
+            tile-h: root.th;
+            game: game;
+            focused: i == root.focused-index;
+            x: root.tile-x(i);
+            y: parent.height - root.lift - root.th;
+            opacity: i == root.drag-from ? 0 : 1;
+            animate x { duration: Theme.dur-med; easing: ease-out; }
+        }
+
+        addtile := Rectangle {
+            property <bool> foc: root.focused-index == root.games.length;
+            width: root.tw;
+            height: root.th;
+            x: root.edge + root.games.length * (root.tw + root.gap);
+            y: parent.height - root.lift - root.th;
+            FocusLift {
+                active: addtile.foc;
+                active-scale: 1.1;
+                lift: 12px;
+                bottom-anchored: true;
+                radius: Theme.radius-xl;
+                ring: true;
+                Rectangle {
+                    border-radius: Theme.radius-xl;
+                    border-width: 1.5px;
+                    border-color: addtile.foc ? Theme.accent-a : Theme.border;
+                    background: Theme.surface;
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 10px;
+                        HorizontalLayout { alignment: center; Icon { size: 44px; data: Icons.plus; tint: addtile.foc ? Theme.accent-a : Theme.text2; } }
+                        HorizontalLayout { alignment: center; Text { text: "Add game"; color: addtile.foc ? Theme.text1 : Theme.text2; font-size: Theme.font-body; font-weight: 600; } }
+                    }
+                }
+            }
+        }
+
+        if root.drag-from >= 0 && root.drag-from < root.games.length : GameTile {
+            tile-w: root.tw;
+            tile-h: root.th;
+            game: root.games[root.drag-from];
+            focused: true;
+            x: root.drag-x;
+            y: parent.height - root.lift - root.th - 8px;
+        }
+
+    }
+
+    // Input layer sits at carousel level (not inside the shifted track) so the whole
+    // visible strip stays clickable regardless of scroll offset. Mouse coordinates are
+    // converted to track space with `- root.track-offset`; the offset is constant for
+    // the duration of a press/drag, so deltas are unaffected.
+    TouchArea {
+        enabled: root.input-enabled;
+        width: 100%;
+        height: 100%;
+        mouse-cursor: root.drag-from >= 0 ? MouseCursor.grabbing : MouseCursor.default;
+        scroll-event(ev) => {
+            if (root.drag-from < 0) {
+                if (ev.delta-y < 0 || ev.delta-x < 0) {
+                    root.scrolled-to(min(root.games.length, root.focused-index + 1));
+                } else if (ev.delta-y > 0 || ev.delta-x > 0) {
+                    root.scrolled-to(max(0, root.focused-index - 1));
+                }
+            }
+            return accept;
+        }
+        pointer-event(ev) => {
+            if (ev.button != PointerEventButton.left) { return; }
+            if (ev.kind == PointerEventKind.down) {
+                root.press-idx = root.hit-index(self.mouse-x - track.x);
+            } else if (ev.kind == PointerEventKind.up) {
+                let idx = root.hit-index(self.mouse-x - track.x);
+                let moved = Math.abs(self.mouse-x - self.pressed-x);
+                if (root.drag-from >= 0 && root.reorder-enabled && moved >= root.drag-min) {
+                    root.reorder(root.drag-from, root.drag-target);
+                } else if (idx >= root.games.length) {
+                    root.add-clicked();
+                } else if (ev.modifiers.shift) {
+                    root.tile-extended(idx, ev.modifiers.control);
+                } else if (ev.modifiers.control) {
+                    root.tile-toggled(idx);
+                } else {
+                    root.tile-clicked(idx);
+                }
+                root.drag-from = -1;
+                root.press-idx = -1;
+            } else if (ev.kind == PointerEventKind.cancel) {
+                root.drag-from = -1;
+                root.press-idx = -1;
+            }
+        }
+        moved => {
+            if (!root.reorder-enabled || root.press-idx < 0 || root.press-idx >= root.games.length) {
+                return;
+            }
+            if (root.drag-from < 0
+                && (self.mouse-x - self.pressed-x > root.drag-min || self.pressed-x - self.mouse-x > root.drag-min)) {
+                root.drag-from = root.press-idx;
+                root.grab-dx = self.pressed-x - root.track-offset - root.edge - root.press-idx * (root.tw + root.gap);
+                root.drag-target = root.press-idx;
+            }
+            if (root.drag-from >= 0) {
+                root.drag-x = root.edge + self.mouse-x - root.track-offset - root.grab-dx;
+                root.drag-target = Math.clamp(Math.round((root.drag-x - root.edge) / (root.tw + root.gap)), 0, root.games.length - 1);
+            }
+        }
+    }
+}
+
+component StatItem inherits VerticalLayout {
+    in property <string> label;
+    in property <string> value;
+    in property <float> ui-scale: 1.0;
+    in property <bool> centered: true;
+    alignment: center;
+    spacing: max(2px, 4px * ui-scale);
+    Text { text: root.label; color: Theme.text3; font-size: max(9px, 11px * ui-scale); font-weight: 700; letter-spacing: 1.6px; horizontal-alignment: root.centered ? center : left; }
+    Text { text: root.value; color: Theme.text1; font-size: max(15px, 24px * ui-scale); font-weight: 700; horizontal-alignment: root.centered ? center : left; }
+}
+
+export component HeroInfo inherits VerticalLayout {
+    in property <Game> game;
+    in property <bool> centered: false;
+    in property <bool> compact: false;
+    in property <bool> minimal: false;
+    in property <float> ui-scale: 1.0;
+    in property <int> now;
+    callback launch();
+    callback config();
+    callback edit();
+    callback folder();
+    callback favorite();
+    // Tight fit inside a narrow pane or a small window.
+    property <bool> narrow: root.width < 620px;
+    property <bool> tight: root.compact || root.narrow;
+    property <length> title-size: root.tight ? max(34px, 56px * ui-scale) : max(46px, 84px * ui-scale);
+    property <length> meta-size: max(11px, 15px * ui-scale);
+    property <length> btn-h: root.narrow ? 46px : (root.tight ? max(44px, 54px * ui-scale) : max(50px, 68px * ui-scale));
+    property <length> btn-w: root.narrow ? 176px : (root.tight ? max(176px, 210px * ui-scale) : max(190px, 260px * ui-scale));
+    property <length> icon-dim: root.btn-h;
+    property <length> stat-gap: root.tight ? max(14px, 20px * ui-scale) : max(22px, 44px * ui-scale);
+    // The focused game's server, from the periodic reachability check: hidden
+    // until a result is in (Servers.health 1 up, 2 down).
+    property <int> server-health: root.game.server-index >= 0 ? Servers.health[root.game.server-index] : -1;
+    property <bool> server-checked: root.server-health == 1 || root.server-health == 2;
+    property <bool> server-up: root.server-health == 1;
+    alignment: root.centered ? center : (root.minimal ? start : center);
+    spacing: 0px;
+
+    HorizontalLayout {
+        alignment: root.centered ? center : start;
+        SeriesPill { series: root.game.series; }
+    }
+    Rectangle { height: root.minimal ? 4px : (root.tight ? max(6px, 10px * ui-scale) : max(10px, 20px * ui-scale)); }
+
+    Text {
+        text: root.game.name;
+        color: Theme.text1;
+        font-family: Theme.font-ui;
+        font-size: root.title-size;
+        font-weight: 900;
+        font-italic: true;
+        letter-spacing: root.tight ? -1px : -3px;
+        horizontal-alignment: root.centered ? center : left;
+        overflow: elide;
+    }
+    Rectangle { height: root.minimal ? 4px : (root.tight ? max(4px, 8px * ui-scale) : max(8px, 16px * ui-scale)); }
+
+    HorizontalLayout {
+        alignment: root.centered ? center : start;
+        spacing: max(4px, 7px * ui-scale);
+        if !root.tight && root.game.path != "" : Text { text: root.game.path; color: Theme.text2; font-size: root.meta-size; overflow: elide; max-width: root.width * 0.55; }
+        if !root.tight && root.game.path != "" : Text { text: "·"; color: Theme.text3; font-size: root.meta-size; }
+        Text { text: root.game.exe; color: Theme.text2; font-size: root.meta-size; overflow: elide; max-width: root.width * 0.55; }
+        if root.game.kind != GameKind.generic && root.game.server != "" : Text { text: "· on"; color: Theme.text3; font-size: root.meta-size; }
+        if root.game.kind != GameKind.generic && root.game.server != "" : Text { text: root.game.server; color: Theme.accent-ink; font-size: root.meta-size; font-weight: 600; overflow: elide; max-width: root.width * 0.4; }
+        // Whether the server answered its last check, and how fast it connected.
+        if root.game.kind != GameKind.generic && root.server-checked : HorizontalLayout {
+            spacing: max(4px, 6px * ui-scale);
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: max(6px, 8px * ui-scale);
+                    height: self.width;
+                    border-radius: self.width / 2;
+                    background: root.server-up ? Theme.ok : Theme.bad;
+                }
+            }
+            Text {
+                text: root.server-up ? Servers.ping-ms[root.game.server-index] + " ms" : "offline";
+                color: root.server-up ? Theme.text2 : Theme.bad;
+                font-size: root.meta-size;
+                font-weight: root.server-up ? 400 : 600;
+            }
+        }
+        if Platform.has-arcade && root.game.kind == GameKind.spice && root.game.server == "" : Text { text: Servers.names-spice.length == 0 ? "· No server — add one in Settings" : "· No server selected"; color: Theme.warning; font-size: root.meta-size; font-weight: 600; }
+        if !Platform.has-arcade && (root.game.kind == GameKind.spice || root.game.kind == GameKind.segatools) : Text { text: "· Windows only"; color: Theme.warning; font-size: root.meta-size; font-weight: 600; }
+    }
+
+    if !root.minimal : Rectangle { height: root.tight ? max(8px, 14px * ui-scale) : max(14px, 30px * ui-scale); }
+    if !root.minimal : Rectangle {
+        height: root.tight ? max(34px, 44px * ui-scale) : max(38px, 58px * ui-scale);
+        if root.game.play-count > 0 : HorizontalLayout {
+            width: 100%;
+            height: 100%;
+            alignment: root.centered ? center : start;
+            spacing: root.stat-gap;
+            StatItem { ui-scale: root.ui-scale; centered: root.centered; label: "PLAYED"; value: root.game.play-count + (root.game.play-count == 1 ? " time" : " times"); }
+            StatItem { ui-scale: root.ui-scale; centered: root.centered; label: "PLAYTIME"; value: Format.playtime(root.game.play-seconds); }
+            StatItem {
+                ui-scale: root.ui-scale;
+                centered: root.centered;
+                label: "LAST PLAYED";
+                value: (root.now - root.game.last-played) < 1209600
+                    ? Format.ago(root.game.last-played, root.now)
+                    : root.game.last-played-date;
+            }
+            if !root.tight : StatItem { ui-scale: root.ui-scale; centered: root.centered; label: "LAST SESSION"; value: root.game.last-session > 0 ? Format.playtime(root.game.last-session) : "—"; }
+            if !root.tight : StatItem { ui-scale: root.ui-scale; centered: root.centered; label: "LONGEST"; value: root.game.longest-session > 0 ? Format.playtime(root.game.longest-session) : "—"; }
+        }
+        if root.game.play-count == 0 : HorizontalLayout {
+            width: 100%;
+            height: 100%;
+            alignment: root.centered ? center : start;
+            VerticalLayout {
+                alignment: center;
+                Text { text: "Never played"; color: Theme.text2; font-size: max(13px, 17px * ui-scale); font-weight: 600; letter-spacing: 0.5px; }
+            }
+        }
+    }
+
+    Rectangle { height: root.minimal ? 8px : (root.tight ? max(10px, 16px * ui-scale) : max(18px, 40px * ui-scale)); }
+    HorizontalLayout {
+        alignment: root.centered ? center : start;
+        spacing: max(10px, 16px * ui-scale);
+        Rectangle {
+            width: root.btn-w;
+            height: root.btn-h;
+            visual := Rectangle {
+                property <float> sc: la.pressed ? 0.95 : (la.has-hover ? 1.04 : 1.0);
+                width: parent.width * sc;
+                height: parent.height * sc;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                animate sc { duration: Theme.dur-fast; easing: ease-out; }
+
+                Rectangle {
+                    width: 100%;
+                    height: 100%;
+                    border-radius: Theme.radius-xl;
+                    background: Theme.accent-a;
+                    drop-shadow-blur: max(24px, 44px * ui-scale);
+                    drop-shadow-color: Theme.accent-a.with-alpha(la.has-hover ? 0.5 : 0.35);
+                    opacity: 1.0;
+                }
+
+                Rectangle {
+                    width: 100%;
+                    height: 100%;
+                    border-radius: Theme.radius-xl;
+                    background: Theme.accent-grad;
+                HorizontalLayout {
+                    width: 100%;
+                    height: 100%;
+                    alignment: center;
+                    spacing: max(6px, 10px * ui-scale);
+                    VerticalLayout { alignment: center; Icon { size: max(15px, 20px * ui-scale); data: Icons.play; tint: Theme.text-on-accent; } }
+                    VerticalLayout {
+                        alignment: center;
+                        Text {
+                            text: "PLAY";
+                            color: Theme.text-on-accent;
+                            font-size: max(16px, 22px * ui-scale);
+                            font-weight: 800;
+                            letter-spacing: 3px;
+                        }
+                    }
+                }
+                }
+            }
+            la := TouchArea { clicked => { root.launch(); } }
+        }
+        if Platform.has-arcade && root.game.kind == GameKind.spice : IconButton { icon: Icons.gear; tip: "spice2x config"; tip-below: false; dim: root.icon-dim; icon-size: max(17px, 22px * ui-scale); clicked => { root.config(); } }
+        IconButton { icon: Icons.edit; tip: "Edit game"; tip-below: false; dim: root.icon-dim; icon-size: max(17px, 22px * ui-scale); clicked => { root.edit(); } }
+        IconButton { icon: Icons.folder; tip: "Open folder"; tip-below: false; dim: root.icon-dim; icon-size: max(17px, 22px * ui-scale); clicked => { root.folder(); } }
+        IconButton {
+            icon: root.game.favorite ? Icons.heart : Icons.heart-outline;
+            icon-size: max(17px, 22px * ui-scale);
+            active: root.game.favorite;
+            active-tint: Theme.favorite;
+            tip: root.game.favorite ? "Remove from favorites" : "Add to favorites";
+            tip-below: false;
+            dim: root.icon-dim;
+            clicked => { root.favorite(); }
+        }
+    }
+
+}
+
+export component NowPlaying inherits Rectangle {
+    in property <Game> game;
+    in property <image> art;
+    in property <bool> has-art;
+    in property <int> elapsed;
+    in property <bool> can-stop: true;
+    // The main window's launch intro: the overlay fades in over the art, the
+    // cover rises into place and the status reads STARTING with a working bar,
+    // then it settles into NOW PLAYING and the session timer.
+    //
+    // Every animation here ends by the time the intro settles, and nothing
+    // starts after it: the launcher minimises then (wiring/session.rs), and
+    // even if it is brought back mid-game nothing may redraw behind the game
+    // but the session timer's once-a-second text.
+    in property <bool> intro: false;
+    callback stop();
+    // The intro has settled: the launcher can get out of the game's way.
+    callback intro-done();
+    background: Theme.media-bg;
+    property <bool> up: false;
+    property <bool> settled: !root.intro;
+    property <duration> intro-length: 2400ms;
+    Timer {
+        interval: 16ms;
+        running: !root.up;
+        triggered => { root.up = true; }
+    }
+    Timer {
+        interval: root.intro-length;
+        running: !root.settled;
+        triggered => {
+            root.settled = true;
+            root.intro-done();
+        }
+    }
+    opacity: !root.intro || root.up ? 1.0 : 0.0;
+    animate opacity { duration: Theme.dur-slow; easing: ease-out; }
+    blocker := TouchArea {
+        width: 100%;
+        height: 100%;
+        scroll-event(ev) => { return accept; }
+    }
+    property <string> elapsed-text: Format.elapsed(root.elapsed);
+
+    FallbackArt {
+        // A slow push-in on the art while the game starts. It comes to rest
+        // as the intro settles, so nothing is left animating behind the game.
+        property <float> zoom: root.intro && root.up ? 1.05 : 1.0;
+        animate zoom { duration: root.intro-length; easing: ease-out; }
+        width: parent.width * self.zoom;
+        height: parent.height * self.zoom;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        game: root.game;
+        art: root.art;
+        has-art: root.has-art;
+        opacity: root.intro ? 0.4 : 0.22;
+    }
+    Rectangle { background: Colors.black.with-alpha(0.53); }
+    Rectangle {
+        width: 130%;
+        height: 130%;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        background: @radial-gradient(circle, Theme.accent-a.with-alpha(0.13), transparent 55%);
+    }
+
+    VerticalLayout {
+        alignment: center;
+        spacing: 0px;
+
+        if root.intro : HorizontalLayout {
+            alignment: center;
+            Rectangle {
+                width: 190px;
+                height: 266px;
+                Rectangle {
+                    y: root.up ? 0px : 40px;
+                    opacity: root.up ? 1.0 : 0.0;
+                    animate y, opacity { duration: 650ms; easing: cubic-bezier(0.16, 1, 0.3, 1); }
+                    Rectangle {
+                        border-radius: Theme.radius-xl;
+                        drop-shadow-blur: 50px;
+                        drop-shadow-color: Theme.glow;
+                        background: Theme.media-bg;
+                    }
+                    Rectangle {
+                        x: -6px;
+                        y: -6px;
+                        width: parent.width + 12px;
+                        height: parent.height + 12px;
+                        border-radius: Theme.radius-xl + 6px;
+                        border-width: 3px;
+                        border-color: Theme.media-ink;
+                    }
+                    Rectangle {
+                        border-radius: Theme.radius-xl;
+                        clip: true;
+                        FallbackArt {
+                            game: root.game;
+                            art: root.game.cover;
+                            has-art: root.game.has-cover;
+                            letter-size: 90px;
+                        }
+                    }
+                }
+            }
+        }
+        if root.intro : Rectangle { height: 30px; }
+
+        HorizontalLayout {
+            alignment: center;
+            SeriesPill { series: root.game.series; }
+        }
+        Rectangle { height: 16px; }
+
+        HorizontalLayout {
+            alignment: center;
+            spacing: 9px;
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 14px;
+                    height: 14px;
+                    // Pulses while the game starts, then holds lit: a dot that
+                    // kept breathing would redraw the window for the whole session.
+                    if !root.settled : Rectangle {
+                        property <bool> on: false;
+                        Timer {
+                            interval: 700ms;
+                            running: true;
+                            triggered => { parent.on = !parent.on; }
+                        }
+                        Rectangle {
+                            property <float> sc: parent.on ? 1.0 : 0.55;
+                            width: parent.width * sc;
+                            height: parent.height * sc;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: self.width / 2;
+                            background: Theme.accent-a;
+                            opacity: parent.on ? 1.0 : 0.4;
+                            drop-shadow-blur: 10px;
+                            drop-shadow-color: Theme.accent-a;
+                            animate sc, opacity { duration: 700ms; easing: ease-in-out; }
+                        }
+                    }
+                    if root.settled : Rectangle {
+                        border-radius: self.width / 2;
+                        background: Theme.accent-a;
+                        drop-shadow-blur: 10px;
+                        drop-shadow-color: Theme.accent-a;
+                    }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                Text {
+                    text: root.settled ? "NOW PLAYING" : "STARTING";
+                    color: Theme.accent-a;
+                    font-size: Theme.font-body;
+                    font-weight: 700;
+                    letter-spacing: 3px;
+                }
+            }
+        }
+        Rectangle { height: 10px; }
+        // Margins as padding, not a max-width: a layout pins a width-capped
+        // child to its left edge, which pushed the title off-centre.
+        HorizontalLayout {
+            padding-left: 40px;
+            padding-right: 40px;
+            Text {
+                text: root.game.name;
+                color: Theme.media-ink;
+                font-family: Theme.font-ui;
+                font-size: 60px;
+                font-weight: 800;
+                font-italic: true;
+                letter-spacing: -1px;
+                horizontal-alignment: center;
+                overflow: elide;
+            }
+        }
+        Rectangle { height: 18px; }
+        if !root.settled : VerticalLayout {
+            alignment: center;
+            spacing: 10px;
+            height: 38px;
+            HorizontalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 260px;
+                    height: 4px;
+                    border-radius: 2px;
+                    background: Theme.media-chip;
+                    clip: true;
+                    // An indeterminate sweep: the launcher can't see the game's
+                    // own progress, only that it's on its way.
+                    property <float> t: Math.mod(animation-tick() / 1ms, 1400) / 1400;
+                    Rectangle {
+                        width: parent.width * 0.35;
+                        x: (parent.width + self.width) * parent.t - self.width;
+                        border-radius: 2px;
+                        background: Theme.accent-a;
+                    }
+                }
+            }
+            Text {
+                text: root.game.kind == GameKind.steam ? "Launching via Steam…" : "Starting " + root.game.exe + "…";
+                color: Theme.media-ink-2;
+                font-size: Theme.font-body-lg;
+                horizontal-alignment: center;
+                overflow: elide;
+            }
+        }
+        if root.settled : HorizontalLayout {
+            alignment: center;
+            Rectangle {
+                height: 38px;
+                border-radius: Theme.radius-md;
+                background: Theme.media-chip;
+                border-width: 1px;
+                border-color: Theme.media-chip-border;
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    VerticalLayout {
+                        alignment: center;
+                        Text { text: root.elapsed-text; color: Theme.media-ink-2; font-size: 22px; font-family: Theme.font-mono; }
+                    }
+                }
+            }
+        }
+        Rectangle { height: 24px; }
+        HorizontalLayout {
+            alignment: center;
+            Rectangle {
+                width: 168px;
+                height: 54px;
+                opacity: root.can-stop ? 1.0 : 0.4;
+                visual := Rectangle {
+                    property <float> sc: sa.pressed ? 0.95 : (sa.has-hover ? 1.04 : 1.0);
+                    width: parent.width * sc;
+                    height: parent.height * sc;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: Theme.radius-lg;
+                    background: !root.can-stop ? @linear-gradient(180deg, Theme.media-disabled.brighter(0.15), Theme.media-disabled.darker(0.15))
+                         : @linear-gradient(180deg, Theme.danger, Theme.danger-hover);
+                    drop-shadow-blur: !root.can-stop ? 0px : (sa.has-hover ? 34px : 12px);
+                    drop-shadow-color: Theme.danger-mid.with-alpha(sa.has-hover ? 0.6 : 0.3);
+                    animate sc, drop-shadow-blur { duration: Theme.dur-fast; easing: ease-out; }
+                    HorizontalLayout {
+                        width: 100%;
+                        height: 100%;
+                        alignment: center;
+                        spacing: 9px;
+                        VerticalLayout { alignment: center; Icon { size: 15px; data: Icons.stop; tint: Theme.media-ink; } }
+                        VerticalLayout { alignment: center; Text {
+                            text: "Stop";
+                            color: Theme.media-ink;
+                            font-size: 17px;
+                            font-weight: 700;
+                        } }
+                    }
+                }
+                sa := TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    enabled: root.can-stop;
+                    clicked => { root.stop(); }
+                }
+            }
+        }
+    }
+}

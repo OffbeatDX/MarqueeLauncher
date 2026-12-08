@@ -1,0 +1,225 @@
+import { Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { ButtonKind } from "types.slint";
+import { Btn } from "forms.slint";
+import { ThemedBackground, WordmarkLockup, PathCard } from "overlays.slint";
+import { Platform } from "stores.slint";
+
+// First-run guided setup: a full-window, 4-step wizard (Welcome → Controller →
+// Add a server → Add games) shown only on a genuine fresh install. Every interactive element is a
+// numbered slot within the current step; `activate(slot)` is the single dispatch
+// point, shared by pointer, keyboard, and gamepad (see app.slint). It forwards to
+// the existing editor flows, which open on top and hand control back when they
+// close. The slot count per step is AppWindow.wizard-slot-count. Without arcade
+// runners (Platform.has-arcade false) the server step and the scan card are
+// left out, and step 3's slots shift down by one.
+export component OnboardingWizard inherits Rectangle {
+    in property <int> step: 0;
+    in property <int> focus-slot: 0;
+    in property <int> server-count: 0;
+    in property <int> game-count: 0;
+    // The connected controller the controller step would set up ("" = none),
+    // and whether it has binds already.
+    in property <string> controller-name;
+    in property <bool> controller-bound;
+    in property <float> ui-scale: 1.0;
+    callback activate(int);
+
+    // Step 3's first slot after the (arcade-only) scan card.
+    property <int> games-off: Platform.has-arcade ? 0 : 1;
+
+    width: 100%;
+    height: 100%;
+    ThemedBackground { }
+
+    VerticalLayout {
+        alignment: center;
+        spacing: max(22px, 30px * root.ui-scale);
+        padding-left: 40px;
+        padding-right: 40px;
+
+        // Progress: filled pill for the current step, filled dots for completed.
+        HorizontalLayout {
+            alignment: center;
+            spacing: 8px;
+            for i in (Platform.has-arcade ? [0, 1, 2, 3] : [0, 1, 3]) : Rectangle {
+                width: i == root.step ? 22px : 8px;
+                height: 8px;
+                border-radius: Theme.radius-sm;
+                background: i <= root.step ? Theme.accent-a : Theme.border;
+                animate width, background { duration: Theme.dur-med; easing: ease-out; }
+            }
+        }
+
+        // ---- Step 0: Welcome ------------------------------------------------
+        if root.step == 0 : VerticalLayout {
+            alignment: center;
+            spacing: max(16px, 22px * root.ui-scale);
+            WordmarkLockup {
+                show-bar: false;
+                wordmark-size: max(24px, 34px * root.ui-scale);
+                tracking: max(3px, 5px * root.ui-scale);
+            }
+            HorizontalLayout {
+                alignment: center;
+                Text {
+                    width: min(root.width - 80px, 540px);
+                    text: Platform.has-arcade
+                        ? "Let's set up your controller, servers, and games. It only takes a minute."
+                        : "Let's set up your controller and add your games. It only takes a minute.";
+                    color: Theme.text3;
+                    font-size: max(13px, 15px * root.ui-scale);
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+            }
+            Rectangle { height: 4px; }
+            HorizontalLayout {
+                alignment: center;
+                spacing: 12px;
+                Btn { label: "Get started"; kind: ButtonKind.accent; nav-focused: root.focus-slot == 0; clicked => { root.activate(0); } }
+                Btn { label: "Skip setup"; kind: ButtonKind.ghost; nav-focused: root.focus-slot == 1; clicked => { root.activate(1); } }
+            }
+        }
+
+        // ---- Step 1: Controller --------------------------------------------
+        // A controller with no binds is offered quick-bind as soon as it's
+        // seen (wiring/quickbind.rs), so a pad-only cabinet is usually set up
+        // before this step; it's here to say so, and to run it again.
+        if root.step == 1 : VerticalLayout {
+            alignment: center;
+            spacing: max(14px, 18px * root.ui-scale);
+            HorizontalLayout { alignment: center; Text { text: "Controller setup"; color: Theme.text1; font-size: max(24px, 30px * root.ui-scale); font-weight: 800; } }
+            HorizontalLayout {
+                alignment: center;
+                Text {
+                    width: min(root.width - 80px, 560px);
+                    text: "Bind browse, launch, and back to navigate with your controller. You can customize more actions later in Controls.";
+                    color: Theme.text3;
+                    font-size: max(13px, 14px * root.ui-scale);
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+            }
+            HorizontalLayout {
+                alignment: center;
+                Text {
+                    text: root.controller-name == "" ? "No controller found. Plug one in, or skip this step."
+                        : root.controller-bound ? root.controller-name + " — ready"
+                        : root.controller-name + " — detected";
+                    color: root.controller-bound ? Theme.accent-ink : Theme.text2;
+                    font-size: Theme.font-body;
+                    font-weight: 700;
+                }
+            }
+            Rectangle { height: 4px; }
+            HorizontalLayout {
+                alignment: center;
+                spacing: 12px;
+                Btn { label: root.controller-bound ? "Rebind controller" : "Set up controller"; kind: root.controller-name == "" ? ButtonKind.subtle : ButtonKind.accent; nav-focused: root.focus-slot == 0; clicked => { root.activate(0); } }
+                Btn { label: "Back"; kind: ButtonKind.subtle; nav-focused: root.focus-slot == 1; clicked => { root.activate(1); } }
+                Btn { label: root.controller-bound ? "Next" : "Skip"; kind: ButtonKind.subtle; nav-focused: root.focus-slot == 2; clicked => { root.activate(2); } }
+            }
+        }
+
+        // ---- Step 2: Add a server ------------------------------------------
+        if root.step == 2 : VerticalLayout {
+            alignment: center;
+            spacing: max(14px, 18px * root.ui-scale);
+            HorizontalLayout { alignment: center; Text { text: "Add a server"; color: Theme.text1; font-size: max(24px, 30px * root.ui-scale); font-weight: 800; } }
+            HorizontalLayout {
+                alignment: center;
+                Text {
+                    width: min(root.width - 80px, 560px);
+                    text: "Connect spice2x and segatools games to online networks (eAmuse / ALL.Net). Skip for Steam or offline play.";
+                    color: Theme.text3;
+                    font-size: max(13px, 14px * root.ui-scale);
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+            }
+            if root.server-count > 0 : HorizontalLayout {
+                alignment: center;
+                Text {
+                    text: root.server-count + (root.server-count == 1 ? " server added" : " servers added");
+                    color: Theme.accent-ink;
+                    font-size: Theme.font-body;
+                    font-weight: 700;
+                }
+            }
+            Rectangle { height: 4px; }
+            HorizontalLayout {
+                alignment: center;
+                spacing: 12px;
+                Btn { label: "Add server"; kind: ButtonKind.accent; nav-focused: root.focus-slot == 0; clicked => { root.activate(0); } }
+                Btn { label: "Back"; kind: ButtonKind.subtle; nav-focused: root.focus-slot == 1; clicked => { root.activate(1); } }
+                Btn { label: root.server-count > 0 ? "Next" : "Skip"; kind: ButtonKind.subtle; nav-focused: root.focus-slot == 2; clicked => { root.activate(2); } }
+            }
+        }
+
+        // ---- Step 3: Add games ---------------------------------------------
+        if root.step == 3 : VerticalLayout {
+            alignment: center;
+            spacing: max(14px, 18px * root.ui-scale);
+            HorizontalLayout { alignment: center; Text { text: "Add your games"; color: Theme.text1; font-size: max(24px, 30px * root.ui-scale); font-weight: 800; } }
+            HorizontalLayout {
+                alignment: center;
+                Text {
+                    width: min(root.width - 80px, 560px);
+                    text: "Add games using any method below — you can use more than one.";
+                    color: Theme.text3;
+                    font-size: max(13px, 14px * root.ui-scale);
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+            }
+            HorizontalLayout {
+                alignment: center;
+                spacing: max(12px, 16px * root.ui-scale);
+                if Platform.has-arcade : PathCard {
+                    width: max(150px, 200px * root.ui-scale);
+                    height: max(122px, 146px * root.ui-scale);
+                    icon: Icons.folder;
+                    title: "Scan arcade folder";
+                    subtitle: "Find spice2x & segatools games";
+                    nav-focused: root.focus-slot == 0;
+                    clicked => { root.activate(0); }
+                }
+                PathCard {
+                    width: max(150px, 200px * root.ui-scale);
+                    height: max(122px, 146px * root.ui-scale);
+                    icon: Icons.gamepad;
+                    title: "Import from Steam";
+                    subtitle: "Pick installed Steam games";
+                    nav-focused: root.focus-slot == 1 - root.games-off;
+                    clicked => { root.activate(1 - root.games-off); }
+                }
+                PathCard {
+                    width: max(150px, 200px * root.ui-scale);
+                    height: max(122px, 146px * root.ui-scale);
+                    icon: Icons.plus;
+                    title: "Add manually";
+                    subtitle: "Any executable or Steam game";
+                    nav-focused: root.focus-slot == 2 - root.games-off;
+                    clicked => { root.activate(2 - root.games-off); }
+                }
+            }
+            if root.game-count > 0 : HorizontalLayout {
+                alignment: center;
+                Text {
+                    text: root.game-count + (root.game-count == 1 ? " game added" : " games added");
+                    color: Theme.accent-ink;
+                    font-size: Theme.font-body;
+                    font-weight: 700;
+                }
+            }
+            Rectangle { height: 4px; }
+            HorizontalLayout {
+                alignment: center;
+                spacing: 12px;
+                Btn { label: "Back"; kind: ButtonKind.subtle; nav-focused: root.focus-slot == 3 - root.games-off; clicked => { root.activate(3 - root.games-off); } }
+                Btn { label: "Finish"; kind: ButtonKind.accent; nav-focused: root.focus-slot == 4 - root.games-off; clicked => { root.activate(4 - root.games-off); } }
+            }
+        }
+    }
+}

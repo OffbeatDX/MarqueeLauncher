@@ -1,0 +1,1342 @@
+import { Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { Game, GameKind, ButtonKind, ToastKind, GuardedAction, PrefToggle, Chip, BindRow, LiveDevice, PadProfile, SettingsSlot, GameEditorSlot, ServerEditorSlot, ControlsSlot, HintItem } from "types.slint";
+import { TextLimits } from "format.slint";
+import { Toast, Prefs, Kiosk, Servers, Controls, ScanState, SteamState, Nav, Recap, Selection, Hints, QuickBind, Attract, Platform } from "stores.slint";
+import { SessionRecap } from "recap.slint";
+import { Icon, IconButton, ClockButton, ProgressBar } from "widgets.slint";
+import { Btn } from "forms.slint";
+import { Scrim, AccentHeader, SlidePanel, ModalOverlay, Linger } from "common.slint";
+import { Carousel, HeroInfo, NowPlaying } from "carousel.slint";
+import { OnboardingWizard } from "onboarding.slint";
+import { QuickBindDialog } from "quickbind.slint";
+import { SettingsPanel, StatsPanel, ControlsPanel } from "panels.slint";
+import { ServerEditor, GameEditor, ScanImport, SteamImport, PinPad } from "editors.slint";
+import { SearchField, ThemedBackground, BackdropSlot, AttractCard, WordmarkLockup, PathCardGrid, Splash } from "overlays.slint";
+
+export { Theme, TextLimits }
+export { Game, BindRow, LiveDevice, PadProfile, GameKind, ButtonKind, ToastKind, GuardedAction, PrefToggle }
+export { SettingsSlot, GameEditorSlot, ServerEditorSlot, ControlsSlot } from "types.slint";
+export { StatRow, ScanRow, SteamImportRow, HintItem } from "types.slint";
+export { Toast, Prefs, Audio, Kiosk, Servers, GameEdit, Controls, Stats, ScanState, SteamState, Nav, Recap, Selection, Hints, QuickBind, Sounds, Attract, Platform, About } from "stores.slint";
+export { MarqueeWindow } from "secondscreen.slint";
+// Exported for the Rust side: touchbridge.rs writes the marquee's extra touch
+// contacts straight into this global.
+export { MultiTouch } from "multitouch.slint";
+
+export component AppWindow inherits Window {
+    title: "Marquee Launcher";
+    default-font-family: Theme.font-ui;
+    no-frame: false;
+    preferred-width: 1280px;
+    preferred-height: 720px;
+    // Orientation-aware floor: 1280x720 landscape, 720x1280 portrait.
+    min-width: root.viewport-h > root.viewport-w ? 720px : 1280px;
+    min-height: root.viewport-h > root.viewport-w ? 1280px : 720px;
+    background: Theme.bg;
+
+    in property <string> app-version;
+    in-out property <int> viewport-w: 1280;
+    in-out property <int> viewport-h: 720;
+    in property <bool> warming: true;
+    in property <string> clock-text;
+    in property <int> now-unix;
+    callback toggle-clock();
+
+    // ---- The library: carousel, hero, filters, search -------------------
+    in property <[Game]> games;
+    in-out property <int> focused-index: 0;
+    in property <image> hero-banner;
+    in property <bool> hero-has-banner;
+    in property <image> backdrop-a;
+    in property <image> backdrop-b;
+    in property <bool> backdrop-flip;
+    in property <bool> backdrop-has;
+    // The side each slot's art arrives from (BackdropSlot.dir).
+    in property <float> backdrop-dir-a;
+    in property <float> backdrop-dir-b;
+    in property <[Chip]> filter-chips;
+    in-out property <string> search-text;
+    out property <bool> search-focused: search-field.focused;
+    callback focus-changed();
+    callback filter-chip(string);
+    callback toggle-favorite();
+    callback move-game(int);
+    callback reorder-games(int, int);
+    callback search-changed();
+    callback focus-search();
+    callback unfocus-search();
+    // Actions on the focused game.
+    callback launch();
+    callback game-config();
+    callback game-edit();
+    callback game-add();
+    callback game-folder();
+
+    // ---- The running game ------------------------------------------------
+    in-out property <bool> running: false;
+    // Seconds into the session, set by Rust from the launch timestamp while
+    // the window is on screen (wiring/session.rs), not counted here: a
+    // counting timer drifts, and would tick a minimised window's UI.
+    in-out property <int> elapsed: 0;
+    // False when the game runs elevated and the launcher can't stop it.
+    in property <bool> can-stop: true;
+    callback stop();
+    // The launch intro has settled (wiring/session.rs minimises the window).
+    callback intro-settled();
+    // Something the marquee window mirrors changed: it is pushed across now
+    // rather than at the marquee's next slow poll (wiring/second_screen.rs).
+    callback mirror-changed();
+    property <bool> theme-dark: Theme.dark;
+    changed running => {
+        if (root.running && search-field.focused) { fs.focus(); }
+        root.mirror-changed();
+    }
+    changed can-stop => { root.mirror-changed(); }
+    changed theme-dark => { root.mirror-changed(); }
+    changed overlay-open => {
+        if (root.overlay-open && search-field.focused) { fs.focus(); }
+    }
+    // Event-loop hops from the launch/watch threads (wiring/launch.rs).
+    callback launch-now();
+    callback record-playtime(string, int);  // game id, seconds played
+    callback relaunch-crashed(string, int, bool, int, bool);  // game id, exit code, has code, seconds, via image watch
+
+    // ---- App ---------------------------------------------------------------
+    callback quit();
+    callback toggle-fullscreen();
+    callback open-stats();
+    callback migrate-legacy();
+    callback dismiss-migration();
+    // Keyboard: every key the focused control doesn't use goes to Rust, which
+    // maps it through the binds (wiring/controls.rs).
+    callback key-combo(string, bool, bool, bool) -> bool;
+    // Key-up (or focus loss, with "") — ends the Rust-side nav key autorepeat.
+    callback key-release(string);
+
+    // ---- Which overlay is open ------------------------------------------
+    in-out property <bool> settings-open: false;
+    in-out property <bool> controls-open: false;
+    in-out property <bool> stats-open: false;
+    in-out property <bool> server-editor-open: false;
+    in-out property <bool> game-editor-open: false;
+    in-out property <bool> scan-open: false;
+    in-out property <bool> steam-import-open: false;
+    in-out property <bool> pin-open: false;
+    in-out property <bool> migration-offer: false;
+    property <bool> overlay-open: root.settings-open || root.controls-open || root.server-editor-open || root.game-editor-open || root.stats-open || root.scan-open || root.steam-import-open || root.pin-open || root.migration-offer;
+
+    in-out property <bool> filter-active: false;
+    property <bool> search-active: root.search-text != "";
+    property <bool> no-match: (root.search-active || root.filter-active) && root.games.length == 0;
+    property <Game> current: root.games[root.focused-index];
+    property <float> scale-h:
+        root.viewport-h <= 540 ? 0.66 :
+        root.viewport-h <= 640 ? 0.72 :
+        root.viewport-h <= 760 ? 0.78 :
+        root.viewport-h <= 880 ? 0.88 : 1.0;
+    property <float> scale-w:
+        root.viewport-w <= 760 ? 0.84 :
+        root.viewport-w <= 920 ? 0.9 :
+        root.viewport-w <= 1080 ? 0.95 : 1.0;
+    property <float> ui-scale: min(root.scale-h, root.scale-w);
+    property <bool> compact: root.viewport-w < 1200 || root.viewport-h < 820;
+    // Stack hero art above text once the window is vertical enough.
+    property <bool> stacked-hero: root.viewport-w < root.viewport-h * 1.25;
+    // Sized so the focused tile (GameTile's 1.1 scale, 12px lift and its ring
+    // 6px outside the cover) never clips; continuous in ui-scale so nearby
+    // window heights can't jump across a breakpoint.
+    property <length> carousel-h: 246px * root.ui-scale * 1.1 + 12px + 8px + max(10px, 18px * root.ui-scale) + 4px;
+    // The rail's travel lean (Carousel.travel-lean), for the backdrop parallax.
+    property <float> rail-lean: 0;
+    property <length> pad-x: max(18px, 34px * ui-scale);
+    property <length> pad-y: max(12px, 22px * ui-scale);
+    property <length> content-gap: max(8px, 14px * ui-scale);
+    property <bool> on-add: root.focused-index >= root.games.length;
+    // The button legend (Hints): the list for whatever has the input. It sits
+    // in the bottom padding, below the carousel, and is drawn above the
+    // panels and dialogs so it stays readable over their scrims.
+    property <bool> modal-open: root.server-editor-open || root.game-editor-open || root.scan-open
+        || root.steam-import-open || root.pin-open || Selection.confirm-open;
+    property <bool> controls-top: root.controls-open && !root.modal-open && !root.stats-open;
+    property <[HintItem]> hint-items: Selection.confirm-open ? Hints.dialog
+        : root.controls-top && Controls.capturing-kb != "" ? Hints.capture-kb
+        : root.controls-top && Controls.pad-capturing-action != ""
+            ? (Controls.pad-capturing-id == Hints.pad-id ? Hints.capture-self : Hints.capture-pad)
+        : root.controls-top ? Hints.controls
+        : root.overlay-open ? Hints.panel
+        : (root.show-wizard || root.welcome) ? Hints.hub
+        : Hints.library;
+    property <bool> hints-shown: !root.running && !root.warming && !QuickBind.open && root.hint-items.length > 0;
+    property <length> hint-h: max(22px, 26px * root.ui-scale);
+    property <length> hint-gap: max(4px, 8px * root.ui-scale);
+    // Beside a slide-in panel, not under it.
+    property <length> hint-max-w: max(0px, root.width - 2 * root.pad-x
+        - ((root.settings-open || root.stats-open || root.controls-open) && !root.modal-open ? 480px : 0px));
+    // Which path card the add screen has focused. Nav right past the last tile steps
+    // through the cards; nav left off card 0 drops back into the carousel (Rust side,
+    // ui_model::apply_action). Reset whenever the add tile is left.
+    in-out property <int> add-focus: 0;
+    changed on-add => { if (!root.on-add) { root.add-focus = 0; } }
+    // First-run guided wizard. Shown on a genuine fresh install (set from Rust:
+    // config had no baseline on disk) until the user finishes or skips it. The hub
+    // below is the fallback for a later empty library. Gated on first-run, NOT
+    // emptiness, so importing a game mid-wizard doesn't eject the user before Finish.
+    in property <bool> first-run: false;
+    in-out property <int> onboarding-step: 0;   // 0 Welcome · 1 Controller · 2 Server · 3 Games
+    in-out property <bool> onboarding-done: false;
+    in-out property <int> wizard-focus: 0;
+    out property <bool> show-wizard: root.first-run && !root.onboarding-done;
+    // Single dispatch for a wizard slot in the current step — pointer, keyboard, and
+    // gamepad all route here. Slot layouts mirror OnboardingWizard's buttons.
+    callback wizard-activate(int);
+    wizard-activate(slot) => {
+        if (root.onboarding-step == 0) {
+            if (slot == 0) { root.onboarding-step = 1; root.wizard-focus = 0; }
+            else { root.onboarding-done = true; }
+        } else if (root.onboarding-step == 1) {
+            if (slot == 0) { QuickBind.start(); }
+            else if (slot == 1) { root.wizard-back(); }
+            // Without arcade runners there's no server to add: skip step 2.
+            else { root.onboarding-step = Platform.has-arcade ? 2 : 3; root.wizard-focus = 0; }
+        } else if (root.onboarding-step == 2) {
+            if (slot == 0) { Servers.add(); }
+            else if (slot == 1) { root.wizard-back(); }
+            else { root.onboarding-step = 3; root.wizard-focus = 0; }
+        } else if (!Platform.has-arcade) {
+            // No arcade scan card: Steam · Add · Back · Finish.
+            if (slot == 0) { SteamState.open-scan(); }
+            else if (slot == 1) { Kiosk.guarded(GuardedAction.add); }
+            else if (slot == 2) { root.wizard-back(); }
+            else { root.onboarding-done = true; }
+        } else {
+            if (slot == 0) { ScanState.pick-root(); }
+            else if (slot == 1) { SteamState.open-scan(); }
+            else if (slot == 2) { Kiosk.guarded(GuardedAction.add); }
+            else if (slot == 3) { root.wizard-back(); }
+            else { root.onboarding-done = true; }
+        }
+    }
+    callback wizard-back();
+    wizard-back() => {
+        if (root.onboarding-step == 3 && !Platform.has-arcade) { root.onboarding-step = 1; root.wizard-focus = 0; }
+        else if (root.onboarding-step > 0) { root.onboarding-step -= 1; root.wizard-focus = 0; }
+    }
+    // Focusable-slot count per step: the buttons and cards OnboardingWizard shows.
+    pure function wizard-slot-count(s: int) -> int {
+        return s == 0 ? 2 : (s <= 2 ? 3 : (Platform.has-arcade ? 5 : 4));
+    }
+    // Read by Rust (ui_model::apply_action) so it needn't mirror the layout.
+    out property <int> wizard-slots: root.wizard-slot-count(root.onboarding-step);
+
+    // `out` so the Rust side (gamepad apply_action) can tell the hub is showing.
+    // Shown whenever the library is empty (and not filtered/searched), even if
+    // a server has already been configured, so the lone "Add game" tile never
+    // duplicates the four add-path cards above it.
+    out property <bool> welcome: !root.show-wizard && !root.search-active && !root.filter-active && root.games.length == 0;
+    // First-run welcome hub: the "path" cards and which one has controller/keyboard
+    // focus. Kept out of the Rust panel_nav slot system (the hub only exists while
+    // the library is empty); keyboard moves it here, gamepad via apply_action.
+    in-out property <int> welcome-focus: 0;
+    // Without arcade runners (Linux for now) only Steam and a manual entry remain.
+    property <[{icon: string, title: string, sub: string}]> welcome-cards: Platform.has-arcade ? [
+        { icon: Icons.folder, title: "Scan arcade folder", sub: "Find spice2x & segatools games" },
+        { icon: Icons.gamepad, title: "Import from Steam", sub: "Pick installed Steam games" },
+        { icon: Icons.plus, title: "Add manually", sub: "Any executable or Steam game" },
+        { icon: Icons.sync, title: "Add server", sub: "Connect to eAmuse or ALL.Net" },
+    ] : [
+        { icon: Icons.gamepad, title: "Import from Steam", sub: "Pick installed Steam games" },
+        { icon: Icons.plus, title: "Add manually", sub: "Any executable or Steam game" },
+    ];
+    // A callback (not a function) so gamepad input (apply_action in ui_model) can
+    // run the same action the pointer/keyboard does. Shared with the carousel's add
+    // screen, which offers the same four paths (focus tracked by `add-focus`).
+    out property <int> welcome-card-count: root.welcome-cards.length;
+    callback activate-welcome-card(int);
+    activate-welcome-card(i) => {
+        if (!Platform.has-arcade) {
+            if (i == 0) { Kiosk.guarded(GuardedAction.steam-import); }
+            else if (i == 1) { Kiosk.guarded(GuardedAction.add); }
+        } else if (i == 0) { Kiosk.guarded(GuardedAction.scan); }
+        else if (i == 1) { Kiosk.guarded(GuardedAction.steam-import); }
+        else if (i == 2) { Kiosk.guarded(GuardedAction.add); }
+        else if (i == 3) { Kiosk.guarded(GuardedAction.add-server); }
+    }
+
+    init => {
+        root.viewport-w = Math.round(root.width / 1px);
+        root.viewport-h = Math.round(root.height / 1px);
+        fs.focus();
+    }
+    changed width => {
+        root.viewport-w = Math.round(root.width / 1px);
+        root.viewport-h = Math.round(root.height / 1px);
+    }
+    changed height => {
+        root.viewport-w = Math.round(root.width / 1px);
+        root.viewport-h = Math.round(root.height / 1px);
+    }
+    changed focused-index => { root.focus-changed(); }
+    changed search-text => { root.search-changed(); root.mirror-changed(); }
+    changed search-focused => { root.mirror-changed(); }
+    focus-search => {
+        if (Attract.on) { Attract.wake(""); }
+        if (!search-field.focused) { fs.focus(); }
+        search-field.focus-input();
+    }
+    unfocus-search => {
+        if (search-field.focused) { fs.focus(); }
+    }
+
+    // Opening or closing an overlay resets its controller focus (Nav).
+    changed server-editor-open => {
+        if (!root.server-editor-open) { fs.focus(); }
+        Nav.server-editor = ServerEditorSlot.none;
+        Nav.server-editor-accept = 0;
+        Nav.server-editor-adjust = 0;
+    }
+    changed game-editor-open => {
+        if (!root.game-editor-open) { fs.focus(); }
+        Nav.game-editor = GameEditorSlot.none;
+        Nav.game-editor-accept = 0;
+        Nav.game-editor-adjust = 0;
+    }
+    changed settings-open => {
+        if (root.settings-open) { settings-p.reset(); Servers.check(); }
+        if (!root.settings-open) { fs.focus(); }
+        Nav.settings = SettingsSlot.none;
+        Nav.settings-grab = false;
+        Nav.settings-pending = -1;
+    }
+    changed controls-open => {
+        if (root.controls-open) { controls-p.reset(); }
+        if (!root.controls-open) { Controls.cancel-capture(); }
+        Nav.controls = ControlsSlot.none;
+        Nav.controls-pad = -1;
+        Nav.controls-action = "";
+        Nav.controls-armed = false;
+        fs.focus();
+    }
+    changed stats-open => {
+        if (root.stats-open) { stats-p.reset(); }
+        if (!root.stats-open) { fs.focus(); }
+    }
+    changed scan-open => {
+        if (!root.scan-open) { fs.focus(); }
+        Nav.scan = -1;
+        Nav.scan-accept = 0;
+    }
+    changed steam-import-open => {
+        if (!root.steam-import-open) { fs.focus(); }
+        Nav.steam = -1;
+        Nav.steam-accept = 0;
+    }
+    changed pin-open => {
+        if (!root.pin-open) { fs.focus(); }
+        Nav.pin = -1;
+        Nav.pin-accept = 0;
+    }
+    changed migration-offer => { if (!root.migration-offer) { fs.focus(); } }
+    // Clicking in the remove dialog can take focus; hand it back on close.
+    property <bool> remove-confirm: Selection.confirm-open;
+    changed remove-confirm => { if (!root.remove-confirm) { fs.focus(); } }
+    property <bool> quick-bind: QuickBind.open;
+    changed quick-bind => { if (!root.quick-bind) { fs.focus(); } }
+    // Attract mode hides the search field: take the keys back from it, so
+    // the first one wakes the library rather than typing.
+    property <bool> attract-on: Attract.on;
+    changed attract-on => { if (root.attract-on) { fs.focus(); } }
+    // Interface sounds (wiring/sounds.rs): how many panels and dialogs are
+    // stacked up. Rust plays the open or close sound as it rises or falls.
+    property <int> overlay-depth: (root.settings-open ? 1 : 0) + (root.controls-open ? 1 : 0)
+        + (root.stats-open ? 1 : 0) + (root.server-editor-open ? 1 : 0) + (root.game-editor-open ? 1 : 0)
+        + (root.scan-open ? 1 : 0) + (root.steam-import-open ? 1 : 0) + (root.pin-open ? 1 : 0)
+        + (root.migration-offer ? 1 : 0)
+        + (Selection.confirm-open ? 1 : 0) + (QuickBind.open ? 1 : 0);
+    callback overlay-depth-changed(int);
+    changed overlay-depth => { root.overlay-depth-changed(root.overlay-depth); }
+
+    // Scroll-only panel: controller nav scrolls it (ui_model/panel_nav.rs).
+    public function stats-nav-scroll(delta: int) { stats-p.nav-scroll(delta); }
+    // Wait for a key for a keyboard bind (or the force-stop hotkey): the key
+    // handler needs the focus, so the next key arrives as the bind rather
+    // than as a hotkey.
+    public function controls-start-kb-capture(action: string) {
+        Controls.cancel-capture();
+        Controls.capturing-kb = action;
+        fs.focus();
+    }
+    fs := FocusScope {
+        width: 100%;
+        height: 100%;
+        key-pressed(event) => {
+            if (root.running) { return reject; }
+            // Attract mode: the key only wakes the library.
+            if (Attract.swallow) {
+                Attract.wake(event.text);
+                return accept;
+            }
+            // Quick-bind listens to its controller; the keyboard can only back out.
+            if (QuickBind.open) {
+                if (event.text == Key.Escape) { QuickBind.dismiss(); }
+                return accept;
+            }
+            if (Controls.capturing-kb != "") {
+                if (event.text == Key.Escape) { Controls.cancel-capture(); return accept; }
+                Controls.kb-capture(event.text, event.modifiers.shift, event.modifiers.control, event.modifiers.alt);
+                return accept;
+            }
+            if (Controls.pad-capturing-action != "") {
+                if (event.text == Key.Escape) { Controls.cancel-capture(); }
+                return accept;
+            }
+            // The remove dialog owns the keys: ←/→ pick a button (it opens on
+            // Cancel), Enter presses it, Escape backs out.
+            if (Selection.confirm-open) {
+                if (event.text == Key.LeftArrow) { Selection.confirm-focus = 0; }
+                else if (event.text == Key.RightArrow) { Selection.confirm-focus = 1; }
+                else if (event.text == Key.Return) {
+                    if (Selection.confirm-focus == 1) { Selection.confirm-remove(); }
+                    else { Selection.confirm-open = false; }
+                }
+                else if (event.text == Key.Escape) { Selection.confirm-open = false; }
+                return accept;
+            }
+            // First-run wizard: arrow keys move focus within the step, Enter
+            // activates, Escape steps back. Suppressed while a modal is up (it owns
+            // input). Other keys fall through.
+            if (root.show-wizard && !root.overlay-open) {
+                if (event.text == Key.LeftArrow || event.text == Key.UpArrow) {
+                    root.wizard-focus = Math.max(0, root.wizard-focus - 1);
+                    return accept;
+                }
+                if (event.text == Key.RightArrow || event.text == Key.DownArrow) {
+                    root.wizard-focus = Math.min(root.wizard-slot-count(root.onboarding-step) - 1, root.wizard-focus + 1);
+                    return accept;
+                }
+                if (event.text == Key.Return || event.text == " ") {
+                    root.wizard-activate(root.wizard-focus);
+                    return accept;
+                }
+                if (event.text == Key.Escape) {
+                    root.wizard-back();
+                    return accept;
+                }
+            }
+            // First-run welcome hub: arrow keys move between the path cards, Enter
+            // activates the focused one. Other keys (e.g. "/" for search) fall through.
+            if (root.welcome && !root.overlay-open) {
+                if (event.text == Key.LeftArrow || event.text == Key.UpArrow) {
+                    root.welcome-focus = Math.max(0, root.welcome-focus - 1);
+                    return accept;
+                }
+                if (event.text == Key.RightArrow || event.text == Key.DownArrow) {
+                    root.welcome-focus = Math.min(root.welcome-cards.length - 1, root.welcome-focus + 1);
+                    return accept;
+                }
+                if (event.text == Key.Return || event.text == " ") {
+                    root.activate-welcome-card(root.welcome-focus);
+                    return accept;
+                }
+            }
+            // In the library: Escape drops the selection first. (Removing is
+            // the `remove` bind, Delete by default.)
+            if (!root.overlay-open && !root.show-wizard && !root.welcome && !Recap.shown) {
+                if (event.text == Key.Escape && Selection.count > 0) {
+                    Selection.clear();
+                    return accept;
+                }
+            }
+            return root.key-combo(event.text, event.modifiers.shift, event.modifiers.control, event.modifiers.alt)
+                ? accept : reject;
+        }
+        key-released(event) => {
+            root.key-release(event.text);
+            return reject;
+        }
+        changed has-focus => {
+            // Focus lost mid-hold: the release never arrives — kill any autorepeat.
+            if (!self.has-focus) { root.key-release(""); }
+        }
+    }
+
+    ThemedBackground { }
+
+    // The focused game's banner fills the window, dissolving between two slots
+    // (wiring/hero.rs flips them, one reveal at a time); each arrives from the
+    // side the carousel moved towards and settles in as it takes over.
+    // No art: a wash of the game's own tint colours instead of a bare page.
+    if !root.backdrop-has && !root.on-add && root.games.length > 0 : Rectangle {
+        background: @linear-gradient(150deg, root.current.tint-a.with-alpha(0.38), root.current.tint-b.with-alpha(0.12) 70%);
+    }
+    // In attract mode the shown art drifts (BackdropSlot.drift) and the
+    // hidden rail's travel no longer leans it.
+    BackdropSlot {
+        source: root.backdrop-a;
+        lean: root.welcome || Attract.on ? 0 : root.rail-lean;
+        shown: root.backdrop-has && !root.backdrop-flip;
+        drift: Attract.on;
+        drift-time: Attract.drift-time;
+        has: root.backdrop-has;
+        dir: root.backdrop-dir-a;
+        exit-dir: root.backdrop-dir-b;
+    }
+    BackdropSlot {
+        top: true;
+        source: root.backdrop-b;
+        lean: root.welcome || Attract.on ? 0 : root.rail-lean;
+        shown: root.backdrop-has && root.backdrop-flip;
+        drift: Attract.on;
+        drift-time: Attract.drift-time;
+        has: root.backdrop-has;
+        dir: root.backdrop-dir-b;
+        exit-dir: root.backdrop-dir-a;
+    }
+    // Scrims in the page colour keep the hero text, the tabs and the rail
+    // legible over any art: heavy on the left where the title sits, solid along
+    // the bottom under the rail, a light band under the top bar. Attract mode
+    // lifts the left and top ones to give the art the window, and keeps the
+    // bottom one under its title card.
+    Rectangle {
+        background: @linear-gradient(90deg, Theme.bg.with-alpha(0.94) 0%, Theme.bg.with-alpha(0.78) 30%, Theme.bg.with-alpha(0.16) 64%, Theme.bg.with-alpha(0.04) 100%);
+        opacity: Attract.on ? 0.4 : 1;
+        animate opacity { duration: Attract.on ? Theme.dur-attract-fade : Theme.dur-attract-wake; easing: ease-in-out; }
+    }
+    Rectangle {
+        background: @linear-gradient(0deg, Theme.bg 3%, Theme.bg.with-alpha(0.62) 28%, Theme.bg.with-alpha(0.0) 54%);
+    }
+    Rectangle {
+        background: @linear-gradient(180deg, Theme.bg.with-alpha(0.55) 0%, Theme.bg.with-alpha(0.0) 16%);
+        opacity: Attract.on ? 0 : 1;
+        animate opacity { duration: Attract.on ? Theme.dur-attract-fade : Theme.dur-attract-wake; easing: ease-in-out; }
+    }
+    // The art's own colour, glowing up behind the title.
+    Rectangle {
+        width: max(root.width, root.height) * 1.1;
+        height: self.width;
+        x: -self.width * 0.42;
+        y: root.height * 0.38 - self.height / 2;
+        background: @radial-gradient(circle, Theme.accent-a.with-alpha(Theme.dark ? 0.22 : 0.16), Theme.accent-a.with-alpha(0.0) 58%);
+    }
+
+    // The library itself. Attract mode fades it out (and stops drawing it)
+    // while a game is presented, and back in on the first input.
+    chrome := Rectangle {
+        opacity: Attract.on ? 0 : 1;
+        animate opacity {
+            duration: Attract.on ? Theme.dur-attract-fade : Theme.dur-attract-wake;
+            easing: ease-in-out;
+        }
+        visible: self.opacity > 0;
+        // Clicking empty space outside the search box hands focus back to the
+        // library, closing the subscreen search keyboard in step.
+        TouchArea {
+            enabled: search-field.focused;
+            clicked => { fs.focus(); }
+        }
+        VerticalLayout {
+            padding-left: root.pad-x;
+            padding-right: root.pad-x;
+            padding-top: root.pad-y;
+            padding-bottom: root.hints-shown ? root.hint-h + 2 * root.hint-gap : max(12px, 26px * ui-scale);
+            spacing: root.content-gap;
+
+            topbar := HorizontalLayout {
+                // Above the hero, so the buttons' hover tips can hang over it.
+                z: 1;
+                property <length> bar-h: max(34px, 40px * ui-scale);
+                property <length> icon-dim: max(32px, 40px * ui-scale);
+                height: self.bar-h;
+                spacing: max(8px, 14px * ui-scale);
+                Rectangle {
+                    width: 5px;
+                    border-radius: Theme.radius-xs;
+                    background: Theme.accent-grad;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Text {
+                        text: "MARQUEE LAUNCHER";
+                        color: Theme.text1;
+                        font-size: max(14px, 21px * ui-scale);
+                        font-weight: 800;
+                        letter-spacing: max(1.5px, 3px * ui-scale);
+                    }
+                    Text {
+                        text: "\{root.games.length} \{root.games.length == 1 ? "game" : "games"}  ·  v\{root.app-version}";
+                        color: Theme.text3;
+                        font-size: max(10px, 12px * ui-scale);
+                        letter-spacing: 0.4px;
+                    }
+                }
+                Rectangle { min-width: 0px; }
+                // Narrow windows: clock flows in the bar so search can compress around it.
+                if root.viewport-w < 1100 : VerticalLayout {
+                    alignment: center;
+                    ClockButton {
+                        text: root.clock-text;
+                        font-size: max(14px, 18px * ui-scale);
+                        bar-height: topbar.bar-h;
+                        clicked => { root.toggle-clock(); }
+                    }
+                }
+                if root.viewport-w < 1100 : Rectangle { min-width: 0px; }
+                VerticalLayout {
+                    alignment: center;
+                    search-field := SearchField {
+                        text <=> root.search-text;
+                        escape => { root.search-text = ""; fs.focus(); }
+                        submit => { if (!root.on-add && !root.no-match && !root.running) { fs.focus(); root.launch(); } }
+                    }
+                }
+                IconButton { icon: Icons.chart; tip: "Stats"; dim: topbar.icon-dim; clicked => { root.open-stats(); } }
+                IconButton { icon: Icons.gamepad; tip: "Controls"; dim: topbar.icon-dim; clicked => { Kiosk.guarded(GuardedAction.controls); } }
+                IconButton { icon: Icons.gear; tip: "Settings"; dim: topbar.icon-dim; clicked => { Kiosk.guarded(GuardedAction.settings); } }
+                IconButton { icon: Icons.power; tip: "Quit"; dim: topbar.icon-dim; clicked => { Kiosk.guarded(GuardedAction.quit); } }
+            }
+
+            hero := Rectangle {
+                vertical-stretch: 1;
+                clip: true;
+
+                if root.no-match : Rectangle {
+                    width: 100%;
+                    height: 100%;
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 12px;
+                        HorizontalLayout { alignment: center; Text { text: "No matches"; color: Theme.text1; font-size: max(22px, 30px * root.ui-scale); font-weight: 800; } }
+                        HorizontalLayout {
+                            alignment: center;
+                            Text {
+                                text: root.search-active
+                                    ? "Nothing matches “" + root.search-text + "”"
+                                    : "No games match the active filter.";
+                                color: Theme.text3;
+                                font-size: Theme.font-body-lg;
+                            }
+                        }
+                        HorizontalLayout {
+                            alignment: center;
+                            Btn {
+                                label: root.search-active && !root.filter-active ? "Clear search" : "Clear filters";
+                                kind: ButtonKind.subtle;
+                                clicked => {
+                                    root.filter-chip("clear");
+                                    fs.focus();
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if root.welcome : Rectangle {
+                    width: 100%;
+                    height: 100%;
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: max(14px, 22px * root.ui-scale);
+                        padding-left: root.pad-x;
+                        padding-right: root.pad-x;
+
+                        WordmarkLockup {
+                            show-bar: false;
+                            wordmark-size: max(22px, 32px * root.ui-scale);
+                            tracking: max(3px, 5px * root.ui-scale);
+                        }
+                        HorizontalLayout {
+                            alignment: center;
+                            Text {
+                                text: "Controller-ready arcade launcher. Add games to get started.";
+                                color: Theme.text3;
+                                font-size: max(13px, 15px * root.ui-scale);
+                                horizontal-alignment: center;
+                            }
+                        }
+                        Rectangle { height: 2px; }
+
+                        PathCardGrid {
+                            cards: root.welcome-cards;
+                            viewport-w: root.viewport-w;
+                            ui-scale: root.ui-scale;
+                            row-width: min(root.width - 2 * root.pad-x, 420px);
+                            focus-index: root.welcome-focus;
+                            activated(i) => { root.welcome-focus = i; root.activate-welcome-card(i); }
+                        }
+
+                        if Platform.has-arcade && Servers.names.length == 0 : Rectangle { height: 4px; }
+                        if Platform.has-arcade && Servers.names.length == 0 : HorizontalLayout {
+                            alignment: center;
+                            Text {
+                                text: "Playing online? Add a server first so scanned games link to it automatically.";
+                                color: Theme.text3;
+                                font-size: max(11px, 12px * root.ui-scale);
+                                horizontal-alignment: center;
+                                opacity: 0.8;
+                            }
+                        }
+                    }
+                }
+
+                // The trailing "Add game" tile: the same four paths as the first-run hub,
+                // so the difference between scanning (spice2x/segatools only), the Steam
+                // import, and a manual entry is spelled out instead of implied.
+                if !root.no-match && !root.welcome && root.on-add : Rectangle {
+                    width: 100%;
+                    height: 100%;
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: max(10px, 14px * root.ui-scale);
+                        HorizontalLayout {
+                            alignment: center;
+                            Text {
+                                text: "Add to your library";
+                                color: Theme.text1;
+                                font-size: max(22px, 30px * root.ui-scale);
+                                font-weight: 800;
+                            }
+                        }
+                        HorizontalLayout {
+                            alignment: center;
+                            Text {
+                                text: "Choose how to add games.";
+                                color: Theme.text3;
+                                font-size: max(12px, 14px * root.ui-scale);
+                                horizontal-alignment: center;
+                            }
+                        }
+                        Rectangle { height: 2px; }
+                        PathCardGrid {
+                            cards: root.welcome-cards;
+                            viewport-w: root.viewport-w;
+                            ui-scale: root.ui-scale;
+                            row-width: min(root.width - 2 * root.pad-x, 420px);
+                            compact: true;
+                            focus-index: root.add-focus;
+                            activated(i) => { root.add-focus = i; root.activate-welcome-card(i); }
+                        }
+                    }
+                }
+
+                // The art is the window's backdrop, so the hero is just the title block:
+                // down the left in landscape, centred in a portrait window.
+                if !root.no-match && !root.welcome && !root.on-add : HeroInfo {
+                    x: root.stacked-hero ? 0px : max(6px, 26px * root.ui-scale);
+                    width: root.stacked-hero ? parent.width : min(parent.width - self.x, max(560px, parent.width * 0.72));
+                    height: parent.height;
+                    ui-scale: root.ui-scale;
+                    compact: root.compact || root.stacked-hero;
+                    minimal: root.viewport-h <= 540;
+                    game: root.current;
+                    centered: root.stacked-hero;
+                    now: root.now-unix;
+                    launch => { root.launch(); }
+                    config => { Kiosk.guarded(GuardedAction.config); }
+                    edit => { Kiosk.guarded(GuardedAction.edit); }
+                    folder => { Kiosk.guarded(GuardedAction.folder); }
+                    favorite => { root.toggle-favorite(); }
+                }
+            }
+
+            // While games are picked, their actions take the filter tabs' place.
+            if !root.welcome && !root.no-match && Selection.count > 0 : HorizontalLayout {
+                height: max(Theme.control-h, 36px * ui-scale);
+                spacing: Theme.spacing-sm;
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 22px;
+                        height: 22px;
+                        border-radius: self.width / 2;
+                        background: Theme.accent-a;
+                        Icon {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            size: 15px;
+                            data: Icons.check;
+                            tint: Theme.text-on-accent;
+                        }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Text {
+                        text: "\{Selection.count} selected";
+                        color: Theme.text1;
+                        font-size: max(12px, 15px * ui-scale);
+                        font-weight: 700;
+                    }
+                }
+                Rectangle { width: Theme.spacing-sm; }
+                Btn {
+                    label: Selection.count == 1 ? "Remove game" : "Remove \{Selection.count} games";
+                    kind: ButtonKind.danger;
+                    clicked => { Kiosk.guarded(GuardedAction.remove); }
+                }
+                Btn {
+                    label: "Clear";
+                    kind: ButtonKind.ghost;
+                    clicked => { Selection.clear(); fs.focus(); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                if !root.compact : VerticalLayout {
+                    alignment: center;
+                    Text {
+                        text: "Ctrl+Click toggle  ·  Shift+Click range  ·  Del remove  ·  Esc clear";
+                        color: Theme.text3;
+                        font-size: Theme.font-small;
+                        overflow: elide;
+                    }
+                }
+            }
+
+            if !root.welcome && !root.no-match && Selection.count == 0 && (root.filter-chips.length > 0 || root.games.length > 0) : HorizontalLayout {
+                width: 100%;
+                height: max(30px, 36px * ui-scale);
+                spacing: Theme.spacing-md;
+                Flickable {
+                    horizontal-stretch: 1;
+                    height: parent.height;
+                    content-width: max(self.width, chiprow.preferred-width);
+                    content-height: self.height;
+                    // Filters as tabs: plain labels, the active one bright and underlined
+                    // in its own tint.
+                    chiprow := HorizontalLayout {
+                        spacing: max(16px, 26px * ui-scale);
+                        for chip in root.filter-chips : Rectangle {
+                            height: parent.height;
+                            width: lbl.preferred-width + 4px;
+                            cta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.filter-chip(chip.id); fs.focus(); }
+                            }
+                            lbl := Text {
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2 - 2px;
+                                text: chip.label;
+                                color: chip.active || cta.has-hover ? Theme.text1 : Theme.text2;
+                                font-size: max(12px, 15px * ui-scale);
+                                font-weight: chip.active ? 700 : 500;
+                                animate color { duration: Theme.dur-fast; }
+                            }
+                            Rectangle {
+                                y: parent.height - self.height;
+                                height: 3px;
+                                width: chip.active ? lbl.width : 0px;
+                                x: (parent.width - self.width) / 2;
+                                border-radius: Theme.radius-xs;
+                                background: chip.tint;
+                                animate width { duration: Theme.dur-med; easing: ease-out; }
+                            }
+                        }
+                    }
+                }
+                if Prefs.sort-names.length > 0 : VerticalLayout {
+                    horizontal-stretch: 0;
+                    alignment: center;
+                    sort-pill := Rectangle {
+                        height: max(24px, 28px * ui-scale);
+                        width: sort-row.preferred-width;
+                        border-radius: Theme.radius-md;
+                        background: sta.has-hover ? Theme.surface2 : Theme.surface.with-alpha(0.65);
+                        border-width: 1px;
+                        border-color: sta.has-hover ? Theme.accent-a : Theme.border;
+                        animate background, border-color { duration: Theme.dur-fast; easing: ease-out; }
+                        sta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                Prefs.sort-selected(Math.mod(Prefs.sort-index + 1, Prefs.sort-names.length));
+                                fs.focus();
+                            }
+                        }
+                        sort-row := HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 6px;
+                            VerticalLayout {
+                                alignment: center;
+                                Icon { size: 13px; data: Icons.sort; tint: sta.has-hover ? Theme.accent-ink : Theme.text3; }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                Text {
+                                    text: Prefs.sort-index >= 0 && Prefs.sort-index < Prefs.sort-names.length
+                                        ? Prefs.sort-names[Prefs.sort-index]
+                                        : "Manual";
+                                    color: sta.has-hover ? Theme.text1 : Theme.text2;
+                                    font-size: Theme.font-small;
+                                    font-weight: 600;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Hidden while the welcome hub or empty search/filter state shows:
+            // its lone "Add game" tile would repeat the hub's card or draw a
+            // competing focus while the user is clearing a search/filter.
+            if !root.welcome && !root.no-match : Carousel {
+                height: root.carousel-h;
+                ui-scale: root.ui-scale;
+                reorder-enabled: Prefs.sort-index == 0 && !root.search-active && !root.filter-active;
+                input-enabled: !root.running;
+                games: root.games;
+                focused-index: root.focused-index;
+                changed travel-lean => { root.rail-lean = self.travel-lean; }
+                // A plain click drops any multi-select, as in a file list.
+                tile-clicked(i) => {
+                    if (!root.running) {
+                        if (Selection.count > 0) { Selection.clear(); }
+                        root.focused-index = i;
+                        fs.focus();
+                    }
+                }
+                scrolled-to(i) => { if (!root.running && !root.overlay-open) { root.focused-index = i; fs.focus(); } }
+                tile-toggled(i) => { if (!root.running) { Selection.toggle(i); fs.focus(); } }
+                tile-extended(i, add) => { if (!root.running) { Selection.extend(i, add); fs.focus(); } }
+                // First click reveals the add screen's paths; clicking the tile again
+                // (already focused) takes the manual-entry shortcut it used to take.
+                add-clicked => {
+                    if (!root.running) {
+                        if (root.on-add) { Kiosk.guarded(GuardedAction.add); }
+                        else { root.focused-index = root.games.length; }
+                        fs.focus();
+                    }
+                }
+                reorder(from, to) => { if (!root.running) { root.reorder-games(from, to); fs.focus(); } }
+            }
+        }
+    }
+
+    // Wide windows: clock floats dead-center over the top bar.
+    if root.viewport-w >= 1100 : ClockButton {
+        text: root.clock-text;
+        font-size: max(14px, 18px * root.ui-scale);
+        bar-height: max(34px, 40px * root.ui-scale);
+        x: (root.width - self.width) / 2;
+        y: root.pad-y;
+        clicked => { root.toggle-clock(); }
+        opacity: chrome.opacity;
+        visible: chrome.visible;
+    }
+
+    // Attract mode's title card for the game on show.
+    AttractCard {
+        width: 100%;
+        height: 100%;
+        game: root.current;
+        key: root.focused-index;
+        on: Attract.on;
+        centered: root.stacked-hero;
+        ui-scale: root.ui-scale;
+        pad-x: root.pad-x;
+        pad-y: root.pad-y;
+        now: root.now-unix;
+    }
+
+    // Keep the hero's server status current: once the splash clears, then
+    // every minute while the library is on screen.
+    changed warming => { if (!root.warming) { Servers.check(); } }
+    Timer {
+        interval: 60s;
+        running: !root.running && !root.warming;
+        triggered => { Servers.check(); }
+    }
+
+    // First-run wizard: full-window, over the main content but under the slide
+    // panels and editor modals (which it opens and returns from).
+    if root.show-wizard : OnboardingWizard {
+        width: 100%;
+        height: 100%;
+        step: root.onboarding-step;
+        focus-slot: root.wizard-focus;
+        server-count: Servers.names.length;
+        game-count: root.games.length;
+        controller-name: QuickBind.detected-name;
+        controller-bound: QuickBind.detected-bound;
+        ui-scale: root.ui-scale;
+        activate(slot) => { root.wizard-activate(slot); }
+    }
+
+    panel-layer := Rectangle {
+        width: 100%;
+        height: 100%;
+        clip: true;
+
+        Scrim { shown: root.settings-open; dismiss => { root.settings-open = false; } }
+        SlidePanel {
+            open: root.settings-open;
+            panel-width: 480px;
+            anchor-width: root.width;
+            settings-p := SettingsPanel {
+                width: 100%;
+                height: 100%;
+                panel-open: root.settings-open;
+                close => { root.settings-open = false; }
+            }
+        }
+
+        Scrim { shown: root.stats-open; dismiss => { root.stats-open = false; } }
+        SlidePanel {
+            open: root.stats-open;
+            panel-width: 480px;
+            anchor-width: root.width;
+            stats-p := StatsPanel {
+                width: 100%;
+                height: 100%;
+                close => { root.stats-open = false; }
+            }
+        }
+
+        Scrim { shown: root.controls-open; dismiss => { root.controls-open = false; } }
+        SlidePanel {
+            open: root.controls-open;
+            panel-width: 480px;
+            anchor-width: root.width;
+            controls-p := ControlsPanel {
+                width: 100%;
+                height: 100%;
+                close => { root.controls-open = false; }
+                start-capture(a) => { root.controls-start-kb-capture(a); }
+                // Clicked, so from the mouse ("" for no controller).
+                pad-capture(id, a) => {
+                    Controls.pad-capture(id, a, "");
+                    fs.focus();
+                }
+                cancel-capture => { Controls.cancel-capture(); }
+                pad-rename-done => { fs.focus(); }
+            }
+        }
+    }
+
+    Timer {
+        interval: 80ms;
+        running: root.controls-open && !root.running;
+        triggered => { Controls.poll-gamepad(); }
+    }
+
+    if root.running : NowPlaying {
+        width: 100%;
+        height: 100%;
+        intro: true;
+        game: root.current;
+        art: root.hero-banner;
+        has-art: root.hero-has-banner;
+        elapsed: root.elapsed;
+        can-stop: root.can-stop;
+        stop => { root.stop(); }
+        intro-done => { root.intro-settled(); }
+    }
+
+    // After a game exits: what the session added up to. Hidden (but still
+    // counting down) while a panel or editor is open over the library.
+    if Recap.shown && !root.running && !root.overlay-open : SessionRecap {
+        width: 100%;
+        height: 100%;
+        ui-scale: root.ui-scale;
+        close => { Recap.shown = false; fs.focus(); }
+        play-again => { Recap.shown = false; fs.focus(); root.launch(); }
+    }
+    Timer {
+        interval: 1s;
+        running: Recap.shown && !root.running;
+        triggered => {
+            Recap.ticks -= 1;
+            if (Recap.ticks <= 0) { Recap.shown = false; }
+        }
+    }
+
+    server-editor-l := Linger { open: root.server-editor-open; }
+    if server-editor-l.shown : ServerEditor {
+        leaving: !root.server-editor-open;
+        width: 100%;
+        height: 100%;
+        cancel => { root.server-editor-open = false; }
+    }
+
+    game-editor-l := Linger { open: root.game-editor-open; }
+    if game-editor-l.shown : GameEditor {
+        leaving: !root.game-editor-open;
+        width: 100%;
+        height: 100%;
+        cancel => { root.game-editor-open = false; }
+        // "Pick installed…" hands over to the multi-select Steam import.
+        pick-steam-bulk => { root.game-editor-open = false; SteamState.open-scan(); }
+    }
+
+    scan-l := Linger { open: root.scan-open; }
+    if scan-l.shown : ScanImport {
+        leaving: !root.scan-open;
+        width: 100%;
+        height: 100%;
+        cancel => { root.scan-open = false; }
+    }
+
+    steam-import-l := Linger { open: root.steam-import-open; }
+    if steam-import-l.shown : SteamImport {
+        leaving: !root.steam-import-open;
+        width: 100%;
+        height: 100%;
+        cancel => { root.steam-import-open = false; }
+    }
+
+    pin-l := Linger { open: root.pin-open; }
+    if pin-l.shown : PinPad {
+        leaving: !root.pin-open;
+        width: 100%;
+        height: 100%;
+        cancel => { root.pin-open = false; }
+    }
+
+    // Blocking progress while spice2x updates before a launch: nothing to
+    // cancel, so neither Escape nor the scrim dismisses it.
+    spice-l := Linger { open: Prefs.spice-downloading && !root.running && !root.overlay-open; }
+    if spice-l.shown && !root.running : ModalOverlay {
+        leaving: !(Prefs.spice-downloading && !root.running && !root.overlay-open);
+        card-width: 380px;
+        body-padding: Theme.spacing-lg;
+        body-spacing: Theme.spacing-md;
+        cancel => { }
+        HorizontalLayout {
+            spacing: Theme.spacing-sm;
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 9px;
+                    height: 9px;
+                    border-radius: Theme.radius-xs;
+                    background: Theme.accent-a;
+                    drop-shadow-blur: 8px;
+                    drop-shadow-color: Theme.accent-a;
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                Text {
+                    text: "Updating spice2x… \{Math.round(Prefs.spice-progress)}%";
+                    color: Theme.text1;
+                    font-size: Theme.font-section;
+                    font-weight: 700;
+                }
+            }
+        }
+        ProgressBar { value: Prefs.spice-progress / 100; }
+    }
+
+    if root.hints-shown : Rectangle {
+        opacity: chrome.opacity;
+        visible: chrome.visible;
+        x: root.pad-x;
+        y: root.height - self.height - root.hint-gap;
+        width: min(hint-row.preferred-width, root.hint-max-w);
+        height: root.hint-h;
+        border-radius: Theme.radius-md;
+        background: Theme.surface.with-alpha(0.92);
+        border-width: 1px;
+        border-color: Theme.border;
+        clip: true;
+        hint-row := HorizontalLayout {
+            padding-left: Theme.spacing-xs;
+            padding-right: Theme.spacing-sm;
+            spacing: max(10px, 16px * root.ui-scale);
+            // Which input the labels are for.
+            VerticalLayout {
+                alignment: center;
+                Icon { size: 16px; data: Hints.pad ? Icons.gamepad : Icons.keyboard; tint: Theme.text2; }
+            }
+            for item in root.hint-items : HorizontalLayout {
+                spacing: Theme.spacing-xxs + 2px;
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        height: root.hint-h - 8px;
+                        width: max(self.height, cap.preferred-width + 10px);
+                        border-radius: Theme.radius-sm;
+                        background: Theme.surface2;
+                        border-width: 1px;
+                        border-color: Theme.border;
+                        cap := Text {
+                            text: item.key;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            color: Theme.text1;
+                            font-size: Theme.font-caption;
+                            font-weight: 700;
+                        }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Text {
+                        text: item.label;
+                        color: Theme.text2;
+                        font-size: Theme.font-small;
+                    }
+                }
+            }
+        }
+    }
+
+    Timer {
+        interval: 100ms;
+        running: Toast.shown;
+        triggered => {
+            if (Toast.ticks > 0) {
+                Toast.ticks -= 1;
+                if (Toast.ticks == 0) { Toast.next(); }
+            }
+        }
+    }
+    // Bottom-right notice: an icon and edge in the kind's colour, sliding up
+    // as it fades in.
+    toast := Rectangle {
+        property <color> tint: Toast.kind == ToastKind.success ? Theme.accent-ink
+                             : Toast.kind == ToastKind.error ? Theme.error-text
+                             : Theme.text2;
+        width: min(toast-row.preferred-width, 560px);
+        height: max(48px, toast-row.preferred-height);
+        x: parent.width - self.width - 30px;
+        // Above the button legend when it shows.
+        y: parent.height - self.height - (Toast.shown ? 30px : 18px)
+            - (root.hints-shown ? root.hint-h + root.hint-gap : 0px);
+        border-radius: Theme.radius-md;
+        background: Theme.surface;
+        border-width: 1px;
+        border-color: Theme.border;
+        drop-shadow-blur: 28px;
+        drop-shadow-color: Theme.shadow-soft;
+        clip: true;
+        opacity: Toast.shown ? 1.0 : 0.0;
+        animate opacity, y { duration: Theme.dur-med; easing: ease-out; }
+        // A click or tap puts it away (and brings on the next).
+        TouchArea {
+            enabled: Toast.shown;
+            clicked => { Toast.ticks = 0; Toast.next(); }
+        }
+        Rectangle { x: 0; width: 3px; background: toast.tint; }
+        toast-row := HorizontalLayout {
+            padding-left: 16px;
+            padding-right: 20px;
+            padding-top: 12px;
+            padding-bottom: 12px;
+            spacing: Theme.spacing-sm;
+            VerticalLayout {
+                alignment: center;
+                Icon {
+                    size: 20px;
+                    tint: toast.tint;
+                    data: Toast.kind == ToastKind.success ? Icons.check-circle
+                        : Toast.kind == ToastKind.error ? Icons.alert-circle
+                        : Icons.info-circle;
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                Text {
+                    text: Toast.msg;
+                    color: Theme.text1;
+                    font-size: Theme.font-body-lg;
+                    font-weight: 600;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+
+    confirm-l := Linger { open: Selection.confirm-open && !root.running; }
+    if confirm-l.shown && !root.running : ModalOverlay {
+        leaving: !(Selection.confirm-open && !root.running);
+        card-width: 460px;
+        body-spacing: Theme.spacing-md;
+        cancel => { Selection.confirm-open = false; }
+        AccentHeader {
+            modal: true;
+            title: Selection.remove-count == 1 ? "Remove this game?" : "Remove \{Selection.remove-count} games?";
+        }
+        Text {
+            text: Selection.remove-names;
+            color: Theme.text1;
+            font-size: Theme.font-body-lg;
+            font-weight: 600;
+            wrap: word-wrap;
+        }
+        Text {
+            text: Selection.remove-count == 1
+                ? "Removes this game and its play history from your library. Game files on disk are not touched."
+                : "Removes these games and their play history from your library. Game files on disk are not touched.";
+            color: Theme.text2;
+            font-size: Theme.font-body;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            spacing: Theme.spacing-sm;
+            alignment: end;
+            Btn {
+                label: "Cancel";
+                nav-focused: Selection.confirm-focus == 0;
+                clicked => { Selection.confirm-open = false; }
+            }
+            Btn {
+                label: Selection.remove-count == 1 ? "Remove" : "Remove \{Selection.remove-count}";
+                kind: ButtonKind.danger;
+                nav-focused: Selection.confirm-focus == 1;
+                clicked => { Selection.confirm-remove(); }
+            }
+        }
+    }
+
+    quick-bind-l := Linger { open: QuickBind.open && !root.running; }
+    if quick-bind-l.shown && !root.running : QuickBindDialog { leaving: !(QuickBind.open && !root.running); }
+    // Quick-bind's captures, and the wizard's view of what's plugged in.
+    Timer {
+        interval: 80ms;
+        running: QuickBind.open || (root.show-wizard && root.onboarding-step == 1);
+        triggered => { QuickBind.poll(); }
+    }
+
+    // Attract mode: a click, tap or wheel anywhere only wakes the library
+    // (attract.rs), so it can't press whatever lies under it. Over everything
+    // but the splash.
+    if Attract.swallow : TouchArea {
+        width: 100%;
+        height: 100%;
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down) { Attract.wake(""); }
+        }
+        scroll-event(ev) => {
+            Attract.wake("");
+            return accept;
+        }
+    }
+
+    Splash { active: root.warming; }
+
+    migration-l := Linger { open: root.migration-offer; }
+    if migration-l.shown : ModalOverlay {
+        leaving: !root.migration-offer;
+        card-width: 480px;
+        body-spacing: Theme.spacing-md;
+        cancel => { root.dismiss-migration(); }
+        AccentHeader { modal: true; title: "Import legacy library?"; }
+        Text {
+            text: "Found an older games.json file. Import your games, settings, and stats into the new format?";
+            color: Theme.text2;
+            font-size: Theme.font-body-lg;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            spacing: Theme.spacing-sm;
+            alignment: end;
+            Btn {
+                label: "Not now";
+                clicked => { root.dismiss-migration(); }
+            }
+            Btn {
+                label: "Import";
+                kind: ButtonKind.accent;
+                clicked => { root.migrate-legacy(); }
+            }
+        }
+    }
+}

@@ -1,0 +1,67 @@
+import { Theme } from "theme.slint";
+import { Stats } from "stores.slint";
+import { ProgressBar, Heatmap } from "widgets.slint";
+import { PanelShell } from "common.slint";
+import { SectionLabel, StatTile } from "panel-shared.slint";
+
+export component StatsPanel inherits Rectangle {
+    callback close();
+    // Controller/keyboard nav: the panel is read-only, so nav just scrolls it.
+    public function nav-scroll(delta: int) { shell.nav-scroll(delta); }
+    // Called as the panel opens.
+    public function reset() { shell.scroll-to(0); }
+
+    shell := PanelShell {
+        title: "Stats";
+        content-spacing: 20px;
+        close => { root.close(); }
+
+        HorizontalLayout {
+            spacing: Theme.spacing-sm;
+            StatTile { horizontal-stretch: 1; label: "GAMES"; value: Stats.total-games; }
+            StatTile { horizontal-stretch: 1; label: "PLAYTIME"; value: Stats.total-playtime; }
+            StatTile { horizontal-stretch: 1; label: "LAUNCHES"; value: Stats.total-launches; }
+        }
+
+        VerticalLayout {
+            spacing: 10px;
+            HorizontalLayout {
+                SectionLabel { text: "ACTIVITY · LAST 20 WEEKS"; horizontal-stretch: 1; }
+                if Stats.streak > 1 : Text {
+                    text: "\{Stats.streak}-day streak";
+                    color: Theme.accent-ink;
+                    font-size: Theme.font-small;
+                    font-weight: 700;
+                }
+            }
+            Heatmap { levels: Stats.heat; }
+        }
+
+        VerticalLayout {
+            spacing: 10px;
+            SectionLabel { text: "MOST PLAYED"; }
+            if Stats.top.length == 0 : Text { text: "No playtime yet."; color: Theme.text3; font-size: Theme.font-small; }
+            for row in Stats.top : VerticalLayout {
+                spacing: Theme.spacing-xxs;
+                HorizontalLayout {
+                    spacing: Theme.spacing-xs;
+                    Text { text: row.name; color: Theme.text2; font-size: Theme.font-body; overflow: elide; horizontal-stretch: 1; }
+                    Text { text: row.value; color: Theme.text3; font-size: Theme.font-small; }
+                }
+                ProgressBar { value: row.frac; thickness: 8px; }
+            }
+        }
+
+        VerticalLayout {
+            spacing: Theme.spacing-xs;
+            SectionLabel { text: "RECENTLY PLAYED"; }
+            if Stats.recent.length == 0 : Text { text: "Nothing played yet."; color: Theme.text3; font-size: Theme.font-small; }
+            for row in Stats.recent : HorizontalLayout {
+                height: 28px;
+                spacing: Theme.spacing-xs;
+                VerticalLayout { alignment: center; horizontal-stretch: 1; Text { text: row.name; color: Theme.text2; font-size: Theme.font-body; overflow: elide; } }
+                VerticalLayout { alignment: center; Text { text: row.value; color: Theme.text3; font-size: Theme.font-small; } }
+            }
+        }
+    }
+}

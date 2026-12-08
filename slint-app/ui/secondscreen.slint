@@ -1,0 +1,462 @@
+import { Theme } from "theme.slint";
+import { Icons } from "icons.slint";
+import { Game } from "types.slint";
+import { Format } from "format.slint";
+import { MultiTouch } from "multitouch.slint";
+import { Icon, FocusLift, VolumeSlider, ClockButton } from "widgets.slint";
+import { ScrollBar } from "common.slint";
+import { TileFace } from "tiles.slint";
+import { ThemedBackground, WordmarkLockup, Splash } from "overlays.slint";
+import { Keypad } from "marquee-keypad.slint";
+import { Keyboard } from "marquee-keyboard.slint";
+import { MarqueeLive } from "marquee-live.slint";
+
+export component TouchTile inherits Rectangle {
+    in property <Game> game;
+    in property <length> tw: 200px;
+    in property <length> th: 200px;
+    callback launched();
+    callback favorited();
+    width: tw;
+    height: th;
+    property <bool> held: false;
+    // Set when a press is held long enough to toggle favorite; suppresses the
+    // launch that the following release would otherwise fire.
+    property <bool> long-fired: false;
+    Timer {
+        interval: 500ms;
+        running: root.held && !root.long-fired;
+        triggered => {
+            root.long-fired = true;
+            root.favorited();
+        }
+    }
+
+    // Subtle bottom progress bar while holding (500ms -> favorite) so touch
+    // users see the long-press gesture charging instead of a static press.
+    property <float> hold-charge: root.held && !root.long-fired ? 1.0 : 0.0;
+    animate hold-charge { duration: root.held && !root.long-fired ? 500ms : 0ms; easing: linear; }
+
+    // Dips while held, with the focus glow; a long hold favourites.
+    FocusLift {
+        pressed: root.held;
+        pressed-scale: 0.94;
+        glow-blur: 12px;
+        duration: Theme.dur-fast;
+        TileFace {
+            game: root.game;
+            highlighted: root.held;
+            radius: Theme.radius-lg;
+            letter-size: 72px;
+            gradient-h: 70px;
+            show-favorite: true;
+        }
+        if root.hold-charge > 0.02 : Rectangle {
+            y: parent.height - 4px;
+            height: 4px;
+            width: parent.width * root.hold-charge;
+            border-radius: 2px;
+            background: Theme.favorite;
+        }
+    }
+    ta := TouchArea {
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down) {
+                root.held = true;
+                root.long-fired = false;
+            } else if (e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel) {
+                root.held = false;
+            }
+        }
+        // A long press favorites the tile instead; skip the launch its release
+        // would otherwise trigger.
+        clicked => { if (!root.long-fired) { root.launched(); } }
+    }
+}
+
+export component MarqueeWindow inherits Window {
+    title: "Marquee Launcher — Quick Launch";
+    default-font-family: Theme.font-ui;
+    no-frame: true;
+    background: Theme.bg;
+    in property <[Game]> games;
+    in property <bool> warming: false;
+    in property <bool> running;
+    in property <bool> can-stop: true;
+    in property <string> clock-text;
+    // Launcher search: the query is owned by Rust (it drives the shared View);
+    // the marquee only displays it and toggles the mode. On-screen keyboard keys
+    // are routed into it while `search-open` and no game is running.
+    in property <string> search-text;
+    in-out property <bool> search-open;
+    out property <bool> kbd-open: kbd.open;
+    callback search-toggled(bool);
+    callback search-kbd-closed();
+    callback tile-launched(int);
+    callback tile-favorited(int);
+    callback toggle-clock();
+    in property <[int]> right-digits: [7, 8, 9, 4, 5, 6, 1, 2, 3, 0];
+    in property <[int]> left-digits: [7, 8, 9, 4, 5, 6, 1, 2, 3, 0];
+    // Volume rail; `show-volume` follows driver registration. Always adjustable:
+    // a running driver picks changes up live through the shared block, and with
+    // nothing running the level is saved and applied at the next launch.
+    in property <bool> show-volume: false;
+    // in-out: the rail writes back locally on drag so the knob tracks the finger
+    // instead of waiting for the next tick to push the saved value down.
+    in-out property <int> output-volume: 100;
+    in-out property <int> loopback-volume: 100;
+    in property <bool> loopback-enabled: false;
+    callback output-volume-changed(int);
+    callback loopback-volume-changed(int);
+    in property <bool> right-phone;
+    in property <bool> left-phone;
+    in property <bool> right-random;
+    in property <bool> left-random;
+    callback right-key(int);
+    callback left-key(int);
+    callback right-toggle-order();
+    callback left-toggle-order();
+    callback right-toggle-random();
+    callback left-toggle-random();
+    callback right-opened();
+    callback left-opened();
+    callback kbd-key(int, bool, bool, bool);
+    // Committed marquee tile scale (persisted); pushed from config each tick.
+    // A pinch multiplies it live via MultiTouch.pinch-scale, and commits the new
+    // value through tile-scale-pinched when the fingers lift.
+    in property <float> tile-scale: 1.0;
+    callback tile-scale-pinched(float);
+
+    property <length> margin: 28px;
+    // Base square tile, scaled by the committed pinch-zoom and, while a pinch is
+    // in progress, the live factor. Clamp mirrors config's MARQUEE_TILE_SCALE_*.
+    property <length> base-tile: 200px;
+    property <float> eff-scale: MultiTouch.pinch-active
+        ? clamp(root.tile-scale * MultiTouch.pinch-scale, 0.6, 1.8)
+        : root.tile-scale;
+    property <length> tw: root.base-tile * root.eff-scale;
+    property <length> th: root.base-tile * root.eff-scale;
+    animate tw, th { duration: 90ms; easing: ease-out; }
+    property <length> gap: 20px;
+    property <length> bottom-reserve: 100px;
+    // Volume rail down the right edge. It only exists when the driver is
+    // registered, and it steals width from the tile grid so tiles reflow around
+    // it rather than sliding underneath.
+    property <length> rail-w: root.show-volume ? 200px : 0px;
+    property <length> rail-gap: 14px;
+    property <length> rail-pad: 16px;
+    // Card and fader widths, derived once: the faders are placed by hand rather
+    // than by a layout, to keep their touch targets an explicit size.
+    property <length> card-w: root.rail-w - 20px;
+    property <length> fader-w: (root.card-w - 2 * root.rail-pad - root.rail-gap) / 2;
+    property <length> rail-x: root.width - root.rail-w - root.margin + 20px;
+    // The rail fills the vertical space between the header (or the top margin
+    // while playing, when there is no header) and the bottom control band, so the
+    // faders get as much travel as the panel allows instead of a fixed stub.
+    property <length> rail-top: root.running ? root.margin : root.margin + root.head-h;
+    property <length> rail-avail: root.height - root.rail-top - root.bottom-reserve;
+    property <length> fader-h: clamp(root.rail-avail - 2 * root.rail-pad, 220px, 520px);
+    property <length> rail-h: root.fader-h + 2 * root.rail-pad;
+    property <length> rail-y: root.rail-top + max(0px, (root.rail-avail - root.rail-h) / 2);
+
+    // Extra touch contacts are hit-tested against opted-in widgets only, so
+    // unlike a TouchArea they see straight through anything drawn on top. An
+    // opened card overlaps the rail on a narrow marquee, and without this a
+    // finger on a numpad key would also drag the fader hidden behind it.
+    pure function covers-rail(x: length, y: length, w: length, h: length) -> bool {
+        x < root.rail-x + root.card-w && x + w > root.rail-x
+            && y < root.rail-y + root.rail-h && y + h > root.rail-y;
+    }
+    property <bool> rail-covered:
+        (rpad.open && covers-rail(rpad.card-x, rpad.card-y, rpad.card-w, rpad.card-h))
+        || (lpad.open && covers-rail(lpad.card-x, lpad.card-y, lpad.card-w, lpad.card-h))
+        || (kbd.open && covers-rail(kbd.card-x, kbd.card-y, kbd.card-w, kbd.card-h));
+    // The splash swallows ordinary input with a TouchArea; extra contacts need
+    // telling. It covers the whole marquee, so it suspends them wholesale.
+    changed warming => { MultiTouch.suspended = root.warming; }
+    // Opening search brings up the on-screen keyboard to type into it; closing it
+    // puts the keyboard away again.
+    changed search-open => { kbd.open = root.search-open; }
+    property <length> grid-avail: root.width - 2 * root.margin - root.rail-w;
+    property <int> cols: max(1, Math.floor((root.grid-avail + root.gap) / (root.tw + root.gap)));
+    property <int> rows: Math.floor((root.games.length + root.cols - 1) / root.cols);
+    property <length> grid-w: root.cols * root.tw + (root.cols - 1) * root.gap;
+    property <length> start-x: root.margin + (root.grid-avail - root.grid-w) / 2;
+    property <length> head-h: 64px;
+    // When the tiles fit without scrolling, sit them in the vertical middle of
+    // the grid area instead of hugging the top, so a short library (or big tiles)
+    // doesn't leave a large empty band below. Zero once the grid has to scroll.
+    property <length> content-h: root.rows > 0 ? root.rows * root.th + (root.rows - 1) * root.gap : 0px;
+    property <length> grid-top: max(0px, (flick.height - root.content-h) / 2);
+
+    pure function grid-tile-live(i: int, scroll-y: length, view-h: length) -> bool {
+        let row = Math.floor(i / root.cols);
+        let tile-y = root.grid-top + row * (root.th + root.gap);
+        let buf = root.th + root.gap;
+        return tile-y + root.th >= -scroll-y - buf && tile-y <= -scroll-y + view-h + buf;
+    }
+
+    pure function in-grid(x: length, y: length) -> bool {
+        x >= flick.x && x < flick.x + flick.width
+            && y >= flick.y && y < flick.y + flick.height;
+    }
+    // The touchbridge asks this before starting a pinch: only zoom the grid when
+    // it is the surface in focus — nothing open on top of it, no game running,
+    // and both contacts inside the grid rect. Otherwise the two fingers belong to
+    // the keyboard, a keypad, or the faders. Coordinates are window-logical, the
+    // same space the bridge dispatches in.
+    public pure function pinch-allowed(ax: length, ay: length, bx: length, by: length) -> bool {
+        !root.running && !rpad.open && !lpad.open && !kbd.open
+            && root.in-grid(ax, ay) && root.in-grid(bx, by);
+    }
+
+    in property <Game> now-game;
+    in-out property <int> elapsed;
+    callback stop();
+    in-out property <bool> stop-armed: false;
+    property <string> elapsed-text: Format.elapsed(root.elapsed);
+    property <length> stop-w: 360px;
+    property <length> stop-h: 92px;
+    property <length> stop-x: (root.width - root.stop-w) / 2;
+    property <length> stop-y: root.height * 0.64;
+    Timer {
+        interval: 3s;
+        running: root.stop-armed;
+        triggered => { root.stop-armed = false; }
+    }
+    changed running => {
+        root.stop-armed = false;
+        if (root.running) { root.elapsed = 0; }
+    }
+    public function request-stop() {
+        if (root.stop-armed) {
+            root.stop-armed = false;
+            root.stop();
+        } else {
+            root.stop-armed = true;
+        }
+    }
+    ThemedBackground { }
+
+    HorizontalLayout {
+        x: root.margin;
+        y: root.margin;
+        height: 48px;
+        spacing: 14px;
+        Rectangle { width: 5px; border-radius: Theme.radius-xs; background: Theme.accent-grad; }
+        VerticalLayout {
+            alignment: center;
+            spacing: 3px;
+            Text { text: root.search-open || root.search-text != "" ? "Search" : "Quick Launch"; color: Theme.text1; font-size: 26px; font-weight: 800; }
+            Text {
+                text: root.search-open || root.search-text != ""
+                    ? (root.search-text == "" ? "Type to filter games" : "“\{root.search-text}”")
+                    : (root.games.length == 1 ? "1 game — tap to launch" : "\{root.games.length} games — tap to launch");
+                color: root.search-text != "" ? Theme.accent-ink : Theme.text2;
+                font-size: Theme.font-body;
+            }
+        }
+    }
+
+    flick := Flickable {
+        x: 0;
+        y: root.margin + root.head-h;
+        width: root.width - root.rail-w;
+        height: parent.height - self.y - root.bottom-reserve;
+        content-width: self.width;
+        content-height: max(self.height, root.rows * root.th + (root.rows - 1) * root.gap + root.gap);
+        property <length> scroll-y: self.content-y;
+
+        for game[i] in root.games : TouchTile {
+            visible: root.grid-tile-live(i, parent.scroll-y, parent.height);
+            game: game;
+            tw: root.tw;
+            th: root.th;
+            x: root.start-x + Math.mod(i, root.cols) * (root.tw + root.gap);
+            y: root.grid-top + Math.floor(i / root.cols) * (root.th + root.gap);
+            launched => { root.tile-launched(i); }
+            favorited => { root.tile-favorited(i); }
+        }
+    }
+
+    // Empty library: a branded placeholder in the grid area so the marquee window
+    // reads as intentional on first run instead of a blank field. View-only — the
+    // library is built from the main window.
+    if root.games.length == 0 && !root.search-open && root.search-text == "" : Rectangle {
+        x: 0;
+        y: flick.y;
+        width: flick.width;
+        height: flick.height;
+        VerticalLayout {
+            alignment: center;
+            spacing: 16px;
+            WordmarkLockup { show-bar: false; wordmark-size: 22px; tracking: 3px; }
+            HorizontalLayout { alignment: center; Text { text: "No games yet"; color: Theme.text1; font-size: Theme.font-display; font-weight: 800; } }
+            HorizontalLayout {
+                alignment: center;
+                Text {
+                    text: "Add games on the main screen to see them here.";
+                    color: Theme.text3;
+                    font-size: Theme.font-body-lg;
+                    horizontal-alignment: center;
+                }
+            }
+        }
+    }
+
+    if flick.content-height > flick.height + 1px : ScrollBar {
+        // Pinned to the grid's right edge, not the window's — the fader rail
+        // lives to the right of the flick when it is shown.
+        track-width: flick.width;
+        inset-right: 8px;
+        alpha: 0.5;
+        min-thumb: 44px;
+        offset-y: flick.y;
+        track-height: flick.height;
+        content-height: flick.content-height;
+        scroll-y: flick.content-y;
+        scrolled(v) => { flick.content-y = v; }
+    }
+
+    // While a game runs: the live strip and stop button over the dimmed grid.
+    // The controls that stay live (the fader rail, keypads, keyboard and clock)
+    // are all declared after this, so they punch through on top; the header and
+    // grid dim out of reach behind it.
+    if root.running : MarqueeLive {
+        width: 100%;
+        height: 100%;
+        game: root.now-game;
+        elapsed: root.elapsed;
+        can-stop: root.can-stop;
+        stop-armed: root.stop-armed;
+        strip-x: root.margin;
+        strip-y: root.margin + root.head-h;
+        strip-w: (root.show-volume ? root.rail-x - 24px : root.width - root.margin) - root.margin;
+        strip-h: min(root.height * 0.38, self.strip-w * 9 / 16);
+        request-stop => { root.request-stop(); }
+    }
+
+    // Declared after the now-playing overlay so it renders on top and stays
+    // reachable while a game runs — which is the only time the sliders actually
+    // control anything. Fades/slides in when the driver registers, not pops.
+    Rectangle {
+        property <float> t: root.show-volume ? 0.0 : 1.0;
+        animate t { duration: Theme.dur-med; easing: cubic-bezier(0.16, 1, 0.3, 1); }
+        visible: root.show-volume || self.t < 1.0;
+        opacity: 1.0 - self.t;
+        x: root.rail-x;
+        y: root.rail-y + self.t * 12px;
+        width: root.card-w;
+        // Explicit, not derived from a child's preferred-height: sizing a parent
+        // from its own content is fragile, and a wrong height here silently
+        // shrinks the sliders' touch targets.
+        height: root.rail-h;
+        border-radius: Theme.radius-lg;
+        background: Theme.surface;
+        border-width: 1px;
+        border-color: Theme.border;
+
+        VolumeSlider {
+            vertical: true;
+            x: root.rail-pad;
+            y: root.rail-pad;
+            width: root.fader-w;
+            height: root.fader-h;
+            label: "Output";
+            value: root.output-volume;
+            maximum: 200;
+            mark: 100;
+            snap-width: 7px;
+            mt-enabled: root.show-volume && !root.rail-covered;
+            changed(v) => { root.output-volume = v; root.output-volume-changed(v); }
+        }
+        VolumeSlider {
+            vertical: true;
+            x: root.rail-pad + root.fader-w + root.rail-gap;
+            y: root.rail-pad;
+            width: root.fader-w;
+            height: root.fader-h;
+            label: "Loopback";
+            value: root.loopback-volume;
+            maximum: 200;
+            mark: 100;
+            snap-width: 7px;
+            mt-enabled: root.show-volume && !root.rail-covered;
+            // Nothing to mirror into without a loopback device configured.
+            enabled: root.loopback-enabled;
+            changed(v) => { root.loopback-volume = v; root.loopback-volume-changed(v); }
+        }
+    }
+
+    rpad := Keypad {
+        anchor-left: false;
+        title: "Numpad";
+        digits: root.right-digits;
+        phone-order: root.right-phone;
+        random-on: root.right-random;
+        key(c) => { root.right-key(c); }
+        toggle-order => { root.right-toggle-order(); }
+        toggle-random => { root.right-toggle-random(); }
+        opened => { root.right-opened(); }
+    }
+    lpad := Keypad {
+        anchor-left: true;
+        title: "Top Row";
+        digits: root.left-digits;
+        phone-order: root.left-phone;
+        random-on: root.left-random;
+        key(c) => { root.left-key(c); }
+        toggle-order => { root.left-toggle-order(); }
+        toggle-random => { root.left-toggle-random(); }
+        opened => { root.left-opened(); }
+    }
+    kbd := Keyboard {
+        key(vk, c, a, s) => { root.kbd-key(vk, c, a, s); }
+        toggled(open) => {
+            if (!open && root.search-open) {
+                root.search-open = false;
+                root.search-kbd-closed();
+            }
+        }
+    }
+
+    // Search toggle + clock, right-anchored. Declared last so the clock stays
+    // lit above the now-playing overlay; the search toggle is hidden while a game
+    // runs (there is nothing to search then).
+    HorizontalLayout {
+        x: root.width - self.preferred-width - root.margin;
+        y: root.margin;
+        height: 44px;
+        spacing: 10px;
+        if !root.running : Rectangle {
+            width: 44px;
+            height: 44px;
+            border-radius: Theme.radius-md;
+            background: sbtn.pressed ? Theme.surface2
+                : (root.search-open ? Theme.accent-a.with-alpha(0.18) : Theme.surface.with-alpha(0.85));
+            border-width: 1px;
+            border-color: root.search-open ? Theme.accent-a : Theme.border;
+            Icon {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                size: 20px;
+                data: Icons.search;
+                tint: root.search-open ? Theme.accent-a : Theme.text2;
+            }
+            sbtn := TouchArea {
+                clicked => {
+                    root.search-open = !root.search-open;
+                    root.search-toggled(root.search-open);
+                }
+            }
+        }
+        ClockButton {
+            text: root.clock-text;
+            font-size: 20px;
+            bar-height: 44px;
+            clicked => { root.toggle-clock(); }
+        }
+    }
+
+    Splash { active: root.warming; }
+}

@@ -1,0 +1,214 @@
+// How a game launches. UI-only: the saved library keeps its own fields
+// (`GameEntry.generic/segatools/steam_appid`) and projection.rs maps them.
+export enum GameKind { spice, segatools, steam, generic }
+
+// Button styles (forms.slint `Btn`).
+export enum ButtonKind { subtle, accent, ghost, danger }
+
+export enum ToastKind { info, success, error }
+
+// Actions that ask for the kiosk PIN first when one is set (wiring/pin.rs).
+// The Stats panel deliberately stays open without it. `folder` (Explorer) and
+// `config` (spice2x's own UI) would leave the kiosk; `fullscreen` exposes the desktop.
+export enum GuardedAction { add, add-server, edit, remove, settings, controls, quit, scan, steam-import, folder, config, fullscreen }
+
+// The on/off settings in the Settings panel (wiring/settings.rs).
+export enum PrefToggle {
+    update-before,
+    include-pre,
+    fullscreen,
+    attract,
+    attract-shuffle,
+    second-screen,
+    second-screen-no-touch,
+    touch-routing,
+    autostart,
+    relaunch-crash,
+}
+
+// Controller/keyboard focus slots. `none` is no focus (pure pointer or touch
+// use shows no ring). Rust decides which slots are on screen and their order
+// (ui_model/panel_nav.rs); the panels only compare against them.
+export enum SettingsSlot {
+    none,
+    refresh,
+    // One of the server rows' Edit buttons; Nav.settings-row says which.
+    server,
+    add-server,
+    update-spice,
+    update-before,
+    include-pre,
+    theme,
+    sort,
+    zoom,
+    fullscreen,
+    attract,
+    attract-shuffle,
+    second-screen,
+    second-screen-no-touch,
+    monitor,
+    touch-routing,
+    ui-sounds,
+    ui-sound-level,
+    audio-install,
+    audio-uninstall,
+    audio-driver,
+    audio-buffer,
+    audio-mirror,
+    output-volume,
+    loopback-volume,
+    pin-current,
+    pin-field,
+    pin-set,
+    pin-remove,
+    unlock,
+    autostart,
+    relaunch-crash,
+    open-log,
+    open-config,
+    reload,
+}
+
+export enum GameEditorSlot {
+    none,
+    kind,
+    steam-appid,
+    steam-pick,
+    name,
+    folder,
+    folder-browse,
+    server,
+    spice-binary,
+    autoupdate,
+    target,
+    target-browse,
+    workdir,
+    workdir-browse,
+    track,
+    cover-choose,
+    cover-clear,
+    banner-choose,
+    banner-clear,
+    rotation,
+    touch-main,
+    args,
+    delete,
+    cancel,
+    save,
+}
+
+export enum ServerEditorSlot { none, kind, name, url, pcbid, keychip, delete, cancel, save }
+
+// The Controls panel's slots. Bind rows and their clear buttons carry the
+// action in Nav.controls-action; a controller's slots carry its index in
+// Controls.pad-profiles in Nav.controls-pad.
+export enum ControlsSlot {
+    none,
+    // The KEYBOARD section header (expands it).
+    kb-section,
+    kb-bind,
+    kb-clear,
+    force-stop,
+    force-stop-clear,
+    add-pad,
+    // A controller's header (expands it), its rename and remove buttons.
+    pad-header,
+    pad-rename,
+    pad-remove,
+    pad-relative,
+    pad-bind,
+    pad-clear,
+}
+
+export struct Game {
+    name: string,
+    series: string,
+    letter: string,
+    path: string,
+    exe: string,
+    server: string,
+    // Index of that server in Servers' lists (names, health, ping-ms); -1 if none.
+    server-index: int,
+    tint-a: color,
+    tint-b: color,
+    cover: image,
+    banner: image,
+    has-cover: bool,
+    has-banner: bool,
+    kind: GameKind,
+    play-count: int,
+    last-played: int,
+    play-seconds: int,
+    last-session: int,
+    longest-session: int,
+    last-played-date: string,
+    favorite: bool,
+    // Picked for a bulk action (Ctrl/Shift-click in the carousel). Lives on the
+    // source rows; View::rebuild drops it from games a filter hides.
+    selected: bool,
+}
+
+export struct Chip {
+    id: string,
+    label: string,
+    active: bool,
+    tint: color,
+}
+
+export struct StatRow {
+    name: string,
+    value: string,
+    frac: float,
+}
+
+export struct ScanRow {
+    name: string,
+    folder: string,
+    kind: string,
+    checked: bool,
+    already: bool,
+}
+
+export struct SteamGame {
+    appid: int,
+    name: string,
+    exe: string,
+}
+
+export struct SteamImportRow {
+    appid: int,
+    name: string,
+    exe: string,
+    checked: bool,
+    already: bool,
+}
+
+export struct BindRow {
+    action: string,
+    label: string,
+    pretty: string,
+    bound: bool,
+}
+
+export struct LiveDevice {
+    id: string,
+    name: string,
+    buttons: [bool],
+    axes: [float],
+    added: bool,
+}
+
+// One entry in the button legend (ui_model/hints.rs): the bind, and what it does.
+export struct HintItem {
+    key: string,
+    label: string,
+}
+
+export struct PadProfile {
+    id: string,
+    name: string,
+    relative-axis: bool,
+    nav: [BindRow],
+    game: [BindRow],
+    app: [BindRow],
+}
