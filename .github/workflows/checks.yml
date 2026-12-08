@@ -1,6 +1,6 @@
-# The checks a release must pass on Windows: rustfmt, tests (x64 workspace and
-# x86 driver crates), clippy with -D warnings (x64 and x86), each crate built
-# on its own, the driver profile for both architectures, plus `cargo audit`.
+# The checks a release must pass on Windows: rustfmt, tests (x64 and x86
+# workspace), clippy with -D warnings (x64 and x86), each crate built on its
+# own, the driver profile for both architectures, plus `cargo audit`.
 #
 # Nothing here runs for a push or a pull request: contributors run the checks
 # locally (CONTRIBUTING.md). It runs when a version is tagged, as the release
@@ -56,13 +56,13 @@ jobs:
         run: cargo fmt --all --check
       - name: Test (x64, whole workspace)
         run: cargo test --workspace
-      - name: Test driver crates (x86)
-        run: cargo test -p marquee-asio -p marquee-asio-shared -p marquee-asio-admin --lib --target i686-pc-windows-msvc
+      - name: Test (x86, whole workspace)
+        run: cargo test --workspace --target i686-pc-windows-msvc
 
       - name: Clippy (x64)
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Clippy driver crates (x86)
-        run: cargo clippy -p marquee-asio -p marquee-asio-shared -p marquee-asio-admin -p asio-test-host --all-targets --target i686-pc-windows-msvc -- -D warnings
+      - name: Clippy (x86)
+        run: cargo clippy --workspace --all-targets --target i686-pc-windows-msvc -- -D warnings
 
       # Features unify across the workspace, so a crate missing a windows(-sys)
       # feature can still build above. Build each one on its own.

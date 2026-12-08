@@ -28,8 +28,8 @@ if errorlevel 1 (
   exit /b 1
 )
 
-REM ---- Ensure the 32-bit target exists (spice.exe is 32-bit) ----
-rustup target add i686-pc-windows-msvc >nul 2>nul
+REM ---- Ensure both Windows targets exist ----
+rustup target add x86_64-pc-windows-msvc i686-pc-windows-msvc >nul 2>nul
 
 REM ---- Tests and lints first: nothing gets packaged from a tree that fails them ----
 REM Same checks as CI's x64 job. Run before the release flags below are set up:
@@ -48,11 +48,13 @@ echo.
 echo Running tests...
 cargo test --workspace
 if errorlevel 1 goto :checks_failed
-cargo test -p marquee-asio -p marquee-asio-shared -p marquee-asio-admin --lib --target i686-pc-windows-msvc
+cargo test --workspace --target i686-pc-windows-msvc
 if errorlevel 1 goto :checks_failed
 echo.
 echo Running clippy...
 cargo clippy --workspace --all-targets -- -D warnings
+if errorlevel 1 goto :checks_failed
+cargo clippy --workspace --all-targets --target i686-pc-windows-msvc -- -D warnings
 if errorlevel 1 goto :checks_failed
 echo.
 
@@ -90,17 +92,21 @@ REM chosen beforehand, set MARQUEE_APP_VERSION to it. See docs\releases.md.
 set "MARQUEE_RELEASE_BUILD=1"
 
 echo.
-echo Building Marquee Launcher in release mode... this can take a minute.
+echo Building Marquee Launcher and Marquee ASIO in release mode (x64 + x86)... this can take a minute.
 echo.
 
-REM ---- Build MarqueeLauncher.exe (asInvoker manifest = no forced elevation; default in build.rs) ----
+REM ---- Build both architectures (asInvoker manifest = no forced elevation; default in build.rs) ----
 set "MARQUEE_EXEC_LEVEL="
-cargo build --release --locked -p marquee-slint %REMAP%
+cargo build --release --locked -p marquee-slint -p marquee-asio-tray --target x86_64-pc-windows-msvc %REMAP%
+if errorlevel 1 goto :build_failed
+cargo build --release --locked -p marquee-slint -p marquee-asio-tray --target i686-pc-windows-msvc %REMAP%
 if errorlevel 1 goto :build_failed
 
-set "SRC=target\release\marquee-slint.exe"
+set "X64_DIR=target\x86_64-pc-windows-msvc\release"
+set "X86_DIR=target\i686-pc-windows-msvc\release"
+
 set "DST=MarqueeLauncher.exe"
-copy /Y "%SRC%" "%DST%" >nul
+copy /Y "%X64_DIR%\marquee-slint.exe" "%DST%" >nul
 if errorlevel 1 (
   echo.
   echo [X] Build succeeded but copying %DST% failed.
@@ -109,22 +115,11 @@ if errorlevel 1 (
   call :maybe_pause
   exit /b 1
 )
-echo [OK] Portable launcher ready: %~dp0%DST%
+echo [OK] Portable launcher ready (x64): %~dp0%DST%
 for %%I in ("%DST%") do echo      size: %%~zI bytes
 
-echo.
-echo Building the Marquee ASIO tray app...
-echo.
-
-REM ---- Build MarqueeAsio.exe. Its build script asks for the version the
-REM      same way the launcher's did and gets the same answer, so the two
-REM      exes report the same build. ----
-cargo build --release --locked -p marquee-asio-tray %REMAP%
-if errorlevel 1 goto :build_failed
-
-set "TRAY_SRC=target\release\MarqueeAsio.exe"
 set "TRAY_DST=MarqueeAsio.exe"
-copy /Y "%TRAY_SRC%" "%TRAY_DST%" >nul
+copy /Y "%X64_DIR%\MarqueeAsio.exe" "%TRAY_DST%" >nul
 if errorlevel 1 (
   echo.
   echo [X] Build succeeded but copying %TRAY_DST% failed.
@@ -133,10 +128,10 @@ if errorlevel 1 (
   call :maybe_pause
   exit /b 1
 )
-echo [OK] Portable tray app ready: %~dp0%TRAY_DST%
+echo [OK] Portable tray app ready (x64): %~dp0%TRAY_DST%
 for %%I in ("%TRAY_DST%") do echo      size: %%~zI bytes
 
-REM ---- The release's number, and proof both exes carry it ----
+REM ---- The release's number, and proof all four exes carry it ----
 REM The build scripts wrote it to slint-app\.app-version and into each exe's
 REM version resource. A zip named for one build holding the exe of another is
 REM the mistake this stops.
@@ -149,7 +144,7 @@ if not defined VER (
   call :maybe_pause
   exit /b 1
 )
-powershell -NoProfile -Command "$bad = @('MarqueeLauncher.exe','MarqueeAsio.exe') | Where-Object { (Get-Item $_).VersionInfo.ProductVersion -ne '%VER%' }; if ($bad) { Write-Host ('[X] Not version %VER%: ' + ($bad -join ', ')); exit 1 }"
+powershell -NoProfile -Command "$bad = @('%X64_DIR%\marquee-slint.exe','%X64_DIR%\MarqueeAsio.exe','%X86_DIR%\marquee-slint.exe','%X86_DIR%\MarqueeAsio.exe') | Where-Object { (Get-Item $_).VersionInfo.ProductVersion -ne '%VER%' }; if ($bad) { Write-Host ('[X] Not version %VER%: ' + ($bad -join ', ')); exit 1 }"
 if errorlevel 1 (
   echo     The exes and slint-app\.app-version disagree. Nothing was packaged.
   echo.
@@ -169,17 +164,19 @@ echo Keeping debug symbols in %SYM% ...
 if exist "%SYM%" rd /s /q "%SYM%"
 mkdir "%SYM%\x64" "%SYM%\x86"
 set "SYM_OK=1"
-call :keep "target\release\marquee-slint.exe" "%SYM%\MarqueeLauncher.exe"
-call :keep "target\release\marquee_slint.pdb" "%SYM%\"
-call :keep "target\release\MarqueeAsio.exe" "%SYM%\"
-call :keep "target\release\MarqueeAsio.pdb" "%SYM%\"
 for %%A in (x64 x86) do (
-  if "%%A"=="x64" (set "DRV=target\x86_64-pc-windows-msvc\driver") else (set "DRV=target\i686-pc-windows-msvc\driver")
-  call :keep_driver %%A
+  if "%%A"=="x64" (
+    set "APP=target\x86_64-pc-windows-msvc\release"
+    set "DRV=target\x86_64-pc-windows-msvc\driver"
+  ) else (
+    set "APP=target\i686-pc-windows-msvc\release"
+    set "DRV=target\i686-pc-windows-msvc\driver"
+  )
+  call :keep_arch %%A
 )
 if "%SYM_OK%"=="1" (echo [OK] Symbols kept: %~dp0%SYM%) else (echo [!] Some symbols were not kept; see above. The release itself is unaffected.)
 
-REM ---- package versioned zips into dist\ ----
+REM ---- package versioned zips into dist\ (x64 + x86) ----
 
 REM Each zip is built from a staging folder rather than straight from the repo
 REM root, because the two need DIFFERENT README.md files: the tray ships as a
@@ -189,45 +186,11 @@ REM and the tray's own README), not for someone reading the repository. The
 REM zips are named as the release workflow names them.
 set "STAGE=dist\_stage"
 
-REM The launcher zip carries the tray app too: they share the driver and the
-REM settings file, so shipping the pair avoids a version mismatch between them.
-set "ZIP=dist\MarqueeLauncher-%VER%-windows-x64.zip"
-call :stage_reset
-copy /Y "MarqueeLauncher.exe" "%STAGE%\" >nul
-if errorlevel 1 goto :zip_failed
-copy /Y "MarqueeAsio.exe" "%STAGE%\" >nul
-if errorlevel 1 goto :zip_failed
-copy /Y "packaging\user-README.md" "%STAGE%\README.md" >nul
-if errorlevel 1 goto :zip_failed
-set "NOTICE_APP=Marquee Launcher"
-set "LICENCE_PREAMBLE=packaging\licence-preamble-launcher.txt"
-set "NOTICE_ROOTS=marquee-slint,marquee-asio-tray,marquee-asio"
-call :stage_licences
-if errorlevel 1 goto :zip_failed
-set "FILES=MarqueeLauncher.exe MarqueeAsio.exe README.md LICENSE.txt THIRD-PARTY-NOTICES.txt"
-set "PSFILES='MarqueeLauncher.exe','MarqueeAsio.exe','README.md','LICENSE.txt','THIRD-PARTY-NOTICES.txt'"
-call :make_zip
-if errorlevel 1 goto :zip_failed
-echo [OK] Release zip: %~dp0%ZIP%
-
-REM ...and the tray on its own, with its own README, for people who want the
-REM driver and nothing else.
-set "ZIP=dist\MarqueeAsio-%VER%-windows-x64.zip"
-call :stage_reset
-copy /Y "MarqueeAsio.exe" "%STAGE%\" >nul
-if errorlevel 1 goto :zip_failed
-copy /Y "asio\marquee-asio-tray\README.md" "%STAGE%\README.md" >nul
-if errorlevel 1 goto :zip_failed
-set "NOTICE_APP=Marquee ASIO"
-set "LICENCE_PREAMBLE=packaging\licence-preamble-asio.txt"
-set "NOTICE_ROOTS=marquee-asio-tray,marquee-asio"
-call :stage_licences
-if errorlevel 1 goto :zip_failed
-set "FILES=MarqueeAsio.exe README.md LICENSE.txt THIRD-PARTY-NOTICES.txt"
-set "PSFILES='MarqueeAsio.exe','README.md','LICENSE.txt','THIRD-PARTY-NOTICES.txt'"
-call :make_zip
-if errorlevel 1 goto :zip_failed
-echo [OK] Tray-only zip: %~dp0%ZIP%
+for %%A in (x64 x86) do (
+  if "%%A"=="x64" (set "APP=%X64_DIR%") else (set "APP=%X86_DIR%")
+  call :package_arch %%A
+  if errorlevel 1 goto :zip_failed
+)
 if exist "%STAGE%" rd /s /q "%STAGE%"
 echo.
 echo [OK] Release %VER% is ready.
@@ -244,14 +207,61 @@ if errorlevel 1 (
 )
 exit /b 0
 
-REM ---- the driver DLL, its host and their PDBs for one architecture ----
-REM (A subroutine rather than inline in the for loop, where %DRV% would expand
-REM before the loop sets it.)
-:keep_driver
+REM ---- the apps, driver DLL, its host and their PDBs for one architecture ----
+REM (A subroutine rather than inline in the for loop, where %APP%/%DRV% would
+REM expand before the loop sets them.)
+:keep_arch
+call :keep "%APP%\marquee-slint.exe" "%SYM%\%1\MarqueeLauncher.exe"
+call :keep "%APP%\marquee_slint.pdb" "%SYM%\%1\"
+call :keep "%APP%\MarqueeAsio.exe" "%SYM%\%1\"
+call :keep "%APP%\MarqueeAsio.pdb" "%SYM%\%1\"
 call :keep "%DRV%\marquee_asio.dll" "%SYM%\%1\"
 call :keep "%DRV%\marquee_asio.pdb" "%SYM%\%1\"
 call :keep "%DRV%\MarqueeAsioHost.exe" "%SYM%\%1\"
 call :keep "%DRV%\MarqueeAsioHost.pdb" "%SYM%\%1\"
+exit /b 0
+
+REM ---- package launcher + standalone tray zips for one architecture ----
+:package_arch
+REM The launcher zip carries the tray app too: they share the driver and the
+REM settings file, so shipping the pair avoids a version mismatch between them.
+set "ZIP=dist\MarqueeLauncher-%VER%-windows-%1.zip"
+call :stage_reset
+copy /Y "%APP%\marquee-slint.exe" "%STAGE%\MarqueeLauncher.exe" >nul
+if errorlevel 1 exit /b 1
+copy /Y "%APP%\MarqueeAsio.exe" "%STAGE%\MarqueeAsio.exe" >nul
+if errorlevel 1 exit /b 1
+copy /Y "packaging\user-README.md" "%STAGE%\README.md" >nul
+if errorlevel 1 exit /b 1
+set "NOTICE_APP=Marquee Launcher"
+set "LICENCE_PREAMBLE=packaging\licence-preamble-launcher.txt"
+set "NOTICE_ROOTS=marquee-slint,marquee-asio-tray,marquee-asio"
+call :stage_licences
+if errorlevel 1 exit /b 1
+set "FILES=MarqueeLauncher.exe MarqueeAsio.exe README.md LICENSE.txt THIRD-PARTY-NOTICES.txt"
+set "PSFILES='MarqueeLauncher.exe','MarqueeAsio.exe','README.md','LICENSE.txt','THIRD-PARTY-NOTICES.txt'"
+call :make_zip
+if errorlevel 1 exit /b 1
+echo [OK] Release zip (%1): %~dp0%ZIP%
+
+REM ...and the tray on its own, with its own README, for people who want the
+REM driver and nothing else.
+set "ZIP=dist\MarqueeAsio-%VER%-windows-%1.zip"
+call :stage_reset
+copy /Y "%APP%\MarqueeAsio.exe" "%STAGE%\MarqueeAsio.exe" >nul
+if errorlevel 1 exit /b 1
+copy /Y "asio\marquee-asio-tray\README.md" "%STAGE%\README.md" >nul
+if errorlevel 1 exit /b 1
+set "NOTICE_APP=Marquee ASIO"
+set "LICENCE_PREAMBLE=packaging\licence-preamble-asio.txt"
+set "NOTICE_ROOTS=marquee-asio-tray,marquee-asio"
+call :stage_licences
+if errorlevel 1 exit /b 1
+set "FILES=MarqueeAsio.exe README.md LICENSE.txt THIRD-PARTY-NOTICES.txt"
+set "PSFILES='MarqueeAsio.exe','README.md','LICENSE.txt','THIRD-PARTY-NOTICES.txt'"
+call :make_zip
+if errorlevel 1 exit /b 1
+echo [OK] Tray-only zip (%1): %~dp0%ZIP%
 exit /b 0
 
 :stage_reset

@@ -926,10 +926,45 @@ mod win {
         }
     }
 
+    /// Whether the Windows OS itself is 64-bit. A 64-bit binary always runs on
+    /// 64-bit Windows; a 32-bit binary asks `IsWow64Process` so that on native
+    /// 32-bit Windows it touches only the single 32-bit registry hive (where
+    /// `KEY_WOW64_64KEY` is ignored and would alias the 32-bit entry).
+    pub(super) fn os_is_64bit() -> bool {
+        #[cfg(target_pointer_width = "64")]
+        {
+            true
+        }
+        #[cfg(target_pointer_width = "32")]
+        {
+            use windows_sys::Win32::System::Threading::{GetCurrentProcess, IsWow64Process};
+            let mut wow64 = 0i32;
+            // SAFETY: `GetCurrentProcess()` returns a valid pseudo-handle and
+            // `wow64` is a writable local `BOOL` out-pointer.
+            unsafe { IsWow64Process(GetCurrentProcess(), &mut wow64) != 0 && wow64 != 0 }
+        }
+    }
+
+    fn key_views() -> &'static [u32] {
+        if os_is_64bit() {
+            &[KEY_WOW64_64KEY, KEY_WOW64_32KEY]
+        } else {
+            &[KEY_WOW64_32KEY]
+        }
+    }
+
+    fn rrf_views() -> &'static [u32] {
+        if os_is_64bit() {
+            &[RRF_SUBKEY_WOW6464KEY, RRF_SUBKEY_WOW6432KEY]
+        } else {
+            &[RRF_SUBKEY_WOW6432KEY]
+        }
+    }
+
     pub fn register() -> Result<(), String> {
         let _lock = RegLock::acquire()?;
         extract_dlls()?;
-        for wow in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
+        for &wow in key_views() {
             // 1. ASIO host listing.
             let k = create_key(ASIO_REG_KEY, wow)?;
             let r = (|| {
@@ -961,7 +996,7 @@ mod win {
     pub fn unregister() -> Result<(), String> {
         let _lock = RegLock::acquire()?;
         let clsid_key = format!("Software\\Classes\\CLSID\\{CLSID_STR}");
-        for wow in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
+        for &wow in key_views() {
             // Reopen HKLM in the desired view, then delete the subtrees. Missing
             // keys are fine (already gone).
             let mut root: HKEY = std::ptr::null_mut();
@@ -993,11 +1028,13 @@ mod win {
         Ok(())
     }
 
-    /// Whether both 64-bit and 32-bit ASIO listing keys exist and point to our CLSID.
+    /// Whether the ASIO listing key exists and points to our CLSID in each
+    /// registry view present on this OS (both 64- and 32-bit on x64 Windows;
+    /// 32-bit alone on 32-bit Windows).
     fn is_registered() -> bool {
         let subkey = wide(ASIO_REG_KEY);
         let value_name = wide("CLSID");
-        for view in [RRF_SUBKEY_WOW6464KEY, RRF_SUBKEY_WOW6432KEY] {
+        for &view in rrf_views() {
             let mut buf = [0u16; 128];
             let mut bytes = (buf.len() * 2) as u32;
             // SAFETY: `subkey` and `value_name` are NUL-terminated; `buf` holds `bytes` writable bytes.
@@ -1054,8 +1091,12 @@ mod win {
         let same = |got: Option<String>, want: std::path::PathBuf| {
             got.is_some_and(|g| g.to_lowercase() == want.to_string_lossy().to_lowercase())
         };
-        same(registered_dll(RRF_SUBKEY_WOW6464KEY), dll_path_x64())
-            && same(registered_dll(RRF_SUBKEY_WOW6432KEY), dll_path_x86())
+        let x86_ok = same(registered_dll(RRF_SUBKEY_WOW6432KEY), dll_path_x86());
+        if os_is_64bit() {
+            same(registered_dll(RRF_SUBKEY_WOW6464KEY), dll_path_x64()) && x86_ok
+        } else {
+            x86_ok
+        }
     }
 
     /// Read the registry to determine the current registration status.
@@ -1216,7 +1257,12 @@ pub fn list_downstream_drivers() -> Vec<String> {
     // `RegEnumKeyExW` writes at most `name.len()` UTF-16 code units.
     unsafe {
         let subkey: Vec<u16> = "SOFTWARE\\ASIO\0".encode_utf16().collect();
-        for view in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
+        let views: &[u32] = if win::os_is_64bit() {
+            &[KEY_WOW64_64KEY, KEY_WOW64_32KEY]
+        } else {
+            &[KEY_WOW64_32KEY]
+        };
+        for &view in views {
             let mut hkey: HKEY = std::ptr::null_mut();
             if RegOpenKeyExW(
                 HKEY_LOCAL_MACHINE,

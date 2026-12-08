@@ -47,18 +47,18 @@ same day, register it by hand (Settings, or the tray app).
 `create-release.bat` (double-click, or `create-release.bat --yes` to skip the pauses) does it
 all and stops on the first failure, before packaging:
 
-1. **Checks**: `cargo fmt --all --check`, `cargo test --workspace`, the driver crates' tests for
-   x86, and `cargo clippy --workspace --all-targets -- -D warnings`.
+1. **Checks**: `cargo fmt --all --check`, `cargo test --workspace` (x64 and x86), and
+   `cargo clippy --workspace --all-targets -- -D warnings` (x64 and x86).
 2. **Builds the driver** DLL and audio host for x64 and x86 (`--profile driver`), with
    `--remap-path-prefix` flags so no user name or local path gets into a binary
    (`.cargo/release-remap.ps1`).
-3. **Builds both apps** with `MARQUEE_RELEASE_BUILD=1`, the driver embedded in each, and copies
-   `MarqueeLauncher.exe` and `MarqueeAsio.exe` to the repo root.
-4. **Checks the number**: `slint-app/.app-version` and both exes' version resources must agree.
+3. **Builds both apps** for x64 and x86 with `MARQUEE_RELEASE_BUILD=1`, the driver embedded in
+   each, and copies the x64 `MarqueeLauncher.exe` and `MarqueeAsio.exe` to the repo root.
+4. **Checks the number**: `slint-app/.app-version` and all four exes' version resources must agree.
 5. **Keeps the symbols** (the exact binaries and their PDBs) in `dist/symbols/<version>/`.
    Never shipped.
-6. **Packages** `dist/MarqueeLauncher-<version>-windows-x64.zip` (both exes) and
-   `dist/MarqueeAsio-<version>-windows-x64.zip` (the tray app alone), named as the release
+6. **Packages** `dist/MarqueeLauncher-<version>-windows-{x64,x86}.zip` (both exes) and
+   `dist/MarqueeAsio-<version>-windows-{x64,x86}.zip` (the tray app alone), named as the release
    workflow names them. See [What a package holds](#what-a-package-holds).
 
 To cut a release under a number chosen beforehand, set `MARQUEE_APP_VERSION` before running it.
@@ -85,8 +85,8 @@ Nothing runs automatically on pushes or pull requests; contributors run the chec
 (**Actions → Checks → Run workflow**).
 
 `.github/workflows/release.yml` runs the checks (formatting, tests, clippy, and `cargo audit`),
-builds the two Windows zips (`MarqueeLauncher` and standalone `MarqueeAsio`), and keeps the
-packages and debug symbols as the run's artifacts.
+builds the Windows zips (`MarqueeLauncher` and standalone `MarqueeAsio` for x64 and x86), and keeps
+the packages and debug symbols as the run's artifacts.
 
 - **On a tag** `v<number>` (and only a tag of that shape): the number is checked first (its
   form, and that it is dated today, yesterday or tomorrow by the runners' UTC clock), then

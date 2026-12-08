@@ -206,7 +206,11 @@ fn set_no_activate(hwnd: windows_sys::Win32::Foundation::HWND) {
     // preconditions.
     unsafe {
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE as isize);
+        #[cfg(target_pointer_width = "64")]
+        let flag = WS_EX_NOACTIVATE as isize;
+        #[cfg(target_pointer_width = "32")]
+        let flag = WS_EX_NOACTIVATE as i32;
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | flag);
     }
 }
 

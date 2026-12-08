@@ -8,7 +8,7 @@ It contains no game: it starts the ones you already have.
 
 ## What you need
 
-- Windows 10 or 11, 64-bit. Nothing to install.
+- Windows 10 or 11 (64-bit or 32-bit). Nothing to install.
 
 ## Getting started
 

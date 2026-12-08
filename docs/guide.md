@@ -1,6 +1,6 @@
 # User Guide
 
-Detailed setup and reference for Marquee Launcher on Windows 10 and 11 (64-bit). For the
+Detailed setup and reference for Marquee Launcher on Windows 10 and 11 (64-bit and 32-bit). For the
 standalone virtual ASIO driver and tray app on its own, see
 [Marquee ASIO](../asio/marquee-asio-tray/README.md).
 

@@ -70,12 +70,14 @@ automatically. See [asio/marquee-asio-tray/README.md](asio/marquee-asio-tray/REA
 
 ## Install
 
-Requires Windows 10 or 11 (64-bit). Nothing to install—extract anywhere and run.
+Requires Windows 10 or 11 (64-bit or 32-bit). Nothing to install—extract anywhere and run.
 
 | Package | Contents |
 | --- | --- |
-| `MarqueeLauncher-<version>-windows-x64.zip` | `MarqueeLauncher.exe`, `MarqueeAsio.exe`, and embedded 32-bit / 64-bit Marquee ASIO drivers |
-| `MarqueeAsio-<version>-windows-x64.zip` | Standalone `MarqueeAsio.exe` tray mixer + embedded virtual ASIO drivers |
+| `MarqueeLauncher-<version>-windows-x64.zip` | 64-bit `MarqueeLauncher.exe`, `MarqueeAsio.exe`, and embedded 32-bit / 64-bit Marquee ASIO drivers |
+| `MarqueeAsio-<version>-windows-x64.zip` | Standalone 64-bit `MarqueeAsio.exe` tray mixer + embedded virtual ASIO drivers |
+| `MarqueeLauncher-<version>-windows-x86.zip` | 32-bit `MarqueeLauncher.exe`, `MarqueeAsio.exe`, and embedded Marquee ASIO drivers |
+| `MarqueeAsio-<version>-windows-x86.zip` | Standalone 32-bit `MarqueeAsio.exe` tray mixer + embedded virtual ASIO drivers |
 
 Prebuilt packages and `SHA256SUMS.txt` are published on the
 [GitHub Releases](https://github.com/OffbeatDX/MarqueeLauncher/releases/latest) page.

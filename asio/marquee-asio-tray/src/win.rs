@@ -22,6 +22,15 @@ pub fn wide_into(dst: &mut [u16], s: &str) {
     dst[src.len()] = 0;
 }
 
+/// Build a fixed-size NUL-terminated UTF-16 array. Assigning the array by value
+/// avoids taking an unaligned reference into `#[repr(packed)]` Win32 structs
+/// (such as `NOTIFYICONDATAW` on 32-bit Windows).
+pub fn wide_array<const N: usize>(s: &str) -> [u16; N] {
+    let mut buf = [0u16; N];
+    wide_into(&mut buf, s);
+    buf
+}
+
 /// Mouse position packed into an `LPARAM`, as the mouse messages deliver it.
 /// Signed 16-bit: coordinates go negative on a monitor left of the primary.
 pub fn lparam_point(lp: LPARAM) -> (i32, i32) {

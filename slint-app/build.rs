@@ -14,6 +14,11 @@ fn main() {
     {
         embed_windows_resources(&version);
     }
+    if std::env::var("CARGO_CFG_WINDOWS").is_ok()
+        && std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86")
+    {
+        println!("cargo:rustc-link-arg-bins=/LARGEADDRESSAWARE");
+    }
     // The driver DLLs are embedded by marquee-asio-admin's build script, not
     // here — the tray app needs them too, and one copy means the two can't
     // register different bytes.

@@ -30,7 +30,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use marquee_asio_admin::reg::RegStatus;
 
 use crate::app::{App, APP_NAME};
-use crate::win::{wide, wide_into};
+use crate::win::{wide, wide_array};
 use crate::{actions, faders, settings_window};
 
 const WINDOW_CLASS: &str = "MarqueeAsioTray";
@@ -203,8 +203,8 @@ pub fn notify(title: &str, text: &str, error: bool) {
         let mut nid = icon_data(hwnd);
         nid.uFlags = NIF_INFO;
         nid.dwInfoFlags = if error { NIIF_ERROR } else { NIIF_INFO };
-        wide_into(&mut nid.szInfoTitle, title);
-        wide_into(&mut nid.szInfo, text);
+        nid.szInfoTitle = wide_array(title);
+        nid.szInfo = wide_array(text);
         Shell_NotifyIconW(NIM_MODIFY, &nid);
     }
 }
@@ -216,7 +216,7 @@ fn add_icon(hwnd: HWND) {
         nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         nid.uCallbackMessage = WM_TRAY_ICON;
         nid.hIcon = app_icon();
-        wide_into(&mut nid.szTip, &tooltip());
+        nid.szTip = wide_array(&tooltip());
         Shell_NotifyIconW(NIM_ADD, &nid);
         // Version 4 gives us WM_CONTEXTMENU for the keyboard menu key and
         // screen coordinates in the callback's wParam, instead of having to
@@ -231,7 +231,7 @@ fn update_tooltip(hwnd: HWND) {
     unsafe {
         let mut nid = icon_data(hwnd);
         nid.uFlags = NIF_TIP;
-        wide_into(&mut nid.szTip, &tooltip());
+        nid.szTip = wide_array(&tooltip());
         Shell_NotifyIconW(windows_sys::Win32::UI::Shell::NIM_MODIFY, &nid);
     }
 }

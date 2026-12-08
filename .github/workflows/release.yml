@@ -1,5 +1,5 @@
-# A release (docs/releases.md): the two Windows zips (Marquee Launcher +
-# standalone Marquee ASIO), built after the checks (checks.yml) have passed
+# A release (docs/releases.md): the Windows zips (Marquee Launcher + standalone
+# Marquee ASIO for x64 and x86), built after the checks (checks.yml) have passed
 # for the commit. The packages and debug symbols are uploaded as this run's
 # artifacts. A tag's run then makes a DRAFT GitHub release with the packages
 # and their checksums; nothing is public until the owner publishes that draft.
@@ -147,11 +147,13 @@ jobs:
           $env:MARQUEE_ASIO_HOST_X64 = Join-Path $PWD "target\x86_64-pc-windows-msvc\driver\MarqueeAsioHost.exe"
           $env:MARQUEE_ASIO_HOST_X86 = Join-Path $PWD "target\i686-pc-windows-msvc\driver\MarqueeAsioHost.exe"
 
-          cargo build --release --locked -p marquee-slint -p marquee-asio-tray --config $remap
+          cargo build --release --locked -p marquee-slint -p marquee-asio-tray --target x86_64-pc-windows-msvc --config $remap
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --locked -p marquee-slint -p marquee-asio-tray --target i686-pc-windows-msvc --config $remap
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # What the build scripts recorded, and what each exe says of itself in
-      # its version resource: all three must be the number this run was given.
+      # its version resource: every binary must carry the number this run was given.
       - name: The number it was given
         id: built
         shell: pwsh
@@ -160,8 +162,10 @@ jobs:
         run: |
           $recorded = (Get-Content "slint-app\.app-version" -Raw).Trim()
           $built = [ordered]@{ ".app-version" = $recorded }
-          foreach ($exe in "marquee-slint.exe", "MarqueeAsio.exe") {
-            $built[$exe] = (Get-Item "target\release\$exe").VersionInfo.ProductVersion
+          foreach ($pair in @(@('x64', 'x86_64-pc-windows-msvc'), @('x86', 'i686-pc-windows-msvc'))) {
+            foreach ($exe in "marquee-slint.exe", "MarqueeAsio.exe") {
+              $built["$($pair[0])/$exe"] = (Get-Item "target\$($pair[1])\release\$exe").VersionInfo.ProductVersion
+            }
           }
           $built.GetEnumerator() | ForEach-Object { "{0}: {1}" -f $_.Key, $_.Value }
           $wrong = $built.GetEnumerator() | Where-Object { $_.Value -ne $env:EXPECTED }
@@ -181,11 +185,12 @@ jobs:
         run: |
           $sym = "dist\symbols\$($env:VERSION)"
           New-Item -ItemType Directory -Force -Path "$sym\x64", "$sym\x86" | Out-Null
-          Copy-Item "target\release\marquee-slint.exe" "$sym\MarqueeLauncher.exe" -Force
-          Copy-Item "target\release\marquee_slint.pdb" "$sym\marquee_slint.pdb" -Force
-          Copy-Item "target\release\MarqueeAsio.exe" "$sym\MarqueeAsio.exe" -Force
-          Copy-Item "target\release\MarqueeAsio.pdb" "$sym\MarqueeAsio.pdb" -Force
           foreach ($a in @(@('x64', 'x86_64-pc-windows-msvc'), @('x86', 'i686-pc-windows-msvc'))) {
+            $r = "target\$($a[1])\release"
+            Copy-Item "$r\marquee-slint.exe" "$sym\$($a[0])\MarqueeLauncher.exe" -Force
+            Copy-Item "$r\marquee_slint.pdb" "$sym\$($a[0])\marquee_slint.pdb" -Force
+            Copy-Item "$r\MarqueeAsio.exe" "$sym\$($a[0])\MarqueeAsio.exe" -Force
+            Copy-Item "$r\MarqueeAsio.pdb" "$sym\$($a[0])\MarqueeAsio.pdb" -Force
             $d = "target\$($a[1])\driver"
             Copy-Item "$d\marquee_asio.dll" "$sym\$($a[0])\marquee_asio.dll" -Force
             Copy-Item "$d\marquee_asio.pdb" "$sym\$($a[0])\marquee_asio.pdb" -Force
@@ -204,27 +209,31 @@ jobs:
           # Each zip carries a README written for the person who downloaded it
           # and LICENSE.txt: the GPL under a short preamble saying whose program
           # this is, under which version, and where its source is.
+          foreach ($a in @(@('x64', 'x86_64-pc-windows-msvc'), @('x86', 'i686-pc-windows-msvc'))) {
+            $arch = $a[0]
+            $rel = "target\$($a[1])\release"
 
-          $stageL = "dist\_stage_launcher"
-          New-Item -ItemType Directory -Force -Path $stageL | Out-Null
-          Copy-Item "target\release\marquee-slint.exe" "$stageL\MarqueeLauncher.exe"
-          Copy-Item "target\release\MarqueeAsio.exe" "$stageL\MarqueeAsio.exe"
-          Copy-Item "packaging\user-README.md" "$stageL\README.md"
-          (Get-Content -Raw "packaging\licence-preamble-launcher.txt") + (Get-Content -Raw "LICENSE") | Set-Content -NoNewline -Encoding utf8NoBOM "$stageL\LICENSE.txt"
-          & .\.cargo\third-party-notices.ps1 -App "Marquee Launcher" -Roots "marquee-slint,marquee-asio-tray,marquee-asio" -Out "$stageL\THIRD-PARTY-NOTICES.txt"
-          Compress-Archive -Path "$stageL\*" -DestinationPath "dist\MarqueeLauncher-$ver-windows-x64.zip" -Force
+            $stageL = "dist\_stage_launcher_$arch"
+            New-Item -ItemType Directory -Force -Path $stageL | Out-Null
+            Copy-Item "$rel\marquee-slint.exe" "$stageL\MarqueeLauncher.exe"
+            Copy-Item "$rel\MarqueeAsio.exe" "$stageL\MarqueeAsio.exe"
+            Copy-Item "packaging\user-README.md" "$stageL\README.md"
+            (Get-Content -Raw "packaging\licence-preamble-launcher.txt") + (Get-Content -Raw "LICENSE") | Set-Content -NoNewline -Encoding utf8NoBOM "$stageL\LICENSE.txt"
+            & .\.cargo\third-party-notices.ps1 -App "Marquee Launcher" -Roots "marquee-slint,marquee-asio-tray,marquee-asio" -Out "$stageL\THIRD-PARTY-NOTICES.txt"
+            Compress-Archive -Path "$stageL\*" -DestinationPath "dist\MarqueeLauncher-$ver-windows-$arch.zip" -Force
 
-          # The tray app on its own, with its own README: it ships as a
-          # standalone product and must not carry the launcher's documentation.
-          $stageA = "dist\_stage_asio"
-          New-Item -ItemType Directory -Force -Path $stageA | Out-Null
-          Copy-Item "target\release\MarqueeAsio.exe" "$stageA\MarqueeAsio.exe"
-          Copy-Item "asio\marquee-asio-tray\README.md" "$stageA\README.md"
-          (Get-Content -Raw "packaging\licence-preamble-asio.txt") + (Get-Content -Raw "LICENSE") | Set-Content -NoNewline -Encoding utf8NoBOM "$stageA\LICENSE.txt"
-          & .\.cargo\third-party-notices.ps1 -App "Marquee ASIO" -Roots "marquee-asio-tray,marquee-asio" -Out "$stageA\THIRD-PARTY-NOTICES.txt"
-          Compress-Archive -Path "$stageA\*" -DestinationPath "dist\MarqueeAsio-$ver-windows-x64.zip" -Force
+            # The tray app on its own, with its own README: it ships as a
+            # standalone product and must not carry the launcher's documentation.
+            $stageA = "dist\_stage_asio_$arch"
+            New-Item -ItemType Directory -Force -Path $stageA | Out-Null
+            Copy-Item "$rel\MarqueeAsio.exe" "$stageA\MarqueeAsio.exe"
+            Copy-Item "asio\marquee-asio-tray\README.md" "$stageA\README.md"
+            (Get-Content -Raw "packaging\licence-preamble-asio.txt") + (Get-Content -Raw "LICENSE") | Set-Content -NoNewline -Encoding utf8NoBOM "$stageA\LICENSE.txt"
+            & .\.cargo\third-party-notices.ps1 -App "Marquee ASIO" -Roots "marquee-asio-tray,marquee-asio" -Out "$stageA\THIRD-PARTY-NOTICES.txt"
+            Compress-Archive -Path "$stageA\*" -DestinationPath "dist\MarqueeAsio-$ver-windows-$arch.zip" -Force
 
-          Remove-Item -Recurse -Force $stageL, $stageA
+            Remove-Item -Recurse -Force $stageL, $stageA
+          }
 
       - name: Upload the Windows zips
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -274,6 +283,8 @@ jobs:
           files=(
             "MarqueeLauncher-$VERSION-windows-x64.zip"
             "MarqueeAsio-$VERSION-windows-x64.zip"
+            "MarqueeLauncher-$VERSION-windows-x86.zip"
+            "MarqueeAsio-$VERSION-windows-x86.zip"
           )
           for f in "${files[@]}"; do
             [ -f "$f" ] || { echo "::error::$f is missing"; exit 1; }
