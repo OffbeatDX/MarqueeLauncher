@@ -817,6 +817,15 @@ fn scenario_search_sync_and_asio_buffer_options() {
     cleanup_dir(&dir);
 }
 
+fn element_rect(app: &AppWindow, id: &str) -> (f32, f32, f32, f32) {
+    let el = ElementHandle::find_by_element_id(app, id)
+        .next()
+        .unwrap_or_else(|| panic!("expected element `{id}` to exist"));
+    let pos = el.absolute_position();
+    let size = el.size();
+    (pos.x, pos.y, size.width, size.height)
+}
+
 fn assert_unbounded_window_max_size(app: &AppWindow, context: &str) {
     use slint::private_unstable_api::re_exports::{
         min_max_size_for_layout_constraints, ItemTreeRc, Orientation, WindowInner,
@@ -858,18 +867,53 @@ fn scenario_window_max_size_unbounded() {
     let t = TestApp::mount(dir.clone()).expect("mount populated app");
     t.app.set_warming(false);
 
-    // Populated library with filter chips (landscape 720p, 1440p, portrait 1080x1920).
+    // Populated library with filter chips (landscape 720p, 1080p, 1440p, portrait 1080x1920).
     for (w, h, label) in [
         (1280, 720, "library 720p"),
+        (1920, 1080, "library 1080p"),
         (2560, 1440, "library 1440p"),
         (1080, 1920, "library portrait"),
     ] {
-        render_at(&t.app, w, h, "max_unbounded_check");
+        render_at(&t.app, w, h, &format!("layout_{w}x{h}"));
         assert_unbounded_window_max_size(&t.app, label);
+        // Sort pill must sit immediately beside the filter chips, not pushed to the far right edge.
+        let (bar_x, _, bar_w, _) = element_rect(&t.app, "AppWindow::topbar");
+        let (flick_x, _, flick_w, _) = element_rect(&t.app, "AppWindow::chip-flick");
+        let (pill_x, _, pill_w, _) = element_rect(&t.app, "AppWindow::sort-pill");
+        assert!(
+            (flick_x - bar_x).abs() <= 2.0,
+            "{label}: filter chips should align with left padding (flick_x={flick_x}, bar_x={bar_x})"
+        );
+        let gap = pill_x - (flick_x + flick_w);
+        assert!(
+            (8.0..=28.0).contains(&gap),
+            "{label}: sort-pill should sit right beside filter chips (gap={gap}, flick_w={flick_w}, pill_x={pill_x})"
+        );
+        if w >= 1920 {
+            assert!(
+                pill_x + pill_w < bar_x + bar_w - 200.0,
+                "{label}: sort-pill must not hug the right edge of a wide window (pill_right={}, bar_right={})",
+                pill_x + pill_w,
+                bar_x + bar_w,
+            );
+        }
     }
 
     // Back to 720p for state transitions.
     render_720p(&t.app, "max_unbounded_720p");
+
+    // Clicking the sort pill still cycles sort modes cleanly.
+    let before_sort = t.app.global::<Prefs>().get_sort_index();
+    let pill = ElementHandle::find_by_element_id(&t.app, "AppWindow::sort-pill")
+        .next()
+        .expect("sort-pill exists");
+    pill.mock_single_click(PointerEventButton::Left);
+    settle_ui();
+    assert_ne!(
+        t.app.global::<Prefs>().get_sort_index(),
+        before_sort,
+        "clicking sort-pill should cycle the sort mode"
+    );
 
     // Multi-selection bar active.
     t.app.global::<Selection>().invoke_toggle(0);
@@ -894,14 +938,56 @@ fn scenario_window_max_size_unbounded() {
     t.app.set_settings_open(false);
     settle_ui();
 
-    // Library with a single game (no smart filter chips at all, chiprow empty).
+    // Overflowing filter chips (25 chips): chip-flick shrinks & scrolls, sort-pill stays
+    // inside the padded right margin, and AppWindow max-size stays unbounded.
+    let template_chip = t.app.get_filter_chips().row_data(0).unwrap();
+    let many_chips: Vec<_> = (0..25)
+        .map(|i| {
+            let mut c = template_chip.clone();
+            c.id = format!("chip-{i}").into();
+            c.label = format!("Category {i:02}").into();
+            c.active = i == 0;
+            c
+        })
+        .collect();
+    t.app
+        .set_filter_chips(ModelRc::from(Rc::new(VecModel::from(many_chips))));
+    render_at(&t.app, 1280, 720, "layout_overflow_chips_720p");
+    assert_unbounded_window_max_size(&t.app, "overflowing filter chips");
+    let (bar_x, _, bar_w, _) = element_rect(&t.app, "AppWindow::topbar");
+    let (flick_x, _, flick_w, _) = element_rect(&t.app, "AppWindow::chip-flick");
+    let (pill_x, _, pill_w, _) = element_rect(&t.app, "AppWindow::sort-pill");
+    assert!(
+        flick_w > 100.0 && flick_w < bar_w,
+        "overflowing chip-flick should shrink to fit alongside sort-pill (flick_w={flick_w}, bar_w={bar_w})"
+    );
+    assert!(
+        pill_x + pill_w <= bar_x + bar_w + 1.0,
+        "sort-pill must stay within the right padding when chips overflow (pill_right={}, bar_right={})",
+        pill_x + pill_w,
+        bar_x + bar_w,
+    );
+    let overflow_gap = pill_x - (flick_x + flick_w);
+    assert!(
+        (8.0..=28.0).contains(&overflow_gap),
+        "sort-pill should sit directly after shrunk chip-flick (gap={overflow_gap})"
+    );
+
+    // Library with a single game (no smart filter chips at all): sort-pill aligns flush
+    // with the left padding and AppWindow max-size remains unbounded.
     let first = t.app.get_games().row_data(0).unwrap();
     t.app
         .set_games(ModelRc::from(Rc::new(VecModel::from(vec![first]))));
     t.app
         .set_filter_chips(ModelRc::from(Rc::new(VecModel::default())));
-    settle_ui();
+    render_at(&t.app, 1920, 1080, "layout_empty_chips_1080p");
     assert_unbounded_window_max_size(&t.app, "populated library with empty filter chips");
+    let (bar_x, _, _, _) = element_rect(&t.app, "AppWindow::topbar");
+    let (pill_x, _, _, _) = element_rect(&t.app, "AppWindow::sort-pill");
+    assert!(
+        (pill_x - bar_x).abs() <= 2.0,
+        "with no filter chips, sort-pill should align with left padding (pill_x={pill_x}, bar_x={bar_x})"
+    );
 
     drop(t);
     cleanup_dir(&dir);

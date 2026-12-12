@@ -791,22 +791,24 @@ export component AppWindow inherits Window {
             }
 
             if !root.welcome && !root.no-match && Selection.count == 0 && (root.filter-chips.length > 0 || root.games.length > 0) : HorizontalLayout {
-                width: 100%;
+                // `alignment: start` keeps `sort-pill` right beside the filter chips
+                // (not pushed to the right edge) AND gives this row an unbounded
+                // max-width so Slint never leaks a finite max_inner_size to AppWindow
+                // (which would break window maximize/resizing).
+                alignment: start;
                 height: max(30px, 36px * ui-scale);
                 spacing: Theme.spacing-md;
-                Flickable {
+                if root.filter-chips.length > 0 : chip-flick := Flickable {
                     horizontal-stretch: 1;
+                    min-width: 0px;
+                    preferred-width: chiprow.preferred-width;
+                    max-width: chiprow.preferred-width;
                     height: parent.height;
                     content-width: max(self.width, chiprow.preferred-width);
                     content-height: self.height;
                     // Filters as tabs: plain labels, the active one bright and underlined
-                    // in its own tint. `alignment: start` is load-bearing: without it the
-                    // default stretch alignment gives `chiprow` a finite max-width (sum of
-                    // the fixed-width chips, or 0 when empty), which Slint propagates out
-                    // of the Flickable all the way to AppWindow's max_inner_size and clamps
-                    // the window's maximized/resized width.
+                    // in its own tint.
                     chiprow := HorizontalLayout {
-                        alignment: start;
                         spacing: max(16px, 26px * ui-scale);
                         for chip in root.filter-chips : Rectangle {
                             height: parent.height;
