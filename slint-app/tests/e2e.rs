@@ -817,6 +817,96 @@ fn scenario_search_sync_and_asio_buffer_options() {
     cleanup_dir(&dir);
 }
 
+fn assert_unbounded_window_max_size(app: &AppWindow, context: &str) {
+    use slint::private_unstable_api::re_exports::{
+        min_max_size_for_layout_constraints, ItemTreeRc, Orientation, WindowInner,
+    };
+    let component = WindowInner::from_pub(app.window()).component();
+    let pin = ItemTreeRc::borrow_pin(&component);
+    let h = pin.as_ref().layout_info(Orientation::Horizontal);
+    let v = pin.as_ref().layout_info(Orientation::Vertical);
+    let (_min, max) = min_max_size_for_layout_constraints(h, v);
+    assert!(
+        max.is_none(),
+        "{context}: AppWindow leaked a finite max-size constraint {max:?} (h.max={}, v.max={}), which breaks window maximize/resizing",
+        h.max,
+        v.max,
+    );
+}
+
+fn scenario_window_max_size_unbounded() {
+    let dir = scratch_dir("window_max_size");
+    let mut cfg = Config::default();
+    cfg.settings.fullscreen = false;
+    cfg.library.games = vec![
+        GameEntry {
+            favorite: true,
+            ..make_game("Alpha", "alpha.exe", "", "")
+        },
+        GameEntry {
+            generic: false,
+            ..make_game("Beta", "beta.exe", "", "")
+        },
+        GameEntry {
+            generic: false,
+            steam_appid: 12345,
+            ..make_game("Gamma", "gamma.exe", "", "")
+        },
+    ];
+    seed_config(&dir, &mut cfg);
+
+    let t = TestApp::mount(dir.clone()).expect("mount populated app");
+    t.app.set_warming(false);
+
+    // Populated library with filter chips (landscape 720p, 1440p, portrait 1080x1920).
+    for (w, h, label) in [
+        (1280, 720, "library 720p"),
+        (2560, 1440, "library 1440p"),
+        (1080, 1920, "library portrait"),
+    ] {
+        render_at(&t.app, w, h, "max_unbounded_check");
+        assert_unbounded_window_max_size(&t.app, label);
+    }
+
+    // Back to 720p for state transitions.
+    render_720p(&t.app, "max_unbounded_720p");
+
+    // Multi-selection bar active.
+    t.app.global::<Selection>().invoke_toggle(0);
+    settle_ui();
+    assert_unbounded_window_max_size(&t.app, "selection bar");
+    t.app.global::<Selection>().invoke_clear();
+    settle_ui();
+
+    // No-match search state.
+    t.app.set_search_text("zzzz-no-such-game".into());
+    t.app.invoke_search_changed();
+    settle_ui();
+    assert_unbounded_window_max_size(&t.app, "no-match search");
+    t.app.set_search_text("".into());
+    t.app.invoke_search_changed();
+    settle_ui();
+
+    // Slide-in panels open.
+    t.app.set_settings_open(true);
+    settle_ui();
+    assert_unbounded_window_max_size(&t.app, "settings open");
+    t.app.set_settings_open(false);
+    settle_ui();
+
+    // Library with a single game (no smart filter chips at all, chiprow empty).
+    let first = t.app.get_games().row_data(0).unwrap();
+    t.app
+        .set_games(ModelRc::from(Rc::new(VecModel::from(vec![first]))));
+    t.app
+        .set_filter_chips(ModelRc::from(Rc::new(VecModel::default())));
+    settle_ui();
+    assert_unbounded_window_max_size(&t.app, "populated library with empty filter chips");
+
+    drop(t);
+    cleanup_dir(&dir);
+}
+
 #[test]
 fn end_to_end_suite() {
     init_headless_backend();
@@ -829,4 +919,5 @@ fn end_to_end_suite() {
     scenario_multi_resolution_and_session_recap();
     scenario_art_cache_mrg1_and_marquee_window();
     scenario_search_sync_and_asio_buffer_options();
+    scenario_window_max_size_unbounded();
 }

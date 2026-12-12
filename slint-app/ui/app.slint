@@ -800,8 +800,13 @@ export component AppWindow inherits Window {
                     content-width: max(self.width, chiprow.preferred-width);
                     content-height: self.height;
                     // Filters as tabs: plain labels, the active one bright and underlined
-                    // in its own tint.
+                    // in its own tint. `alignment: start` is load-bearing: without it the
+                    // default stretch alignment gives `chiprow` a finite max-width (sum of
+                    // the fixed-width chips, or 0 when empty), which Slint propagates out
+                    // of the Flickable all the way to AppWindow's max_inner_size and clamps
+                    // the window's maximized/resized width.
                     chiprow := HorizontalLayout {
+                        alignment: start;
                         spacing: max(16px, 26px * ui-scale);
                         for chip in root.filter-chips : Rectangle {
                             height: parent.height;
