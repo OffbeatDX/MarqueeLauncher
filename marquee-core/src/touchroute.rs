@@ -112,6 +112,18 @@ fn settled(recent: &[(Assignment, Instant)], a: Assignment, now: Instant) -> boo
         .any(|&(r, at)| r == a && now.saturating_duration_since(at) < SETTLE)
 }
 
+/// Record newly completed assignments, replacing any earlier entry for the same
+/// device so a deliberate `A -> B -> A` switch within `SETTLE` is not dropped.
+fn record_recent(
+    recent: &mut Vec<(Assignment, Instant)>,
+    moved: impl IntoIterator<Item = (Assignment, Instant)>,
+) {
+    for (a, at) in moved {
+        recent.retain(|&((dev, _), _)| dev != a.0);
+        recent.push((a, at));
+    }
+}
+
 #[derive(Default)]
 struct Router {
     /// The setting is on, the second screen is on, and the export exists.
@@ -309,7 +321,7 @@ fn apply() {
     if moved.is_empty() {
         return;
     }
-    ROUTER.with(|r| r.borrow_mut().recent.extend(moved));
+    ROUTER.with(|r| record_recent(&mut r.borrow_mut().recent, moved));
     if Some(target) != marquee {
         release_contacts();
     }
@@ -496,11 +508,27 @@ mod tests {
     #[test]
     fn a_recent_assignment_is_not_repeated_until_it_settles() {
         let t0 = Instant::now();
-        let recent = [((10, MAIN), t0)];
+        let mut recent = Vec::new();
+        record_recent(&mut recent, [((10, MAIN), t0)]);
         assert!(!settled(&recent, (10, MAIN), t0 + Duration::from_secs(1)));
         assert!(settled(&recent, (10, TABLET), t0 + Duration::from_secs(1)));
         assert!(settled(&recent, (11, MAIN), t0));
         assert!(settled(&recent, (10, MAIN), t0 + SETTLE));
+
+        // Moving A -> B replaces A's settle entry so B -> A within SETTLE still runs,
+        // while a lagging duplicate of B is still suppressed.
+        let t1 = t0 + Duration::from_secs(1);
+        record_recent(&mut recent, [((10, TABLET), t1)]);
+        assert!(!settled(
+            &recent,
+            (10, TABLET),
+            t1 + Duration::from_millis(200)
+        ));
+        assert!(settled(
+            &recent,
+            (10, MAIN),
+            t1 + Duration::from_millis(200)
+        ));
     }
 
     #[test]

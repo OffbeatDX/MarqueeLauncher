@@ -44,6 +44,7 @@ struct HatCap {
     link: u16,
     lmin: i32,
     lmax: i32,
+    bit_size: u16,
 }
 
 pub struct HidDev {
@@ -154,6 +155,7 @@ impl HidDev {
                                 link: c.LinkCollection,
                                 lmin: c.LogicalMin,
                                 lmax: c.LogicalMax,
+                                bit_size: c.BitSize,
                             });
                         } else if (0x30..=0x38).contains(&u) {
                             axis_caps.push(AxisCap {
@@ -263,16 +265,7 @@ impl HidDev {
             if !ok {
                 continue;
             }
-            let (mut up, mut right, mut down, mut left) = (false, false, false, false);
-            let positions = (h.lmax - h.lmin + 1).max(1);
-            let v = val as i32 - h.lmin;
-            if v >= 0 && v < positions {
-                let oct = v * 8 / positions;
-                up = oct == 7 || oct == 0 || oct == 1;
-                right = (1..=3).contains(&oct);
-                down = (3..=5).contains(&oct);
-                left = (5..=7).contains(&oct);
-            }
+            let (up, right, down, left) = parse_hat(val, h);
             let base = self.num_buttons + hi * 4;
             self.buttons[base] = up;
             self.buttons[base + 1] = right;
@@ -282,15 +275,36 @@ impl HidDev {
     }
 }
 
+fn parse_hat(val: u32, h: &HatCap) -> (bool, bool, bool, bool) {
+    let raw = if h.lmin < 0 {
+        i64::from(sign_extend(val, h.bit_size))
+    } else {
+        i64::from(val)
+    };
+    let positions = (i64::from(h.lmax) - i64::from(h.lmin) + 1).max(1);
+    let v = raw - i64::from(h.lmin);
+    if v >= 0 && v < positions {
+        let oct = v * 8 / positions;
+        (
+            oct == 7 || oct == 0 || oct == 1,
+            (1..=3).contains(&oct),
+            (3..=5).contains(&oct),
+            (5..=7).contains(&oct),
+        )
+    } else {
+        (false, false, false, false)
+    }
+}
+
 fn normalize(raw: u32, a: &AxisCap) -> f64 {
     let v = if a.lmin < 0 {
         sign_extend(raw, a.bit_size) as f64
     } else {
         raw as f64
     };
-    let span = (a.lmax - a.lmin) as f64;
+    let span = (i64::from(a.lmax) - i64::from(a.lmin)) as f64;
     if span > 0.0 {
-        (((v - a.lmin as f64) / span) * 2.0 - 1.0).clamp(-1.0, 1.0)
+        (((v - f64::from(a.lmin)) / span) * 2.0 - 1.0).clamp(-1.0, 1.0)
     } else {
         0.0
     }
@@ -741,5 +755,63 @@ fn handle_input(lparam: LPARAM, open: &mut HashMap<usize, HidDev>, buf: &mut Vec
         // and all shared `&RAWINPUT` borrows were dropped above.
         let report = unsafe { base.add(data_offset + i * (stride as usize)) };
         dev.parse_report(report, stride);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_handles_full_i32_range_without_overflow() {
+        let cap = AxisCap {
+            usage: 0x30,
+            link: 0,
+            lmin: i32::MIN,
+            lmax: i32::MAX,
+            bit_size: 32,
+        };
+        assert_eq!(normalize(i32::MIN as u32, &cap), -1.0);
+        assert_eq!(normalize(i32::MAX as u32, &cap), 1.0);
+        assert!(normalize(0, &cap).abs() < 1e-6);
+
+        let u16_cap = AxisCap {
+            usage: 0x30,
+            link: 0,
+            lmin: 0,
+            lmax: 65535,
+            bit_size: 16,
+        };
+        assert_eq!(normalize(0, &u16_cap), -1.0);
+        assert_eq!(normalize(65535, &u16_cap), 1.0);
+        assert!(normalize(32768, &u16_cap).abs() < 1e-3);
+    }
+
+    #[test]
+    fn parse_hat_handles_standard_and_extreme_ranges() {
+        let hat = HatCap {
+            link: 0,
+            lmin: 0,
+            lmax: 7,
+            bit_size: 4,
+        };
+        assert_eq!(parse_hat(0, &hat), (true, false, false, false)); // N
+        assert_eq!(parse_hat(2, &hat), (false, true, false, false)); // E
+        assert_eq!(parse_hat(4, &hat), (false, false, true, false)); // S
+        assert_eq!(parse_hat(6, &hat), (false, false, false, true)); // W
+        assert_eq!(parse_hat(8, &hat), (false, false, false, false)); // neutral
+
+        // Full signed 32-bit bounds must not overflow.
+        let wide = HatCap {
+            link: 0,
+            lmin: i32::MIN,
+            lmax: i32::MAX,
+            bit_size: 32,
+        };
+        assert_eq!(
+            parse_hat(i32::MIN as u32, &wide),
+            (true, false, false, false)
+        );
+        assert_eq!(parse_hat(0, &wide), (false, false, true, false));
     }
 }

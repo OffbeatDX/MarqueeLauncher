@@ -62,6 +62,11 @@ pub fn install(window: &slint::Window) {
     window.on_winit_window_event(|window, event| {
         match event {
             WinitEvent::Focused(f) => WINDOW_FOCUSED.store(*f, Ordering::Relaxed),
+            WinitEvent::Moved(_) | WinitEvent::Resized(_) => {
+                if crate::zoom::mark_dirty() {
+                    window.request_redraw();
+                }
+            }
             WinitEvent::KeyboardInput { .. }
             | WinitEvent::MouseInput { .. }
             | WinitEvent::CursorMoved { .. }

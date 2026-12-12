@@ -297,27 +297,33 @@ impl Drop for Mapping {
     }
 }
 
+#[repr(C)]
+struct PositionVtbl([*const c_void; 24]);
+// SAFETY: the vtable only stores immutable function pointers (and nulls).
+unsafe impl Sync for PositionVtbl {}
+
+static POSITION_VTBL: PositionVtbl = {
+    let mut table = [std::ptr::null(); 24];
+    table[17] = position_call as *const c_void;
+    PositionVtbl(table)
+};
+
 // A stable, lock-free IASIO getSamplePosition target, used by driver.rs's RT path.
 #[repr(C)]
 struct Position {
     vtable: *const *const c_void,
-    table: Box<[*const c_void; 24]>,
     position: AtomicU64,
     timestamp: AtomicU64,
 }
-// SAFETY: `vtable` points into the `table` box this struct owns (its heap
-// address is stable), the table holds only fn pointers, and the position
-// fields are atomics.
+// SAFETY: `vtable` points to the immutable static `POSITION_VTBL`, and the
+// remaining fields are atomics.
 unsafe impl Send for Position {}
 // SAFETY: as for Send; nothing is mutated except through the atomics.
 unsafe impl Sync for Position {}
 impl Position {
     fn new() -> Arc<Self> {
-        let mut table = Box::new([std::ptr::null(); 24]);
-        table[17] = position_call as *const c_void;
         Arc::new(Self {
-            vtable: table.as_ptr(),
-            table,
+            vtable: POSITION_VTBL.0.as_ptr(),
             position: AtomicU64::new(0),
             timestamp: AtomicU64::new(0),
         })
@@ -761,8 +767,10 @@ impl Drop for RealtimePriority {
 }
 
 struct HardwareStream {
-    // Release the hardware before any storage its callbacks can still access.
-    driver: Arc<DownstreamDriver>,
+    // Points to `serve()`'s boxed `DownstreamDriver`, which stays at a stable
+    // heap address and is dropped *before* any `HardwareStream` (releasing the
+    // vendor COM object while every callback-reachable box and buffer is live).
+    driver: *const DownstreamDriver,
     map: Arc<Mapping>,
     frames: usize,
     infos: Vec<AsioBufferInfo>,
@@ -771,6 +779,12 @@ struct HardwareStream {
     sequence: AtomicU64,
 }
 static HARDWARE: AtomicPtr<HardwareStream> = AtomicPtr::new(std::ptr::null_mut());
+struct ClearHardware;
+impl Drop for ClearHardware {
+    fn drop(&mut self) {
+        HARDWARE.store(std::ptr::null_mut(), Ordering::Release);
+    }
+}
 // Returns exclusive ownership of this request's completed payload. A late writer
 // retains its slot on timeout; neither cancellation nor the next callback can
 // reclaim FILLING storage while the game is modifying it.
@@ -840,10 +854,11 @@ unsafe fn render(index: i32) {
         return;
     }
     let h = &*ptr;
+    let driver = &*h.driver;
     let seq = h.sequence.fetch_add(1, Ordering::Relaxed);
     let mut pos = AsioSamples::default();
     let mut ts = AsioSamples::default();
-    crate::asio_out::call_get_sample_position(h.driver.obj_ptr(), &mut pos, &mut ts);
+    crate::asio_out::call_get_sample_position(driver.obj_ptr(), &mut pos, &mut ts);
     let completed = request_audio(
         &h.map,
         seq,
@@ -866,7 +881,7 @@ unsafe fn render(index: i32) {
     } else if h.map.block().running.load(Ordering::Acquire) != 0 {
         h.map.block().misses.fetch_add(1, Ordering::Relaxed);
     }
-    let _ = h.driver.output_ready();
+    let _ = driver.output_ready();
 }
 macro_rules! callbacks {($abi:literal)=>{
     unsafe extern $abi fn hw_switch(i:i32,_d:i32){
@@ -972,7 +987,7 @@ unsafe fn encode(src: Option<*const i32>, dst: *mut c_void, n: usize, t: i32) {
     }
 }
 
-fn prepare(driver: Arc<DownstreamDriver>, r: &Request) -> Result<Box<HardwareStream>, String> {
+fn prepare(driver: &DownstreamDriver, r: &Request) -> Result<Box<HardwareStream>, String> {
     if r.frames <= 0 || r.frames as usize > MAX_FRAMES {
         return Err("buffer size outside transport limits".into());
     }
@@ -982,7 +997,7 @@ fn prepare(driver: Arc<DownstreamDriver>, r: &Request) -> Result<Box<HardwareStr
     }
     let mut h = Box::new(HardwareStream {
         map,
-        driver,
+        driver: driver as *const DownstreamDriver,
         frames: r.frames as usize,
         infos: Vec::new(),
         formats: [0; 2],
@@ -995,9 +1010,8 @@ fn prepare(driver: Arc<DownstreamDriver>, r: &Request) -> Result<Box<HardwareStr
         sequence: AtomicU64::new(0),
     });
     let mut rate = 0.0;
-    // SAFETY: live driver (held by `h`); the out-pointer is a local.
-    if unsafe { h.driver.get_sample_rate(&mut rate) } != ASE_OK || !rate.is_finite() || rate <= 0.0
-    {
+    // SAFETY: live driver borrowed from `serve()`; the out-pointer is a local.
+    if unsafe { driver.get_sample_rate(&mut rate) } != ASE_OK || !rate.is_finite() || rate <= 0.0 {
         return Err("hardware sample rate unavailable".into());
     }
     h.map
@@ -1018,7 +1032,7 @@ fn prepare(driver: Arc<DownstreamDriver>, r: &Request) -> Result<Box<HardwareStr
             name: [0; 32],
         };
         // SAFETY: live driver; `ci` is a local.
-        let rc = unsafe { h.driver.get_channel_info(&mut ci) };
+        let rc = unsafe { driver.get_channel_info(&mut ci) };
         if rc != ASE_OK || !supported_format(ci.sample_type) {
             return Err(format!(
                 "unsupported hardware channel {ch} format {} ({rc})",
@@ -1036,10 +1050,7 @@ fn prepare(driver: Arc<DownstreamDriver>, r: &Request) -> Result<Box<HardwareStr
     // after the call. The callbacks are boxed in `h`, which serve keeps (in
     // `stream`, then `retired`) until after the vendor driver is released,
     // because the driver retains that pointer and calls through it.
-    let rc = unsafe {
-        h.driver
-            .create_buffers(h.infos.as_mut_ptr(), 2, r.frames, &mut *h.callbacks)
-    };
+    let rc = unsafe { driver.create_buffers(h.infos.as_mut_ptr(), 2, r.frames, &mut *h.callbacks) };
     if rc != ASE_OK {
         return Err(format!("hardware createBuffers: {rc}"));
     }
@@ -1205,8 +1216,13 @@ fn serve(name: &str, log: &Logger) -> Result<(), String> {
             return Err(e);
         }
     };
+    // Declare stream storage *before* `ds` so even on panic unwind the vendor
+    // COM object is released before any `Box<HardwareStream>`, callback table,
+    // or buffer it could still touch is freed.
+    let mut stream: Option<Box<HardwareStream>> = None;
+    let mut retired: Vec<Box<HardwareStream>> = Vec::new();
     let ds = match crate::asio_out::load_local(&init.name, log) {
-        Ok(d) => Arc::new(d),
+        Ok(d) => Box::new(d),
         Err(e) => {
             send(
                 &mut pipe,
@@ -1219,11 +1235,8 @@ fn serve(name: &str, log: &Logger) -> Result<(), String> {
             return Err(e);
         }
     };
+    let _clear_hardware = ClearHardware;
     send(&mut pipe, &Reply::default())?;
-    let mut stream: Option<Box<HardwareStream>> = None;
-    // Disposed streams: the vendor driver may still reach their callbacks and
-    // buffers (a late asioMessage) until it is released, so free them only then.
-    let mut retired: Vec<Box<HardwareStream>> = Vec::new();
     let result = (|| -> Result<(), String> {
         while let Ok(r) = receive::<Request>(&mut pipe) {
             let mut a = Reply::default();
@@ -1267,7 +1280,7 @@ fn serve(name: &str, log: &Logger) -> Result<(), String> {
                             a.code = ASE_NoMemory;
                             a.error = "too many prepared streams in session".into();
                         } else {
-                            match prepare(ds.clone(), &r) {
+                            match prepare(&ds, &r) {
                                 Ok(s) => stream = Some(s),
                                 Err(e) => {
                                     a.code = ASE_HWMalfunction;
@@ -1277,7 +1290,7 @@ fn serve(name: &str, log: &Logger) -> Result<(), String> {
                         }
                     }
                     "start" => {
-                        if let Some(h) = stream.as_mut() {
+                        if let Some(h) = stream.as_ref() {
                             let mut rate = 0.0;
                             if ds.get_sample_rate(&mut rate) == ASE_OK
                                 && rate.is_finite()
@@ -1294,7 +1307,10 @@ fn serve(name: &str, log: &Logger) -> Result<(), String> {
                                 slot.state.store(FREE, Ordering::Release);
                             }
                             h.map.block().running.store(1, Ordering::Release);
-                            HARDWARE.store(&mut **h, Ordering::Release);
+                            HARDWARE.store(
+                                (&**h as *const HardwareStream).cast_mut(),
+                                Ordering::Release,
+                            );
                             a.code = ds.start();
                             if a.code != ASE_OK {
                                 h.map.block().running.store(0, Ordering::Release);
@@ -1350,6 +1366,11 @@ fn serve(name: &str, log: &Logger) -> Result<(), String> {
             h.map.block().over_budget.load(Ordering::Relaxed)
         ));
     }
+    // Stop new callbacks from loading `HARDWARE` before stopping/disposing,
+    // while keeping every `Box<HardwareStream>` alive at its exact heap address
+    // through `drop(ds)` (COM Release) in case an in-flight callback is still
+    // reading it.
+    HARDWARE.store(std::ptr::null_mut(), Ordering::Release);
     // SAFETY: `ds` is still live; its stop/dispose are idempotent, so repeating
     // what the client already asked for is harmless.
     let stopped = unsafe { ds.stop() };
@@ -1358,25 +1379,10 @@ fn serve(name: &str, log: &Logger) -> Result<(), String> {
     log.info(&format!(
         "disconnect cleanup: stop={stopped}, dispose={disposed}"
     ));
-    // Keep every retained pointer valid through Release, including error paths:
-    // drop all driver handles first (the last one releases the vendor COM
-    // object), and only then the callbacks, buffers and mappings it could reach.
-    HARDWARE.store(std::ptr::null_mut(), Ordering::Release);
-    retired.extend(stream.take());
-    let mut storage = Vec::with_capacity(retired.len());
-    for h in retired {
-        let HardwareStream {
-            driver,
-            map,
-            infos,
-            callbacks,
-            ..
-        } = *h;
-        drop(driver);
-        storage.push((map, infos, callbacks));
-    }
+    drop(_clear_hardware);
     drop(ds);
-    drop(storage);
+    drop(stream);
+    drop(retired);
     drop(device_lock);
     result
 }
@@ -1648,5 +1654,25 @@ mod tests {
             encode(Some(samples.as_ptr()), packed.as_mut_ptr().cast(), 3, 27);
         }
         assert_eq!(packed, [-8388608, 0, 8388607]);
+    }
+
+    #[test]
+    fn position_vtable_reads_atomic_sample_position_and_timestamp() {
+        let pos = Position::new();
+        pos.position.store(0x0123_4567_89ab_cdef, Ordering::Release);
+        pos.timestamp
+            .store(0xfedc_ba98_7654_3210, Ordering::Release);
+        let mut s = AsioSamples::default();
+        let mut t = AsioTimeStamp::default();
+        let rc = unsafe {
+            crate::asio_out::call_get_sample_position(
+                Arc::as_ptr(&pos) as *mut c_void,
+                &mut s,
+                &mut t,
+            )
+        };
+        assert_eq!(rc, ASE_OK);
+        assert_eq!(s.to_u64(), 0x0123_4567_89ab_cdef);
+        assert_eq!(t.to_u64(), 0xfedc_ba98_7654_3210);
     }
 }

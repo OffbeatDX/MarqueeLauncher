@@ -65,7 +65,8 @@ fn set_kv(lines: &mut Vec<String>, section: &str, key: &str, value: &str) -> boo
 }
 
 fn strip_key<'a>(line: &'a str, key: &str) -> Option<&'a str> {
-    if line.len() < key.len() || !line[..key.len()].eq_ignore_ascii_case(key) {
+    let prefix = line.get(..key.len())?;
+    if !prefix.eq_ignore_ascii_case(key) {
         return None;
     }
     let rest = &line[key.len()..];
@@ -202,6 +203,21 @@ mod tests {
         assert!(strip_key("DEFAULT=x", "default").is_some());
         assert!(strip_key("defaulting=x", "default").is_none());
         assert!(strip_key("id=ABC", "id").is_some());
+        // Multi-byte UTF-8 straddling key.len() must not panic.
+        assert!(strip_key(";あ=1", "id").is_none());
+        assert!(strip_key("; don’t edit", "default").is_none());
+        assert!(strip_key("あ", "id").is_none());
+    }
+
+    #[test]
+    fn set_kv_handles_non_ascii_comments_in_section() {
+        let ini = "[dns]\n; don’t change this\ndefault=old.host\n\n[keychip]\n;あ\nid=OLD\n";
+        let mut lines: Vec<String> = ini.split('\n').map(str::to_string).collect();
+        assert!(set_kv(&mut lines, "dns", "default", "new.host"));
+        assert!(set_kv(&mut lines, "keychip", "id", "NEW"));
+        let out = lines.join("\n");
+        assert!(out.contains("default=new.host"));
+        assert!(out.contains("id=NEW"));
     }
 
     #[test]

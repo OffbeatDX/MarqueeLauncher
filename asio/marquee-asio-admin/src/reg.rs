@@ -154,10 +154,51 @@ impl BuildOrder {
     }
 }
 
+/// Optional override for the MarqueeASIO data directory, passed by a non-admin
+/// caller via `--data-dir` so an elevated child under Over-the-Shoulder UAC
+/// (different admin profile) still installs/registers/reports into the invoking
+/// user's `%APPDATA%\MarqueeASIO` instead of the admin account's.
+static DATA_DIR_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+fn data_dir() -> PathBuf {
+    DATA_DIR_OVERRIDE
+        .get()
+        .cloned()
+        .unwrap_or_else(marquee_asio_shared::asio_data_dir)
+}
+
+fn driver_dir() -> PathBuf {
+    data_dir().join("driver")
+}
+
+fn dll_path_x64() -> PathBuf {
+    driver_dir().join(marquee_asio_shared::DLL_NAME_X64)
+}
+
+fn dll_path_x86() -> PathBuf {
+    driver_dir().join(marquee_asio_shared::DLL_NAME_X86)
+}
+
+fn host_path_x64() -> PathBuf {
+    driver_dir().join(marquee_asio_shared::HOST_NAME_X64)
+}
+
+fn host_path_x86() -> PathBuf {
+    driver_dir().join(marquee_asio_shared::HOST_NAME_X86)
+}
+
+fn driver_stamp_path() -> PathBuf {
+    driver_dir().join("driver.json")
+}
+
+fn reg_result_path() -> PathBuf {
+    data_dir().join("asio-reg-result.json")
+}
+
 /// Read the stamp beside the extracted DLLs, if there is one. Absent for a
 /// registration written before stamps existed.
 pub fn driver_stamp() -> Option<DriverStamp> {
-    let json = std::fs::read_to_string(marquee_asio_shared::driver_stamp_path()).ok()?;
+    let json = std::fs::read_to_string(driver_stamp_path()).ok()?;
     serde_json::from_str(&json).ok()
 }
 
@@ -237,10 +278,10 @@ fn is_protected_system_path_with(canonical: &Path, protected_roots: &[PathBuf]) 
     })
 }
 
-fn is_protected_system_path(canonical: &Path) -> bool {
+fn protected_system_roots() -> Vec<PathBuf> {
     #[cfg(windows)]
     {
-        let roots: Vec<PathBuf> = [
+        [
             "SystemRoot",
             "ProgramFiles",
             "ProgramFiles(x86)",
@@ -249,14 +290,118 @@ fn is_protected_system_path(canonical: &Path) -> bool {
         .iter()
         .filter_map(|var| std::env::var_os(var).filter(|v| !v.is_empty()))
         .map(PathBuf::from)
-        .collect();
-        is_protected_system_path_with(canonical, &roots)
+        .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+fn is_protected_system_path(canonical: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        is_protected_system_path_with(canonical, &protected_system_roots())
     }
     #[cfg(not(windows))]
     {
         let _ = canonical;
         false
     }
+}
+
+/// Validate a `--data-dir` path passed on the CLI to an elevated helper.
+///
+/// The elevated child runs with administrator privileges, so an untrusted
+/// `--data-dir` must never be allowed to redirect file writes or COM DLL
+/// registration into a protected system location (either directly or through a
+/// reparse point/junction).
+fn validate_data_dir_override_with(
+    dir: &Path,
+    protected_roots: &[PathBuf],
+) -> Result<PathBuf, String> {
+    if !dir.is_absolute() {
+        return Err("refusing relative --data-dir path".into());
+    }
+    if dir.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        )
+    }) {
+        return Err("refusing non-normalized --data-dir path".into());
+    }
+    let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    if !name.eq_ignore_ascii_case("MarqueeASIO") {
+        return Err(format!(
+            "refusing --data-dir outside MarqueeASIO folder: {}",
+            dir.display()
+        ));
+    }
+    if is_protected_system_path_with(dir, protected_roots) {
+        return Err(format!(
+            "refusing --data-dir in protected system directory: {}",
+            dir.display()
+        ));
+    }
+    for anc in dir.ancestors() {
+        if !anc
+            .components()
+            .any(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            break;
+        }
+        if is_name_surrogate_reparse_point(anc) {
+            let resolved = std::fs::canonicalize(anc).map_err(|_| {
+                format!(
+                    "refusing --data-dir through unresolved reparse point: {}",
+                    anc.display()
+                )
+            })?;
+            if is_protected_system_path_with(&resolved, protected_roots) {
+                return Err(format!(
+                    "refusing --data-dir through reparse point targeting protected directory: {} -> {}",
+                    anc.display(),
+                    resolved.display()
+                ));
+            }
+        }
+    }
+    // Resolve the deepest existing ancestor and check the full effective path.
+    let mut existing = dir;
+    let mut tail = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            break;
+        };
+        existing = parent;
+    }
+    if existing.exists() {
+        let mut resolved = std::fs::canonicalize(existing).map_err(|_| {
+            format!(
+                "refusing --data-dir with unresolvable ancestor: {}",
+                existing.display()
+            )
+        })?;
+        for seg in tail.into_iter().rev() {
+            resolved.push(seg);
+        }
+        if is_protected_system_path_with(&resolved, protected_roots) {
+            return Err(format!(
+                "refusing --data-dir resolving into protected directory: {}",
+                resolved.display()
+            ));
+        }
+    }
+    Ok(dir.to_path_buf())
+}
+
+fn validate_data_dir_override(dir: &Path) -> Result<PathBuf, String> {
+    validate_data_dir_override_with(dir, &protected_system_roots())
 }
 
 fn ensure_safe_asio_dir(dir: &Path) -> Result<(), String> {
@@ -292,7 +437,7 @@ fn ensure_safe_asio_path(target: &Path) -> Result<(), String> {
             target.display()
         ));
     }
-    let root = marquee_asio_shared::asio_data_dir();
+    let root = data_dir();
     if root.is_absolute() {
         if let Ok(rel) = target.strip_prefix(&root) {
             ensure_safe_asio_dir(&root)?;
@@ -314,7 +459,7 @@ fn ensure_safe_asio_path(target: &Path) -> Result<(), String> {
 /// Record that this build's four files are installed. Call after they have
 /// all been replaced: the metadata is read back from the installed files.
 fn write_stamp() {
-    let stamp_path = marquee_asio_shared::driver_stamp_path();
+    let stamp_path = driver_stamp_path();
     if ensure_safe_asio_path(&stamp_path).is_err() {
         return;
     }
@@ -519,23 +664,84 @@ pub struct RegResult {
     pub message: String,
 }
 
+fn parse_cli_args(args: impl IntoIterator<Item = String>) -> Option<(bool, Option<PathBuf>)> {
+    let mut register = None;
+    let mut data_dir = None;
+    let mut iter = args.into_iter();
+    while let Some(a) = iter.next() {
+        match a.as_str() {
+            "--register-asio" => register = Some(true),
+            "--unregister-asio" => register = Some(false),
+            "--data-dir" => {
+                if let Some(p) = iter.next() {
+                    data_dir = Some(PathBuf::from(p));
+                }
+            }
+            _ => {
+                if let Some(p) = a.strip_prefix("--data-dir=") {
+                    data_dir = Some(PathBuf::from(p));
+                }
+            }
+        }
+    }
+    Some((register?, data_dir))
+}
+
+/// Quote a single argument for Windows `CommandLineToArgvW` / `ShellExecuteExW`.
+fn quote_win_arg(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(ch);
+            }
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
 /// If invoked with `--register-asio` / `--unregister-asio`, perform it, write the
 /// result file, and return the process exit code. Otherwise return `None` so
 /// normal startup continues. Called at the very top of `main`.
 pub fn handle_cli() -> Option<i32> {
-    let mut register = None;
-    for a in std::env::args() {
-        match a.as_str() {
-            "--register-asio" => register = Some(true),
-            "--unregister-asio" => register = Some(false),
-            _ => {}
+    let (register, requested_dir) = parse_cli_args(std::env::args())?;
+    let outcome = match requested_dir {
+        Some(dir) => match validate_data_dir_override(&dir) {
+            Ok(valid) => {
+                let _ = DATA_DIR_OVERRIDE.set(valid);
+                if register {
+                    register_driver()
+                } else {
+                    unregister_driver()
+                }
+            }
+            Err(e) => Err(e),
+        },
+        None => {
+            if register {
+                register_driver()
+            } else {
+                unregister_driver()
+            }
         }
-    }
-    let register = register?;
-    let outcome = if register {
-        register_driver()
-    } else {
-        unregister_driver()
     };
     let result = match &outcome {
         Ok(()) => RegResult {
@@ -558,7 +764,7 @@ pub fn handle_cli() -> Option<i32> {
 }
 
 fn write_result(r: &RegResult) {
-    let path = marquee_asio_shared::reg_result_path();
+    let path = reg_result_path();
     if ensure_safe_asio_path(&path).is_err() {
         return;
     }
@@ -567,13 +773,12 @@ fn write_result(r: &RegResult) {
 
 /// Read the result of the most recent elevated run, if any.
 pub fn last_result() -> Option<RegResult> {
-    let json = std::fs::read_to_string(marquee_asio_shared::reg_result_path()).ok()?;
+    let json = std::fs::read_to_string(reg_result_path()).ok()?;
     serde_json::from_str(&json).ok()
 }
 
 /// The four installed driver files and the bytes this build embeds for each.
 fn payload() -> [(PathBuf, &'static [u8]); 4] {
-    use marquee_asio_shared::{dll_path_x64, dll_path_x86, host_path_x64, host_path_x86};
     [
         (dll_path_x64(), DLL_X64),
         (dll_path_x86(), DLL_X86),
@@ -801,9 +1006,7 @@ pub fn auto_update() -> AutoUpdate {
 mod win {
     use super::*;
     use marquee_asio_shared::wide;
-    use marquee_asio_shared::{
-        clsid_inproc_key, dll_path_x64, dll_path_x86, ASIO_REG_KEY, CLSID_STR, DRIVER_DESCRIPTION,
-    };
+    use marquee_asio_shared::{clsid_inproc_key, ASIO_REG_KEY, CLSID_STR, DRIVER_DESCRIPTION};
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND,
         ERROR_SUCCESS, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0,
@@ -1157,14 +1360,20 @@ mod win {
         let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
         // Clear any stale result so a crash in the elevated child cannot look
         // like an earlier run's success.
-        let _ = std::fs::remove_file(marquee_asio_shared::reg_result_path());
+        let _ = std::fs::remove_file(reg_result_path());
         let verb = wide("runas");
         let file = wide(&exe.to_string_lossy());
-        let params = wide(if register {
+        let flag = if register {
             "--register-asio"
         } else {
             "--unregister-asio"
-        });
+        };
+        let dir = data_dir();
+        let params_str = match dir.to_str() {
+            Some(s) if dir.is_absolute() => format!("{flag} --data-dir {}", quote_win_arg(s)),
+            _ => flag.to_string(),
+        };
+        let params = wide(&params_str);
 
         // SAFETY: `SHELLEXECUTEINFOW` is a POD C struct; all-zero is valid before setting fields.
         let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
@@ -1897,6 +2106,88 @@ mod tests {
         assert!(ensure_safe_asio_path(&link.join("marquee_asio_x64.dll")).is_ok());
 
         let _ = std::fs::remove_dir(&link);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_args_parse_register_and_data_dir() {
+        let args = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        assert_eq!(parse_cli_args(args(&["app.exe"])), None);
+        assert_eq!(
+            parse_cli_args(args(&["app.exe", "--register-asio"])),
+            Some((true, None))
+        );
+        assert_eq!(
+            parse_cli_args(args(&[
+                "app.exe",
+                "--register-asio",
+                "--data-dir",
+                r"C:\Users\Alice\AppData\Roaming\MarqueeASIO",
+            ])),
+            Some((
+                true,
+                Some(PathBuf::from(r"C:\Users\Alice\AppData\Roaming\MarqueeASIO"))
+            ))
+        );
+        assert_eq!(
+            parse_cli_args(args(&[
+                "app.exe",
+                "--unregister-asio",
+                r"--data-dir=C:\Users\John Doe\AppData\Roaming\MarqueeASIO",
+            ])),
+            Some((
+                false,
+                Some(PathBuf::from(
+                    r"C:\Users\John Doe\AppData\Roaming\MarqueeASIO"
+                ))
+            ))
+        );
+    }
+
+    #[test]
+    fn quote_win_arg_preserves_spaces_quotes_and_trailing_backslashes() {
+        assert_eq!(
+            quote_win_arg(r"C:\Users\John Doe\AppData\Roaming\MarqueeASIO"),
+            r#""C:\Users\John Doe\AppData\Roaming\MarqueeASIO""#
+        );
+        assert_eq!(quote_win_arg(r"C:\Trailing\"), r#""C:\Trailing\\""#);
+        assert_eq!(quote_win_arg(r#"a\"b"#), r#""a\\\"b""#);
+    }
+
+    #[test]
+    fn validate_data_dir_override_enforces_boundaries() {
+        let roots = vec![
+            PathBuf::from(r"C:\Windows"),
+            PathBuf::from(r"C:\Program Files"),
+            PathBuf::from(r"C:\Program Files (x86)"),
+            PathBuf::from(r"C:\ProgramData"),
+        ];
+        // Legitimate user MarqueeASIO folder under temp dir.
+        let dir = scratch("override");
+        let valid = dir.join("MarqueeASIO");
+        assert_eq!(
+            validate_data_dir_override_with(&valid, &roots).as_deref(),
+            Ok(valid.as_path())
+        );
+
+        // Relative, parent-dir traversal, wrong leaf name, and protected paths are rejected.
+        assert!(validate_data_dir_override_with(Path::new("MarqueeASIO"), &roots).is_err());
+        assert!(
+            validate_data_dir_override_with(&dir.join("..").join("MarqueeASIO"), &roots).is_err()
+        );
+        assert!(validate_data_dir_override_with(&dir.join("OtherDir"), &roots).is_err());
+        #[cfg(windows)]
+        {
+            assert!(
+                validate_data_dir_override_with(Path::new(r"C:\Windows\MarqueeASIO"), &roots)
+                    .is_err()
+            );
+            assert!(validate_data_dir_override_with(
+                Path::new(r"C:\ProgramData\MarqueeASIO"),
+                &roots
+            )
+            .is_err());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -15,16 +15,27 @@
 //! frame and re-applies.
 
 use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use slint::ComponentHandle;
 
 use crate::AppWindow;
 pub use marquee_core::zoom::{index_of, labels, zoom_for, CHOICES};
 
+static DIRTY: AtomicBool = AtomicBool::new(false);
+
 thread_local! {
     /// The setting currently applied (0 = Auto), and the factor it produced.
     static SETTING: Cell<u32> = const { Cell::new(0) };
     static APPLIED: Cell<f32> = const { Cell::new(0.0) };
+}
+
+/// Note that the window moved or resized, so [`keep`] re-checks the monitor's
+/// dimensions on the next frame (even when two monitors share the same DPI and
+/// Windows doesn't fire a DPI change). Returns `true` when flipping from clean
+/// to dirty so callers request at most one redraw per frame.
+pub fn mark_dirty() -> bool {
+    !DIRTY.swap(true, Ordering::Relaxed)
 }
 
 /// Apply the interface-size setting to the main window. Before the native
@@ -34,6 +45,7 @@ pub fn apply(app: &AppWindow, setting: u32) {
     let Some((os_scale, mon_w, mon_h)) = monitor_metrics(app) else {
         return;
     };
+    DIRTY.store(false, Ordering::Relaxed);
     let factor = os_scale * zoom_for(setting, mon_w / os_scale, mon_h / os_scale);
     APPLIED.with(|a| a.set(factor));
     if (app.window().scale_factor() - factor).abs() > 0.001 {
@@ -53,11 +65,13 @@ pub fn apply(app: &AppWindow, setting: u32) {
 
 /// Called every frame. Applies the zoom once the native window exists (the
 /// winit backend only creates it when the event loop starts, so the call at
-/// startup can come too early), and re-applies after Windows reset the scale
-/// factor on a DPI change, which otherwise silently undoes the zoom.
+/// startup can come too early), re-applies after Windows reset the scale
+/// factor on a DPI change, and re-evaluates after a move/resize (which can
+/// move the window onto a same-DPI monitor with different resolution).
 pub fn keep(app: &AppWindow) {
+    let dirty = DIRTY.swap(false, Ordering::Relaxed);
     let applied = APPLIED.with(|a| a.get());
-    if applied == 0.0 || (app.window().scale_factor() - applied).abs() > 0.001 {
+    if dirty || applied == 0.0 || (app.window().scale_factor() - applied).abs() > 0.001 {
         apply(app, SETTING.with(|s| s.get()));
     }
 }
@@ -114,4 +128,19 @@ fn monitor_metrics(app: &AppWindow) -> Option<(f32, f32, f32)> {
             ))
         })
         .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mark_dirty_coalesces_until_cleared() {
+        DIRTY.store(false, Ordering::Relaxed);
+        assert!(mark_dirty());
+        assert!(!mark_dirty());
+        assert!(DIRTY.swap(false, Ordering::Relaxed));
+        assert!(mark_dirty());
+        DIRTY.store(false, Ordering::Relaxed);
+    }
 }

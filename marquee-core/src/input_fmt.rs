@@ -5,15 +5,22 @@ pub fn pretty_pad(input: &str) -> String {
     if input.is_empty() {
         return "—".to_string();
     }
-    match input.chars().next() {
-        Some('b') => format!("Btn {}", &input[1..]),
-        Some('a') => {
-            let neg = input.ends_with('-');
-            let idx = &input[1..input.len().saturating_sub(1)];
-            format!("Axis {idx}{}", if neg { "−" } else { "+" })
+    if let Some(rest) = input.strip_prefix('b') {
+        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+            return format!("Btn {rest}");
         }
-        _ => input.to_string(),
+    } else if let Some(rest) = input.strip_prefix('a') {
+        if let Some(idx) = rest.strip_suffix('-') {
+            if !idx.is_empty() && idx.bytes().all(|b| b.is_ascii_digit()) {
+                return format!("Axis {idx}−");
+            }
+        } else if let Some(idx) = rest.strip_suffix('+') {
+            if !idx.is_empty() && idx.bytes().all(|b| b.is_ascii_digit()) {
+                return format!("Axis {idx}+");
+            }
+        }
     }
+    input.to_string()
 }
 
 /// Format a keyboard binding string (`ArrowLeft`, `Ctrl+Shift+F12`) for legends.
@@ -154,5 +161,23 @@ mod tests {
     fn combo_lone_modifier_or_empty_is_none() {
         assert_eq!(combo_from_keystroke("shift", true, false, false), None);
         assert_eq!(combo_from_keystroke("", false, false, false), None);
+    }
+
+    #[test]
+    fn pretty_pad_formats_valid_and_survives_malformed_tokens() {
+        assert_eq!(pretty_pad(""), "—");
+        assert_eq!(pretty_pad("b0"), "Btn 0");
+        assert_eq!(pretty_pad("b12"), "Btn 12");
+        assert_eq!(pretty_pad("a0+"), "Axis 0+");
+        assert_eq!(pretty_pad("a12-"), "Axis 12−");
+        // Malformed / hand-edited tokens must not panic or corrupt output.
+        assert_eq!(pretty_pad("a"), "a");
+        assert_eq!(pretty_pad("a+"), "a+");
+        assert_eq!(pretty_pad("a-"), "a-");
+        assert_eq!(pretty_pad("a0"), "a0");
+        assert_eq!(pretty_pad("a0−"), "a0−");
+        assert_eq!(pretty_pad("b"), "b");
+        assert_eq!(pretty_pad("bfoo"), "bfoo");
+        assert_eq!(pretty_pad("hat0"), "hat0");
     }
 }
