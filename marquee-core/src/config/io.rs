@@ -1,9 +1,60 @@
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use super::paths::{config_dir, ensure_parent};
+
+/// Paths that existed on disk but could not be read (e.g. locked by an AV/sync
+/// tool). Never overwrite them with defaults until a later load succeeds.
+static PROTECTED: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
+
+pub(super) fn is_protected(path: &Path) -> bool {
+    PROTECTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .is_some_and(|s| s.contains(path))
+}
+
+fn mark_protected(path: &Path) {
+    PROTECTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_or_insert_with(HashSet::new)
+        .insert(path.to_path_buf());
+}
+
+fn clear_protected(path: &Path) {
+    if let Some(set) = PROTECTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_mut()
+    {
+        set.remove(path);
+    }
+}
+
+fn free_sibling(path: &Path, suffix: &str) -> PathBuf {
+    let first = sibling(path, suffix);
+    if !first.exists() {
+        return first;
+    }
+    let (stem, ext) = suffix.rsplit_once('.').unwrap_or((suffix, ""));
+    for n in 2..100 {
+        let candidate = if ext.is_empty() {
+            sibling(path, &format!("{stem}.{n}"))
+        } else {
+            sibling(path, &format!("{stem}.{n}.{ext}"))
+        };
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    first
+}
 
 pub trait PersistedFile: Serialize + DeserializeOwned + Default {
     const FILE_NAME: &'static str;
@@ -50,17 +101,20 @@ impl LoadProblem {
 /// follows a failed load can't replace it. A rename can fail for the reason the
 /// read did (another program holding the file open), so a copy is tried next.
 fn quarantine(path: &Path, suffix: &str, name: &'static str, why: &str) -> LoadProblem {
-    let dst = sibling(path, suffix);
+    let dst = free_sibling(path, suffix);
     let kept = std::fs::rename(path, &dst).or_else(|_| std::fs::copy(path, &dst).map(drop));
     match &kept {
         Ok(()) => log::warn!(
             "{name}: {why}; moved to {} and loaded defaults",
             dst.display()
         ),
-        Err(e) => log::error!(
-            "{name}: {why}; couldn't move it to {} ({e}); loaded defaults",
-            dst.display()
-        ),
+        Err(e) => {
+            mark_protected(path);
+            log::error!(
+                "{name}: {why}; couldn't move it to {} ({e}); left untouched and loaded defaults",
+                dst.display()
+            );
+        }
     }
     LoadProblem {
         file: name,
@@ -114,21 +168,24 @@ pub fn load_path_reporting<T: PersistedFile>(
 /// `Ok(None)` when there is no file. An `Err` has already been quarantined.
 fn try_load<T: PersistedFile>(path: &Path) -> Result<Option<T>, LoadProblem> {
     let name = T::FILE_NAME;
+    clear_protected(path);
 
     // Only a missing file means "start fresh". Any other read failure (a scanner
-    // or sync client holding the file at boot, an ACL problem) must not look like
-    // a fresh install: the caller writes a default baseline over anything that
-    // isn't known-good, which would replace the user's real library.
+    // or sync client holding the file at boot, an ACL problem) leaves the file
+    // untouched and protected from writes rather than replacing it with defaults.
     let bytes = match read_with_retry(path) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
-            return Err(quarantine(
-                path,
-                "unreadable.json",
-                name,
-                &format!("couldn't be read ({e})"),
-            ));
+            mark_protected(path);
+            log::error!(
+                "{name}: couldn't be read ({e}); left untouched at {} and loaded defaults",
+                path.display()
+            );
+            return Err(LoadProblem {
+                file: name,
+                kept_as: None,
+            });
         }
     };
     // Hand-editing is a supported recovery path, and some editors add a BOM.
@@ -257,6 +314,11 @@ pub fn save_path<T: PersistedFile>(
 /// then temp + fsync + rename. Shared by the synchronous `save_path` and the
 /// background config writer so both honor the same durability guarantees.
 pub(crate) fn write_bytes(path: &Path, bytes: &[u8], known_good: &mut bool) -> Result<(), String> {
+    if is_protected(path) {
+        return Err(
+            "original file couldn't be loaded; resolve it and choose Settings > Reload".into(),
+        );
+    }
     ensure_parent(path);
     if *known_good && path.exists() {
         let _ = std::fs::copy(path, sibling(path, "bak"));

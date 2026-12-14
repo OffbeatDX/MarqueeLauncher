@@ -10,6 +10,7 @@ pub use migrate::{migrate_and_save, needs_migration};
 pub use paths::*;
 pub use schema::*;
 
+use io::PersistedFile;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
@@ -63,6 +64,24 @@ pub fn report_save(label: &str, result: Result<(), String>) {
     }
 }
 
+impl ServerProfile {
+    /// Connection fields required when saving or assigning this profile.
+    /// A blank keychip preserves the value already in segatools.ini.
+    pub fn validate_connection(&self) -> Result<(), &'static str> {
+        if crate::segatools::host_of(&self.url).is_empty() {
+            return Err("Enter a server address with a host name or IP address.");
+        }
+        if self.segatools {
+            if self.keychip.chars().any(char::is_control) {
+                return Err("Remove control characters from the keychip.");
+            }
+        } else if self.pcbid.trim().is_empty() || self.pcbid.chars().any(char::is_control) {
+            return Err("Enter a valid PCBID for the spice2x server.");
+        }
+        Ok(())
+    }
+}
+
 impl Config {
     pub fn save_settings(&mut self) -> Result<(), String> {
         io::save_file(&self.settings, &mut self.known_good.settings)
@@ -79,17 +98,17 @@ impl Config {
     // what moves off the event loop. `flush_saves()` forces these out on quit/launch.
     pub fn queue_settings(&self) -> Result<(), String> {
         let bytes = serde_json::to_vec_pretty(&self.settings).map_err(|e| e.to_string())?;
-        saver::queue(saver::Which::Settings, bytes);
+        saver::queue(config_dir().join(Settings::FILE_NAME), bytes);
         Ok(())
     }
     pub fn queue_library(&self) -> Result<(), String> {
         let bytes = serde_json::to_vec_pretty(&self.library).map_err(|e| e.to_string())?;
-        saver::queue(saver::Which::Library, bytes);
+        saver::queue(config_dir().join(Library::FILE_NAME), bytes);
         Ok(())
     }
     pub fn queue_stats(&self) -> Result<(), String> {
         let bytes = serde_json::to_vec_pretty(&self.stats).map_err(|e| e.to_string())?;
-        saver::queue(saver::Which::Stats, bytes);
+        saver::queue(config_dir().join(Stats::FILE_NAME), bytes);
         Ok(())
     }
 
@@ -238,7 +257,20 @@ fn seed_play_days(stats: &mut Stats) {
 /// Force all pending debounced config writes to disk synchronously. Called on quit
 /// and before launching a game so a hard power-cut can't lose committed edits.
 pub fn flush_saves() {
-    saver::flush();
+    let _ = saver::flush_checked();
+}
+
+/// [`flush_saves`], returning any per-file errors so exit/reload can warn before proceeding.
+pub fn flush_saves_checked() -> Result<(), Vec<String>> {
+    saver::flush_checked()
+}
+
+/// Flush pending saves and re-read config from disk.
+pub fn reload() -> Result<Config, String> {
+    if let Err(errors) = flush_saves_checked() {
+        return Err(errors.join("\n"));
+    }
+    Ok(load())
 }
 
 /// Background saves that failed since the last call (see `saver`): the UI
@@ -261,14 +293,16 @@ fn load_from(dir: &Path) -> Config {
     cfg.settings = settings;
     cfg.library = library;
     cfg.stats = stats;
+    // Capture the fresh-install signal before fixups/baseline writes flip the flags.
+    let fresh = !cfg.known_good.settings
+        && !cfg.known_good.library
+        && settings_problem.is_none()
+        && library_problem.is_none();
     cfg.load_problems = [settings_problem, library_problem, stats_problem]
         .iter()
         .flatten()
         .map(io::LoadProblem::message)
         .collect();
-
-    // Capture the fresh-install signal before fixups/baseline writes flip the flags.
-    let fresh = !cfg.known_good.settings && !cfg.known_good.library;
 
     seed_play_days(&mut cfg.stats);
     let (fixed_library, fixed_stats) = fixup_ids(&mut cfg);
@@ -289,19 +323,19 @@ fn load_from(dir: &Path) -> Config {
     // Legacy games.json users are importing an existing library, not first-running.
     cfg.first_run = fresh && !pending_legacy;
     if !pending_legacy {
-        if !cfg.known_good.settings {
+        if !cfg.known_good.settings && !io::is_protected(&dir.join(Settings::FILE_NAME)) {
             report_save(
                 "settings",
                 io::save_in(dir, &cfg.settings, &mut cfg.known_good.settings),
             );
         }
-        if !cfg.known_good.library {
+        if !cfg.known_good.library && !io::is_protected(&dir.join(Library::FILE_NAME)) {
             report_save(
                 "library",
                 io::save_in(dir, &cfg.library, &mut cfg.known_good.library),
             );
         }
-        if !cfg.known_good.stats {
+        if !cfg.known_good.stats && !io::is_protected(&dir.join(Stats::FILE_NAME)) {
             report_save(
                 "stats",
                 io::save_in(dir, &cfg.stats, &mut cfg.known_good.stats),
@@ -418,7 +452,10 @@ pub fn migrate_asio_settings(s: &mut Settings, asio: &marquee_asio_shared::Share
         }
     });
     // Durably, before the fields that fed it are cleared below.
-    asio.flush();
+    if let Err(e) = asio.flush_checked() {
+        log::warn!("asio: couldn't flush migrated settings ({e}); keeping legacy fields");
+        return false;
+    }
 
     s.asio_downstream_driver = d.asio_downstream_driver;
     s.asio_buffer_frames = d.asio_buffer_frames;
@@ -1167,18 +1204,17 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_file_is_moved_aside_not_treated_as_fresh() {
+    fn unreadable_file_is_left_alone_not_treated_as_fresh() {
         // A directory where the file should be: exists, but read() fails with
-        // something other than NotFound. The caller's baseline write must not
-        // land on top of the original.
+        // something other than NotFound. Leave it untouched and refuse writes.
         let dir = temp_dir("unreadable");
         let path = dir.join(Settings::FILE_NAME);
         std::fs::create_dir_all(&path).unwrap();
         let mut kg = true;
-        let _ = io::load_path::<Settings>(&path, &mut kg);
+        let loaded = io::load_path::<Settings>(&path, &mut kg);
         assert!(!kg);
-        assert!(dir.join("settings.json.unreadable.json").exists());
-        assert!(!path.exists());
+        assert!(path.is_dir());
+        assert!(io::save_path(&path, &loaded, &mut kg).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -8,7 +8,7 @@ pub fn has_ini(dir: &Path) -> bool {
 
 pub fn host_of(url: &str) -> String {
     let s = url.trim();
-    if s.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    if url.chars().any(char::is_control) || s.chars().any(char::is_whitespace) {
         return String::new();
     }
     let s = s.split_once("://").map(|(_, rest)| rest).unwrap_or(s);
@@ -17,11 +17,33 @@ pub fn host_of(url: &str) -> String {
         .rsplit_once('@')
         .map(|(_, rest)| rest)
         .unwrap_or(authority);
-    let host = if let Some(rest) = hostport.strip_prefix('[') {
-        rest.split_once(']').map(|(h, _)| h).unwrap_or("")
+    let (host, suffix) = if let Some(rest) = hostport.strip_prefix('[') {
+        let Some((host, suffix)) = rest.split_once(']') else {
+            return String::new();
+        };
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return String::new();
+        }
+        (host, suffix)
     } else {
-        hostport.split_once(':').map(|(h, _)| h).unwrap_or(hostport)
+        let end = hostport.find(':').unwrap_or(hostport.len());
+        let (host, suffix) = hostport.split_at(end);
+        if host.trim_matches('.').is_empty()
+            || host
+                .chars()
+                .any(|c| !c.is_alphanumeric() && !matches!(c, '-' | '_' | '.'))
+        {
+            return String::new();
+        }
+        (host, suffix)
     };
+    if !suffix.is_empty()
+        && !suffix
+            .strip_prefix(':')
+            .is_some_and(|s| s.parse::<u16>().is_ok_and(|p| p > 0))
+    {
+        return String::new();
+    }
     host.to_string()
 }
 
@@ -87,11 +109,19 @@ pub fn patch_dns(text: &str, host: &str) -> Option<String> {
     set_kv(&mut lines, "dns", "default", host).then(|| lines.join(nl))
 }
 
-pub fn apply_server(folder: &Path, url: &str, keychip: &str) -> Result<(), String> {
+pub(crate) fn validate_server(url: &str, keychip: &str) -> Result<String, String> {
     let host = host_of(url);
     if host.is_empty() {
-        return Err("The selected server has no host in its URL.".into());
+        return Err("Check the segatools server address in Settings.".into());
     }
+    if keychip.chars().any(char::is_control) {
+        return Err("The selected server's keychip contains invalid characters.".into());
+    }
+    Ok(host)
+}
+
+pub fn apply_server(folder: &Path, url: &str, keychip: &str) -> Result<(), String> {
+    let host = validate_server(url, keychip)?;
     let ini = folder.join(INI_NAME);
     let text =
         std::fs::read_to_string(&ini).map_err(|e| format!("Can't read {}: {e}", ini.display()))?;
@@ -103,9 +133,6 @@ pub fn apply_server(folder: &Path, url: &str, keychip: &str) -> Result<(), Strin
 
     let mut changed = set_kv(&mut lines, "dns", "default", &host);
     let keychip = keychip.trim();
-    if keychip.chars().any(|c| c.is_control()) {
-        return Err("The selected server's keychip contains invalid characters.".into());
-    }
     if !keychip.is_empty() {
         changed |= set_kv(&mut lines, "keychip", "id", keychip);
     }
@@ -115,15 +142,10 @@ pub fn apply_server(folder: &Path, url: &str, keychip: &str) -> Result<(), Strin
 
     let mut bak = ini.clone().into_os_string();
     bak.push(".bak");
-    let _ = std::fs::copy(&ini, std::path::PathBuf::from(bak));
+    std::fs::copy(&ini, std::path::PathBuf::from(bak))
+        .map_err(|e| format!("Can't back up {}: {e}", ini.display()))?;
     marquee_asio_shared::atomic_write(&ini, lines.join(nl).as_bytes())
-        .map_err(|e| format!("Can't write {}: {e}", ini.display()))?;
-    if keychip.is_empty() {
-        log::info!("segatools.ini [dns] default → {host}");
-    } else {
-        log::info!("segatools.ini [dns] default → {host}, [keychip] id updated");
-    }
-    Ok(())
+        .map_err(|e| format!("Can't write {}: {e}", ini.display()))
 }
 
 #[cfg(test)]
@@ -137,6 +159,21 @@ mod tests {
         assert_eq!(host_of("192.168.1.10"), "192.168.1.10");
         assert_eq!(host_of("  aime.local  "), "aime.local");
         assert_eq!(host_of(""), "");
+    }
+
+    #[test]
+    fn invalid_server_fields_are_rejected_before_io() {
+        for address in [
+            "http://:80",
+            "[::1]junk",
+            "host:invalid",
+            "host:99999",
+            "bad;host",
+            "host\r\n",
+        ] {
+            assert!(validate_server(address, "").is_err(), "{address}");
+        }
+        assert!(validate_server("aime.local", "KEY\n").is_err());
     }
 
     #[test]

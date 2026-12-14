@@ -48,18 +48,13 @@ pub fn config_dir() -> PathBuf {
 /// Portable-vs-roaming config resolution, decided once per process:
 ///
 /// 0. If `MARQUEE_CONFIG_DIR` is set and non-empty, use that directory directly.
-/// 1. Probe the exe's directory and up to 4 ancestors, then the working directory
-///    and up to 2 ancestors, for an existing `settings.json` / `library.json` /
-///    `stats.json`. First hit wins → portable mode, config lives next to (or above)
-///    the exe.
-/// 2. No hint found → `%APPDATA%\MarqueeLauncher`, falling back to the exe's
-///    directory if that is unavailable.
-///
-/// Footgun to be aware of: the ancestor probe means a stray `settings.json` in a
-/// directory *above* the exe (e.g. a parent "Games" folder) captures the config dir
-/// for every launch from that tree. If the launcher seems to load someone else's
-/// config, check the ancestors of the exe for leftover config files — the chosen
-/// dir is logged at startup ("config_dir=…").
+/// 1. The exe's directory if it has a launcher config file (or a broken one
+///    with a config file's name, so portable setups aren't silently redirected).
+/// 2. Up to 4 ancestors of the exe's directory, then the working directory and
+///    up to 2 ancestors, ONLY if the file parses as a launcher config file (so
+///    another app's `settings.json` cannot hijack the config directory).
+/// 3. `%APPDATA%\MarqueeLauncher`, falling back to the exe's directory if that
+///    is unavailable.
 fn resolve_config_dir() -> PathBuf {
     // Safety net: unit tests must NEVER read or write the live config. Without this,
     // any test that reaches config_dir() (e.g. through save_*/fixup_ids) falls through
@@ -71,21 +66,76 @@ fn resolve_config_dir() -> PathBuf {
         return PathBuf::from(env_dir);
     }
     let base = base_dir();
+    if has_launcher_config(&base, true) {
+        return base;
+    }
     let cwd = std::env::current_dir().unwrap_or_default();
-    let is_hint = |d: &Path| {
-        d.join("settings.json").exists()
-            || d.join("library.json").exists()
-            || d.join("stats.json").exists()
-    };
     if let Some(dir) = base
         .ancestors()
-        .take(5)
+        .skip(1)
+        .take(4)
         .chain(cwd.ancestors().take(3))
-        .find(|d| is_hint(d))
+        .find(|d| has_launcher_config(d, false))
     {
         return dir.to_path_buf();
     }
     roaming_dir().unwrap_or(base)
+}
+
+fn has_launcher_config(dir: &Path, accept_unparseable: bool) -> bool {
+    const FILES: [&str; 3] = ["settings.json", "library.json", "stats.json"];
+    const SETTINGS_KEYS: [&str; 6] = [
+        "second_screen",
+        "force_stop_hotkey",
+        "update_before_launch",
+        "kiosk_pin",
+        "ui_zoom",
+        "marquee_tile_scale",
+    ];
+    for name in FILES {
+        let path = dir.join(name);
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > 32 * 1024 * 1024 {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            if accept_unparseable {
+                return true;
+            }
+            continue;
+        };
+        let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+        let parsed = std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|s| json5::from_str::<serde_json::Value>(s).ok());
+        let Some(val) = parsed else {
+            if accept_unparseable {
+                return true;
+            }
+            continue;
+        };
+        let Some(obj) = val.as_object() else {
+            continue;
+        };
+        if !obj
+            .get("version")
+            .and_then(serde_json::Value::as_u64)
+            .is_some_and(|v| v >= 1)
+        {
+            continue;
+        }
+        let matches = match name {
+            "settings.json" => SETTINGS_KEYS.iter().any(|k| obj.contains_key(*k)),
+            "library.json" => obj.contains_key("games") || obj.contains_key("servers"),
+            _ => obj.get("games").is_some_and(serde_json::Value::is_object),
+        };
+        if matches {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn log_path() -> PathBuf {

@@ -23,7 +23,12 @@ pub fn mono_font() -> &'static str {
 
 /// Open a folder in Explorer, or a file in its default app.
 pub fn open_path(path: &Path) {
-    open_with_verb(path, "open");
+    open_path_with_result(path, |_| {});
+}
+
+/// Report shell acceptance, including failure to start the worker.
+pub fn open_path_with_result(path: &Path, done: impl FnOnce(Result<(), String>) + Send + 'static) {
+    open_with_verb(path, "open", done);
 }
 
 /// Open an existing directory in Explorer (never runs executables or URIs).
@@ -31,11 +36,15 @@ pub fn open_folder(dir: &Path) -> Result<(), String> {
     if !dir.is_dir() {
         return Err(format!("Folder not found: {}", dir.display()));
     }
-    open_with_verb(dir, "explore");
+    open_with_verb(dir, "explore", |_| {});
     Ok(())
 }
 
-fn open_with_verb(path: &Path, verb_name: &'static str) {
+fn open_with_verb(
+    path: &Path,
+    verb_name: &'static str,
+    done: impl FnOnce(Result<(), String>) + Send + 'static,
+) {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::System::Com::{
         CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
@@ -44,6 +53,8 @@ fn open_with_verb(path: &Path, verb_name: &'static str) {
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
     let path = path.to_path_buf();
+    let callback = std::sync::Arc::new(std::sync::Mutex::new(Some(done)));
+    let worker = callback.clone();
     let spawned = std::thread::Builder::new()
         .name("open-path".into())
         .spawn(move || {
@@ -71,11 +82,31 @@ fn open_with_verb(path: &Path, verb_name: &'static str) {
                 r
             };
             // Values up to 32 are errors (SE_ERR_* / ERROR_*).
-            if code <= 32 {
+            let result = if code <= 32 {
                 log::warn!("open_path failed for {} (code {code})", path.display());
+                Err(format!(
+                    "Windows could not open {} (code {code})",
+                    path.display()
+                ))
+            } else {
+                Ok(())
+            };
+            if let Some(done) = worker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                done(result);
             }
         });
     if let Err(e) = spawned {
         log::warn!("open_path: couldn't start a thread: {e}");
+        if let Some(done) = callback
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            done(Err(e.to_string()));
+        }
     }
 }

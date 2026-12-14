@@ -89,6 +89,7 @@ pub struct Settings {
     #[serde(skip_serializing_if = "is_zero_u32")]
     pub kiosk_unlock_secs: u32,
     pub relaunch_on_crash: bool,
+    pub launcher_updates: bool,
     /// Interface sounds (src/sound/). Off by default: an experiment.
     pub ui_sounds: bool,
     /// Index into `sound::LEVELS`; out of range falls back to the default.
@@ -153,6 +154,7 @@ impl Default for Settings {
             kiosk_pin: String::new(),
             kiosk_unlock_secs: 0,
             relaunch_on_crash: false,
+            launcher_updates: false,
             ui_sounds: false,
             ui_sound_level: crate::sound::DEFAULT_LEVEL,
             ignored_pads: Vec::new(),

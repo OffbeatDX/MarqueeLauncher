@@ -27,20 +27,23 @@ fn library_empty_or_missing(dir: &Path) -> bool {
         return true;
     }
     match std::fs::read_to_string(&path) {
-        Ok(t) => serde_json::from_str::<Library>(&t)
+        Ok(t) => serde_json::from_str::<Library>(t.trim_start_matches('\u{feff}'))
             .map(|lib| lib.games.is_empty() && lib.servers.is_empty())
-            .unwrap_or(true),
-        Err(_) => true,
+            .unwrap_or(false),
+        Err(_) => false,
     }
 }
 
 pub fn migrate_from_path(path: &Path) -> Result<Config, String> {
     let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let old: Value = json5::from_str(&text).map_err(|e| format!("parse games.json: {e}"))?;
+    let old: Value = json5::from_str(text.trim_start_matches('\u{feff}'))
+        .map_err(|e| format!("parse games.json: {e}"))?;
     let old = old.as_object().ok_or("games.json root must be an object")?;
 
-    let settings = build_settings(old);
-    let (library, stats) = build_library_and_stats(old)?;
+    let mut settings = build_settings(old);
+    let (library, mut stats) = build_library_and_stats(old)?;
+    super::validate_settings(&mut settings);
+    super::seed_play_days(&mut stats);
 
     Ok(Config {
         settings,
@@ -126,6 +129,7 @@ fn build_settings(old: &serde_json::Map<String, Value>) -> Settings {
         theme: str_field(old, "theme", "Dark"),
         // The legacy format had no interface-size setting: start on Auto.
         ui_zoom: 0,
+        launcher_updates: false,
         fullscreen: bool_field(old, "fullscreen", true),
         update_before_launch: bool_field(old, "updateBeforeLaunch", true),
         include_pre_releases: bool_field(old, "includePreReleases", false),
