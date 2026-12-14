@@ -57,6 +57,7 @@ Only these:
 | **Import from Steam** | Steam's servers, for the cover art of the games you import |
 | **spice2x updates** (on by default) | GitHub, before a spice2x game starts, for the latest spice2x release. A download is checked against its published checksum before it is used. Turn it off for all games with **Settings > spice2x > Check for updates before launch**, or for one game in its editor |
 | **Server status** | TCP reachability checks against the spice2x / segatools server URLs you configured |
+| **Launcher update notices** (off by default) | GitHub, on an explicit check or at startup if enabled. Opening a release uses your browser |
 
 ## Where your data is kept
 
@@ -66,13 +67,20 @@ Only these:
 | Cover art cache (safe to delete) | `%LOCALAPPDATA%\MarqueeLauncher` |
 | Marquee ASIO's settings, logs and driver | `%APPDATA%\MarqueeASIO` |
 
-**Portable.** If `settings.json`, `library.json` or `stats.json` is beside the program, that
-folder is used instead. Copy the three files there to make a portable copy.
+**Portable.** Copy the launcher's `settings.json`, `library.json` and `stats.json` beside
+the program. Check `launcher.log` to confirm which folder it uses.
+
+**Recovery.** Unreadable files stay in place. Close any program holding the file open
+and choose **Settings > Reload**. To restore a backup, quit, copy the folder somewhere safe,
+then copy the `.bak` file back to the original filename.
 
 **Moving to another PC.** Quit the launcher and copy the settings folder to the same place
 there. Games are known by their paths, so keep them where they were.
 
 ## Updating and removing
+
+In **Settings → General**, use **Check now** for a one-time GitHub release check or opt
+into startup checks. The launcher only notifies you; you choose when to download a release.
 
 **To update**, quit the launcher and replace the files with the new ones. Your settings are
 kept. A registered Marquee ASIO driver updates itself the next time either program starts.

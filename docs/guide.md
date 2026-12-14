@@ -10,10 +10,56 @@ All bindings are remappable in the **Controls** panel. Plug in a controller, cli
 controller** (or follow the quick-bind prompt), and set your buttons or turntable/knob axes.
 
 - Drag tiles in the carousel to reorder games.
+- Press **Up** from the carousel to reach filters and sorting. Move left or right, then
+  press **Launch** to apply a filter or change the sort order. **Down** returns to the games.
+  When more filters are available, use the arrows at the ends of the row to browse them.
+- On the session recap, move between **Close** and **Play again** to pause the countdown.
+  **Play again** returns to the game you just finished, even if a search on the second screen
+  changed the selection. The launcher clears filters if needed to show that game.
 - Everything in Settings (including Audio and the kiosk PIN) and in the editors can be reached with
   a controller: move with your nav/page binds (or `↑`/`↓` on a keyboard) and use Launch to select.
   On a volume slider, select to grab it, use left/right to adjust, and select or Back to release.
 - A global **force-stop hotkey** is available only when **running the launcher elevated**.
+  If Windows rejects a new shortcut, your previous binding stays active. If Controls shows
+  **Unavailable** at startup, choose a different shortcut or free the saved one and select **Reload**.
+
+## Updates
+
+In **Settings → General**, select **Check now** to check GitHub for a stable Marquee Launcher
+release once. **Check for launcher updates at startup** is off by default. Turn it on to check
+automatically each time you start the launcher. **View release** opens the official release page
+in your browser; the launcher never downloads or installs its own updates.
+
+Automatic spice2x checks reuse a successful result for six hours per release channel.
+While checking or downloading, choose **Cancel** to stop the request or **Launch installed
+version** to play without waiting. Once installation starts, let it finish before closing
+the launcher. **Interface scale** changes the size of the main window’s text and controls.
+
+## Preparing a game
+
+The launcher checks the selected server before starting an update. A spice2x game
+needs a spice2x profile with a service address and PCBID. Choose **Use segatools.ini**
+to leave the server configured by a segatools game untouched. Reassign games before
+changing the type of a server they use.
+
+While **Preparing launch** is visible, use **Cancel launch**, Escape or Back to
+cancel. A disk operation already in progress may need to finish before you can retry.
+If a game exits immediately with an error, the launcher displays the exit code
+even when the session was too short for a recap.
+
+## Steam and script launches
+
+For a script that starts a separate program, enter that program's executable name in
+**Game process**. Steam launches check the installation and candidate programs first.
+
+When the launcher is waiting for a game, **Cancel wait**, Escape or the controller’s Back
+button stops tracking. Steam or the script may still start the game. Playtime begins when
+the launcher detects the game. If detection fails, check that the correct Steam library is
+configured and review the game’s process name in the editor.
+
+**Stop** is available for a game the launcher started directly or can verify as its child.
+For Steam and other handoffs where ownership is uncertain, exit from the game itself.
+The launcher will return when the tracked process exits.
 
 ## Elevation
 
@@ -62,14 +108,15 @@ Set it up in **Settings → Audio**:
 3. Optionally pick a **Loopback to** device to mirror to (for example `CABLE Input`, then capture
    `CABLE Output` in OBS).
 
-Then point the game at it in that game's launch arguments:
+Then select the driver in the game's launch arguments. For IIDX, use
 
 ```text
 -iidxsounddevice asio -iidxasio "Marquee ASIO"
 ```
 
-(`-sdvxasio "Marquee ASIO"` for SDVX.) Installing alone changes nothing — the game has to select
-the driver.
+For SDVX, use `-sdvxasio "Marquee ASIO"`. The launcher uses these arguments to decide
+whether to prepare Marquee ASIO before starting a game. Games without either selection
+and spice2x configuration sessions skip that step.
 
 **Volume:** separate sliders for output and loopback sit on the touchscreen next to the
 quick-launch tiles and in Settings. They apply immediately to a running game. 100% is unity and
@@ -90,5 +137,16 @@ which both apps read and write. Move a fader in one and the other follows.
 - `%APPDATA%\MarqueeLauncher`: config (`settings.json`, `library.json`, `stats.json`), `launcher.log`, and `spice-cache`.
 - `%APPDATA%\MarqueeASIO`: everything belonging to the driver — `asio-settings.json`, `asio.json`, `asio-status.json`, `asio-driver.log`, `asio-host-<pid>.log`, and `driver\` (registered driver DLLs, audio hosts, and `driver.json`).
 - `%LOCALAPPDATA%\MarqueeLauncher`: downscaled covers/banners (`art-cache`) and fetched Steam art (`steam-art`).
-- **Portable mode:** if `settings.json`, `library.json`, or `stats.json` already exists beside the
-  executable, that folder is used instead of `%APPDATA%\MarqueeLauncher`.
+- **Portable mode** uses launcher configuration beside the executable. Check the first lines of
+  `launcher.log` to see which folder the launcher selected and why.
+
+### Recovering settings
+
+If a file is locked, close the program holding it. The launcher leaves unreadable files
+untouched so defaults do not overwrite them. A damaged file may be moved aside under the name
+shown in the warning. With the launcher closed, copy the folder somewhere safe before
+restoring a repaired file or a `.bak` copy to its original name.
+
+**Reload** flushes pending edits before reading the files from disk; if a save fails, reload
+is cancelled and your edits remain in memory. Closing either window uses the same kiosk PIN
+check as the power button.

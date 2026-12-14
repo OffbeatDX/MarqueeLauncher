@@ -33,8 +33,9 @@ carousel.
   auto-relaunch on crash, server reachability indicators, and non-elevated default execution
   ([details](docs/guide.md#elevation)).
 - **Portable and quiet.** Runs from any folder (place `settings.json` / `library.json` beside the
-  binary for portable mode) and only touches the network for Steam art, opt-in spice2x updates, and
-  reachability checks against servers you configure.
+  binary for portable mode). Network features include Steam art, spice2x updates, server
+  reachability checks and an optional launcher release check. The launcher never installs
+  its own updates.
 
 Full setup and configuration reference in the [user guide](docs/guide.md).
 
