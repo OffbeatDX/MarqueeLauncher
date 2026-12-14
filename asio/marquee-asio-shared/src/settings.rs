@@ -29,10 +29,20 @@
 //! shared-memory block in [`volume`](crate::volume), which reaches a driver
 //! already running inside a game. This file is what makes them survive a
 //! restart, and what the *next* launch is built from.
+//!
+//! # Bounded saves
+//!
+//! A save waits on two things it doesn't control: a save already running in
+//! this process, and the peer app's cross-process file lock. Neither wait may
+//! be unbounded — the launcher flushes on the UI thread right before a launch,
+//! and a peer stuck mid-save must not freeze it. Each save attempt therefore
+//! gives up after [`SAVE_TIMEOUT`]. A save that fails or times out keeps the
+//! edit queued (folding in anything edited meanwhile), records the error for
+//! [`SharedSettings::take_error`], and the background writer retries it.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::SystemTime;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
@@ -46,7 +56,19 @@ pub const BUFFER_CHOICES: &[u32] = &[0, 16, 32, 64, 128, 256, 512, 1024, 2048];
 
 /// How long to coalesce writes. Long enough that a fader drag is one write,
 /// short enough that the peer app sees the change on its next poll.
-const DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(250);
+const DEBOUNCE: Duration = Duration::from_millis(250);
+
+/// Longest one save attempt may wait, in total, for a save already in flight
+/// in this process and for the peer app's file lock. A healthy save holds the
+/// lock for one small read + fsync'd write, so this only trips when the peer
+/// is wedged — and then the caller (a launch) should go on without it.
+const SAVE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Pause before the background writer retries a failed save.
+const RETRY_BACKOFF: Duration = Duration::from_secs(1);
+
+/// How often a contended lock is re-tried while waiting for it.
+const LOCK_POLL: Duration = Duration::from_millis(10);
 
 /// The user's ASIO settings, shared by every app that fronts the driver.
 ///
@@ -174,7 +196,7 @@ struct State {
     last_written: u64,
     /// Last write failure, for [`SharedSettings::take_error`].
     error: Option<String>,
-    stop: bool,
+    shutdown_deadline: Option<Instant>,
     /// A write merged in a peer's change the UI hasn't shown yet.
     merged_for_ui: bool,
 }
@@ -186,6 +208,8 @@ struct Inner {
     cv: Condvar,
     /// Serializes writes, so `flush` waits for one already in flight.
     io: Mutex<()>,
+    /// Bound on one save attempt ([`SAVE_TIMEOUT`]; shorter in tests).
+    timeout: Duration,
 }
 
 /// Handle to the shared settings: a cached current value, a coalescing writer
@@ -223,14 +247,46 @@ fn merge(base: &AsioSettings, value: &AsioSettings, disk: AsioSettings) -> AsioS
     merged
 }
 
+/// Sleep one poll interval before re-trying a contended lock, or fail with
+/// `TimedOut` once `deadline` has passed. Never sleeps past the deadline.
+fn wait_for_retry(deadline: Instant, what: &str) -> std::io::Result<()> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("timed out waiting for {what}"),
+        ));
+    }
+    std::thread::sleep(LOCK_POLL.min(deadline - now));
+    Ok(())
+}
+
 // Lock a sibling file, not the replaced JSON inode. Closing the handle releases
 // the OS lock on crash. Both UI processes serialize read/merge/replace together.
 struct FileLock {
     _file: std::fs::File,
     #[cfg(not(windows))]
-    _guard: std::sync::MutexGuard<'static, ()>,
+    path: PathBuf,
 }
-fn lock_file(path: &Path) -> std::io::Result<FileLock> {
+
+#[cfg(not(windows))]
+static HELD_LOCKS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+#[cfg(not(windows))]
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        HELD_LOCKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|p| p != &self.path);
+    }
+}
+
+/// Take the cross-process settings lock, giving up with `TimedOut` at
+/// `deadline`. Always makes at least one attempt, so an already-passed
+/// deadline still succeeds on an uncontended lock.
+fn lock_file(path: &Path, deadline: Instant) -> std::io::Result<FileLock> {
+    const WHAT: &str = "another app to finish saving ASIO settings";
     if let Some(p) = path.parent() {
         std::fs::create_dir_all(p)?;
     }
@@ -244,39 +300,51 @@ fn lock_file(path: &Path) -> std::io::Result<FileLock> {
     {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::{
-            Storage::FileSystem::{LockFileEx, LOCKFILE_EXCLUSIVE_LOCK},
+            Foundation::ERROR_LOCK_VIOLATION,
+            Storage::FileSystem::{LockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY},
             System::IO::OVERLAPPED,
         };
-        // SAFETY: OVERLAPPED is plain integers and pointers; all-zero is its
-        // documented initial state.
-        let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
-        // SAFETY: `file` is open for the whole call, and `ov` outlives it: the
-        // handle isn't opened for overlapped I/O, so LockFileEx blocks until the
-        // lock is taken and never touches `ov` after it returns.
-        if unsafe {
-            LockFileEx(
-                file.as_raw_handle(),
-                LOCKFILE_EXCLUSIVE_LOCK,
-                0,
-                1,
-                0,
-                &mut ov,
-            )
-        } == 0
-        {
-            return Err(std::io::Error::last_os_error());
+        loop {
+            // SAFETY: OVERLAPPED is plain integers and pointers; all-zero is
+            // its documented initial state.
+            let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+            // SAFETY: `file` is open for the whole call, and `ov` outlives it:
+            // the handle isn't opened for overlapped I/O, so LockFileEx
+            // completes synchronously and never touches `ov` after it returns.
+            // FAIL_IMMEDIATELY makes a contended lock return at once instead of
+            // blocking forever on a peer that never lets go.
+            let locked = unsafe {
+                LockFileEx(
+                    file.as_raw_handle(),
+                    LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                    0,
+                    1,
+                    0,
+                    &mut ov,
+                )
+            } != 0;
+            if locked {
+                return Ok(FileLock { _file: file });
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(ERROR_LOCK_VIOLATION as i32) {
+                return Err(err);
+            }
+            wait_for_retry(deadline, WHAT)?;
         }
-        Ok(FileLock { _file: file })
     }
     #[cfg(not(windows))]
     {
-        static LOCK: Mutex<()> = Mutex::new(());
-        Ok(FileLock {
-            _file: file,
-            _guard: LOCK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        })
+        let path = path.with_extension("lock");
+        loop {
+            let mut held = HELD_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+            if !held.contains(&path) {
+                held.push(path.clone());
+                return Ok(FileLock { _file: file, path });
+            }
+            drop(held);
+            wait_for_retry(deadline, WHAT)?;
+        }
     }
 }
 
@@ -288,14 +356,47 @@ impl Inner {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Write the queued edit, if any. Returns false if the write failed (the
-    /// edit is queued again for a retry).
-    fn write_pending(&self) -> bool {
-        let _io = self.io.lock().unwrap_or_else(|e| e.into_inner());
+    /// Record a failed save for [`SharedSettings::take_error`] and return the
+    /// same message for the caller.
+    fn record_error(&self, s: &mut State, e: &std::io::Error) -> String {
+        let msg = format!("Couldn't save ASIO settings: {e}");
+        s.error = Some(msg.clone());
+        msg
+    }
+
+    /// Write the queued edit, if any, giving up at `deadline`. On failure the
+    /// edit stays queued for a retry and the error is both recorded for
+    /// [`SharedSettings::take_error`] and returned.
+    fn write_pending(&self, deadline: Instant) -> Result<(), String> {
+        // Inert: nothing on disk to write to. Keep the in-memory value only.
+        if self.path.as_os_str().is_empty() {
+            self.state().pending = None;
+            return Ok(());
+        }
+        // Wait for a save already running here, but not past the deadline: it
+        // may itself be waiting on the peer's file lock. Our edit stays queued
+        // either way, so whoever finishes (or the writer's retry) carries it.
+        let _io = loop {
+            match self.io.try_lock() {
+                Ok(guard) => break guard,
+                Err(TryLockError::Poisoned(p)) => break p.into_inner(),
+                Err(TryLockError::WouldBlock) => {
+                    if let Err(e) = wait_for_retry(deadline, "an ASIO settings save in progress") {
+                        // Nothing pending means the in-flight save holds every
+                        // edit we know of; only report if ours is still waiting.
+                        let mut s = self.state();
+                        if s.pending.is_none() && !s.in_flight {
+                            return Ok(());
+                        }
+                        return Err(self.record_error(&mut s, &e));
+                    }
+                }
+            }
+        };
         let edit = {
             let mut s = self.state();
             let Some(edit) = s.pending.take() else {
-                return true;
+                return Ok(());
             };
             s.in_flight = true;
             edit
@@ -303,7 +404,7 @@ impl Inner {
         // Lock, read, merge and replace without holding `state`: the file lock
         // can wait on the other app, and the write ends in an fsync.
         let result = (|| -> std::io::Result<(AsioSettings, Option<SystemTime>)> {
-            let _lock = lock_file(&self.path)?;
+            let _lock = lock_file(&self.path, deadline)?;
             let disk = match std::fs::read_to_string(&self.path) {
                 // Treat corrupt on-disk settings like `read()` does (defaults)
                 // so subsequent edits overwrite and heal the file instead of retrying forever.
@@ -339,10 +440,10 @@ impl Inner {
                         s.current = rebased;
                     }
                 }
-                true
+                Ok(())
             }
             Err(e) => {
-                s.error = Some(format!("Couldn't save ASIO settings: {e}"));
+                let msg = self.record_error(&mut s, &e);
                 // Requeue, folding in anything edited meanwhile: `newer.base`
                 // is `edit.value`, so edit.base -> newer.value covers both.
                 s.pending = Some(match s.pending.take() {
@@ -352,7 +453,10 @@ impl Inner {
                         value: newer.value,
                     },
                 });
-                false
+                // The writer may be idle (it only wakes on a new edit); make
+                // sure it picks the requeued edit up for a retry.
+                self.cv.notify_one();
+                Err(msg)
             }
         }
     }
@@ -379,12 +483,13 @@ impl SharedSettings {
                     seen: None,
                     last_written: 0,
                     error: None,
-                    stop: true,
+                    shutdown_deadline: Some(Instant::now()),
                     merged_for_ui: false,
                 }),
                 path: PathBuf::new(),
                 cv: Condvar::new(),
                 io: Mutex::new(()),
+                timeout: SAVE_TIMEOUT,
             }),
             writer: None,
         }
@@ -392,6 +497,10 @@ impl SharedSettings {
 
     /// Load from an explicit path (tests, and anything relocating the file).
     pub fn load_from(path: PathBuf) -> Self {
+        Self::load_with_timeout(path, SAVE_TIMEOUT)
+    }
+
+    fn load_with_timeout(path: PathBuf, timeout: Duration) -> Self {
         let mut current = AsioSettings::read(&path).unwrap_or_default();
         current.normalize();
         let inner = Arc::new(Inner {
@@ -402,12 +511,13 @@ impl SharedSettings {
                 seen: mtime_of(&path),
                 last_written: 0,
                 error: None,
-                stop: false,
+                shutdown_deadline: None,
                 merged_for_ui: false,
             }),
             path,
             cv: Condvar::new(),
             io: Mutex::new(()),
+            timeout,
         });
         let w = inner.clone();
         let writer = std::thread::Builder::new()
@@ -509,8 +619,21 @@ impl SharedSettings {
     /// Write any queued change now instead of waiting out the debounce, and
     /// wait for a write already in flight. Called before a launch hands the
     /// settings to the driver, and on exit.
+    ///
+    /// Bounded like every save (see the module docs); a failure is not lost —
+    /// the edit stays queued for the writer to retry and the error surfaces
+    /// through [`Self::take_error`]. Use [`Self::flush_checked`] to act on it.
     pub fn flush(&self) {
-        self.inner.write_pending();
+        let _ = self.flush_checked();
+    }
+
+    /// [`Self::flush`], reporting whether the file now holds everything this
+    /// process has set. `Err` carries the same message [`Self::take_error`]
+    /// will return; the edit stays queued and the background writer retries
+    /// it, so a launch can proceed with [`Self::get`] and the file catches up.
+    pub fn flush_checked(&self) -> Result<(), String> {
+        self.inner
+            .write_pending(Instant::now() + self.inner.timeout)
     }
 
     // ---- Live volume: shared by every app that fronts the driver ----
@@ -572,10 +695,12 @@ impl SharedSettings {
 
 impl Drop for SharedSettings {
     fn drop(&mut self) {
-        self.inner.state().stop = true;
+        self.inner.state().shutdown_deadline = Some(Instant::now() + self.inner.timeout);
         self.inner.cv.notify_all();
         // The writer flushes a queued change before it exits, so a value set
-        // moments before shutdown still reaches disk.
+        // moments before shutdown still reaches disk. That last save is
+        // bounded too: a peer holding the lock costs at most one timeout here,
+        // and then the edit is dropped rather than hanging shutdown.
         if let Some(w) = self.writer.take() {
             let _ = w.join();
         } else {
@@ -588,27 +713,29 @@ fn writer_loop(inner: &Inner) {
     loop {
         {
             let mut s = inner.state();
-            while s.pending.is_none() && !s.stop {
+            while s.pending.is_none() && s.shutdown_deadline.is_none() {
                 s = inner.cv.wait(s).unwrap_or_else(|e| e.into_inner());
-            }
-            if s.stop {
-                drop(s);
-                inner.write_pending();
-                return;
             }
             // Coalesce a burst into one write, waking immediately on stop/Drop.
             let (s, _) = inner
                 .cv
-                .wait_timeout_while(s, DEBOUNCE, |s| !s.stop)
+                .wait_timeout_while(s, DEBOUNCE, |s| s.shutdown_deadline.is_none())
                 .unwrap_or_else(|e| e.into_inner());
+            let shutdown = s.shutdown_deadline;
             drop(s);
+            if let Some(deadline) = shutdown {
+                let _ = inner.write_pending(deadline);
+                return;
+            }
         }
-        if !inner.write_pending() {
-            // Back off after an I/O error rather than spin on the retry, waking immediately on stop.
+        if inner.write_pending(Instant::now() + inner.timeout).is_err() {
+            // Back off after an I/O error or lock timeout rather than spin on
+            // the retry, waking immediately on stop. The edit stays queued, so
+            // the next loop retries it.
             let s = inner.state();
             let _ = inner
                 .cv
-                .wait_timeout_while(s, std::time::Duration::from_secs(1), |s| !s.stop);
+                .wait_timeout_while(s, RETRY_BACKOFF, |s| s.shutdown_deadline.is_none());
         }
     }
 }
@@ -672,7 +799,7 @@ mod tests {
         let a = SharedSettings::load_from(path.clone());
         // Stand in for the other app mid-write: the writer thread will block
         // on this lock with the first edit in flight.
-        let held = lock_file(&path).unwrap();
+        let held = lock_file(&path, Instant::now()).unwrap();
         a.set(|s| s.output_volume = 40);
         std::thread::sleep(DEBOUNCE + std::time::Duration::from_millis(150));
         let started = std::time::Instant::now();
@@ -683,7 +810,7 @@ mod tests {
         );
         assert_eq!(a.poll(), None, "poll must not read the file mid-write");
         drop(held);
-        a.flush();
+        a.flush_checked().expect("flush after the lock is released");
         let disk = AsioSettings::read(&path).unwrap();
         assert_eq!((disk.output_volume, disk.buffer_frames), (40, 256));
         let now = a.get();
@@ -691,6 +818,155 @@ mod tests {
         drop(a);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("lock"));
+    }
+
+    fn cleanup(path: &Path) {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(path.with_extension("lock"));
+    }
+
+    /// Poll `f` until it holds or `limit` passes.
+    fn eventually(limit: Duration, mut f: impl FnMut() -> bool) -> bool {
+        let end = Instant::now() + limit;
+        while Instant::now() < end {
+            if f() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        f()
+    }
+
+    #[test]
+    fn lock_file_times_out_instead_of_blocking() {
+        let path = temp_path("lock-timeout");
+        let held = lock_file(&path, Instant::now()).unwrap();
+        let started = Instant::now();
+        let err = lock_file(&path, Instant::now() + Duration::from_millis(100))
+            .err()
+            .expect("a held lock must not be granted twice");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        let waited = started.elapsed();
+        assert!(
+            waited >= Duration::from_millis(90),
+            "gave up early: {waited:?}"
+        );
+        assert!(
+            waited < Duration::from_secs(1),
+            "waited too long: {waited:?}"
+        );
+        drop(held);
+        // Released: even a passed deadline gets the one attempt it needs.
+        assert!(lock_file(&path, Instant::now()).is_ok());
+        cleanup(&path);
+    }
+
+    #[test]
+    fn flush_checked_is_bounded_and_keeps_the_edit_queued() {
+        let path = temp_path("flush-timeout");
+        let a = SharedSettings::load_with_timeout(path.clone(), Duration::from_millis(100));
+        let held = lock_file(&path, Instant::now()).unwrap();
+        a.set(|s| s.output_volume = 44);
+
+        let started = Instant::now();
+        let err = a.flush_checked().expect_err("peer holds the lock");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "flush_checked blocked for {:?}",
+            started.elapsed()
+        );
+        assert!(err.contains("timed out"), "{err}");
+        // The error is also there for the UI's take_error poll.
+        assert!(a.take_error().is_some_and(|e| e.contains("timed out")));
+        // The edit is kept, and still shields it from a stale file.
+        assert_eq!(a.get().output_volume, 44);
+        assert_eq!(a.poll(), None);
+        assert!(AsioSettings::read(&path).is_none(), "nothing reached disk");
+
+        // Edits made while the save is stuck fold into the retry.
+        a.set(|s| s.buffer_frames = 256);
+        // Plain flush() stays compatible: bounded, no result.
+        let started = Instant::now();
+        a.flush();
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        drop(held);
+        // The writer thread may be mid-attempt, so allow a few bounded tries.
+        assert!(
+            eventually(Duration::from_secs(3), || a.flush_checked().is_ok()),
+            "flush never succeeded after the lock was released"
+        );
+        let disk = AsioSettings::read(&path).unwrap();
+        assert_eq!((disk.output_volume, disk.buffer_frames), (44, 256));
+        drop(a);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn writer_retries_a_failed_save_once_the_lock_frees() {
+        let path = temp_path("writer-retry");
+        let a = SharedSettings::load_with_timeout(path.clone(), Duration::from_millis(100));
+        let held = lock_file(&path, Instant::now()).unwrap();
+        a.set(|s| s.loopback_volume = 61);
+
+        // The background save times out and reports it...
+        assert!(
+            eventually(Duration::from_secs(3), || a.take_error().is_some()),
+            "background save never reported the lock timeout"
+        );
+        assert_eq!(a.get().loopback_volume, 61);
+
+        // ...then, with no further edits or flushes, retries on its own.
+        drop(held);
+        assert!(
+            eventually(Duration::from_secs(5), || {
+                AsioSettings::read(&path).is_some_and(|d| d.loopback_volume == 61)
+            }),
+            "writer never retried the queued edit"
+        );
+        drop(a);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn drop_is_bounded_while_a_peer_holds_the_lock() {
+        let path = temp_path("drop-bounded");
+        let held = lock_file(&path, Instant::now()).unwrap();
+        let started = Instant::now();
+        {
+            let a = SharedSettings::load_with_timeout(path.clone(), Duration::from_millis(100));
+            a.set(|s| s.output_volume = 12);
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "drop hung on the peer's lock for {:?}",
+            started.elapsed()
+        );
+        drop(held);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn flush_checked_with_nothing_queued_is_ok() {
+        let path = temp_path("flush-idle");
+        let a = SharedSettings::load_from(path.clone());
+        assert_eq!(a.flush_checked(), Ok(()));
+        a.set(|s| s.output_volume = 5);
+        assert_eq!(a.flush_checked(), Ok(()));
+        assert_eq!(a.flush_checked(), Ok(()));
+        assert!(a.take_error().is_none());
+        assert_eq!(AsioSettings::read(&path).unwrap().output_volume, 5);
+        drop(a);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn inert_flush_checked_succeeds_without_touching_disk() {
+        let s = SharedSettings::inert();
+        s.set(|s| s.output_volume = 9);
+        assert_eq!(s.flush_checked(), Ok(()));
+        assert!(s.take_error().is_none());
+        assert_eq!(s.get().output_volume, 9);
     }
 
     #[cfg(windows)]

@@ -1054,8 +1054,10 @@ mod win {
                     if GetLastError() == ERROR_ACCESS_DENIED {
                         return Err("Another app is registering the driver right now.".into());
                     }
-                    // Other mutex-creation error — proceed unserialized rather than refusing outright.
-                    return Ok(RegLock(std::ptr::null_mut()));
+                    return Err(format!(
+                        "Could not lock driver installation: {}",
+                        std::io::Error::last_os_error()
+                    ));
                 }
                 match WaitForSingleObject(h, timeout_ms) {
                     // WAIT_ABANDONED too: the previous holder died mid-run, so
@@ -1322,10 +1324,11 @@ mod win {
         let Ok(_lock) = RegLock::acquire_within(500) else {
             return AutoUpdate::Deferred;
         };
-        // Again under the lock: the other app may have just done it, or
-        // installed a newer build.
-        if folder_status() != RegStatus::UpdatePending {
-            return AutoUpdate::Current;
+        // Again under the lock: registration may have changed while waiting.
+        match status() {
+            RegStatus::UpdatePending => {}
+            RegStatus::Stale(_) => return AutoUpdate::NeedsElevation,
+            _ => return AutoUpdate::Current,
         }
         match install(&outdated()) {
             Ok(()) => {
