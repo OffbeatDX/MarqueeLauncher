@@ -2,9 +2,8 @@
 //! buffer size, the elevated register/unregister flow, and keeping an already
 //! registered driver on this build's version ([`auto_update_driver`]).
 //!
-//! Selection callbacks re-enumerate endpoints to map the picked index back to an
-//! endpoint id — the list is tiny and selections are rare, and it avoids holding
-//! a stale device snapshot between opens.
+//! Selection callbacks resolve indices against the displayed snapshot, even
+//! if the hardware has changed since the picker opened.
 //!
 //! # Sharing with the tray app
 //!
@@ -15,8 +14,8 @@
 //! wiring module whose return value has to be kept alive.
 
 use crate::state::State;
-use crate::ui_model::toast;
-use crate::{asio_reg, audiodev, ui_model, AppWindow, Audio, ToastKind};
+use crate::ui_model::{audio, toast};
+use crate::{asio_reg, AppWindow, Audio, ToastKind};
 use slint::ComponentHandle;
 
 /// How often to check `asio-settings.json` for changes made by the tray app.
@@ -44,34 +43,50 @@ thread_local! {
     static UPDATE_DEFERRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+fn worker_result<T>(
+    name: &str,
+    work: impl FnOnce() -> Result<T, String> + std::panic::UnwindSafe,
+) -> Result<T, String> {
+    std::panic::catch_unwind(work).unwrap_or_else(|_| Err(format!("{name} worker panicked")))
+}
+
+fn run_worker<T: Send + 'static>(
+    app: &AppWindow,
+    name: &'static str,
+    work: impl FnOnce() -> Result<T, String> + Send + std::panic::UnwindSafe + 'static,
+    finish: fn(slint::Weak<AppWindow>, Result<T, String>),
+) {
+    let weak = app.as_weak();
+    if let Err(e) = std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            let result = worker_result(name, work);
+            let _ = slint::invoke_from_event_loop(move || finish(weak, result));
+        })
+    {
+        finish(app.as_weak(), Err(format!("Couldn't start {name}: {e}")));
+    }
+}
+
 /// Bring an already-registered driver up to this build's version, on a worker
 /// thread. No elevation involved (see `marquee_asio_admin::reg::auto_update`);
 /// a driver that isn't registered is left alone.
 #[cfg(windows)]
 pub(crate) fn auto_update_driver(app: &AppWindow) {
-    if UPDATE_IN_FLIGHT.with(|f| f.replace(true)) {
+    if audio::is_headless(app) || UPDATE_IN_FLIGHT.with(|f| f.replace(true)) {
         return;
     }
-    let aw = app.as_weak();
-    std::thread::spawn(move || {
-        let result = asio_reg::auto_update();
-        let _ = slint::invoke_from_event_loop(move || {
-            UPDATE_IN_FLIGHT.with(|f| f.set(false));
-            if let Some(app) = aw.upgrade() {
-                report_update(&app, result);
-            }
-        });
-    });
+    run_worker(
+        app,
+        "ASIO update",
+        || Ok(asio_reg::auto_update()),
+        finish_update,
+    );
 }
 
-/// Update the driver right now, on this thread: a game about to launch must
-/// load this build's driver, not the one from before an app update.
 #[cfg(windows)]
-pub(crate) fn auto_update_driver_now(app: &AppWindow) {
-    if UPDATE_IN_FLIGHT.with(|f| f.get()) {
-        return;
-    }
-    report_update(app, asio_reg::auto_update());
+pub(crate) fn driver_updating() -> bool {
+    UPDATE_IN_FLIGHT.with(|f| f.get())
 }
 
 /// Marquee ASIO is a Windows driver: nothing to keep up to date elsewhere.
@@ -79,26 +94,45 @@ pub(crate) fn auto_update_driver_now(app: &AppWindow) {
 pub(crate) fn auto_update_driver(_app: &AppWindow) {}
 
 #[cfg(not(windows))]
-pub(crate) fn auto_update_driver_now(_app: &AppWindow) {}
+pub(crate) fn driver_updating() -> bool {
+    false
+}
 
 #[cfg(windows)]
-fn report_update(app: &AppWindow, result: asio_reg::AutoUpdate) {
+fn finish_update(weak: slint::Weak<AppWindow>, result: Result<asio_reg::AutoUpdate, String>) {
+    UPDATE_IN_FLIGHT.with(|f| f.set(false));
+    let result = result.unwrap_or_else(asio_reg::AutoUpdate::Failed);
     UPDATE_DEFERRED.with(|d| d.set(result == asio_reg::AutoUpdate::Deferred));
+    let Some(app) = weak.upgrade() else { return };
     match result {
         asio_reg::AutoUpdate::Updated => {
-            toast(app, ToastKind::Success, "Marquee ASIO driver updated")
+            toast(&app, ToastKind::Success, "Marquee ASIO driver updated")
         }
         asio_reg::AutoUpdate::Failed(e) => toast(
-            app,
+            &app,
             ToastKind::Error,
             format!("Couldn't update Marquee ASIO driver: {e}"),
         ),
         _ => {}
     }
-    ui_model::refresh_asio_reg_status(app);
+    audio::refresh_asio_reg_status(&app);
 }
 
 pub(crate) fn install(app: &AppWindow, st: &State) -> slint::Timer {
+    install_callbacks(app, st);
+    // An app update may have shipped a newer driver than the registered one.
+    auto_update_driver(app);
+    watch_timer(app, st)
+}
+
+pub(super) fn install_headless(app: &AppWindow, st: &State) -> slint::Timer {
+    audio::set_headless(app);
+    install_callbacks(app, st);
+    // Keep config save error reporting active even without a driver.
+    watch_timer(app, st)
+}
+
+fn install_callbacks(app: &AppWindow, st: &State) {
     let State { volume, asio, .. } = st;
 
     // Volume sliders. These write through to the shared block so a running game
@@ -133,12 +167,14 @@ pub(crate) fn install(app: &AppWindow, st: &State) -> slint::Timer {
             let Some(app) = app_weak.upgrade() else {
                 return;
             };
-            let id = audiodev::id_at(&audiodev::snapshot(), i);
+            let Some(id) = audio::mirror_id(&app, i) else {
+                return;
+            };
             let next = asio.set(|a| {
-                a.mirror_enabled = i > 0 && !id.is_empty();
-                a.mirror_device_id = id.clone();
+                a.mirror_enabled = !id.is_empty();
+                a.mirror_device_id = id;
             });
-            ui_model::apply_audio(&app, &next);
+            audio::sync_selection(&app, &next);
         });
     }
 
@@ -149,12 +185,11 @@ pub(crate) fn install(app: &AppWindow, st: &State) -> slint::Timer {
             let Some(app) = app_weak.upgrade() else {
                 return;
             };
-            let name = asio_reg::list_downstream_drivers()
-                .get(i.max(0) as usize)
-                .cloned()
-                .unwrap_or_default();
-            asio.set(|a| a.output_asio_driver = name.clone());
-            app.global::<Audio>().set_driver_index(i);
+            let Some(name) = audio::driver_name(&app, i) else {
+                return;
+            };
+            let next = asio.set(|a| a.output_asio_driver = name);
+            audio::sync_selection(&app, &next);
         });
     }
 
@@ -189,11 +224,6 @@ pub(crate) fn install(app: &AppWindow, st: &State) -> slint::Timer {
     // settings.json here. It is seeded from it once, by the migration, and
     // owned by AsioSettings afterwards — the launcher has no UI for it, the
     // tray app does, and syncing on every start would stomp what the tray set.
-
-    // An app update may have shipped a newer driver than the registered one.
-    auto_update_driver(app);
-
-    watch_timer(app, st)
 }
 
 /// Watch for changes the *tray app* made and mirror them into the panel, and
@@ -208,6 +238,8 @@ fn watch_timer(app: &AppWindow, st: &State) -> slint::Timer {
     let asio = st.asio.clone();
     #[cfg(windows)]
     let ticks = std::cell::Cell::new(0u32);
+    #[cfg(windows)]
+    let panel_open = std::cell::Cell::new(false);
     timer.start(slint::TimerMode::Repeated, WATCH_INTERVAL, move || {
         let Some(app) = app_weak.upgrade() else {
             return;
@@ -223,10 +255,12 @@ fn watch_timer(app: &AppWindow, st: &State) -> slint::Timer {
         }
 
         #[cfg(windows)]
-        {
+        if !audio::is_headless(&app) {
             let n = ticks.get().wrapping_add(1);
             ticks.set(n);
-            driver_tick(&app, &asio, n);
+            let open = app.get_settings_open();
+            let was_open = panel_open.replace(open);
+            driver_tick(&app, &asio, n, open && !was_open);
         }
     });
     timer
@@ -236,20 +270,22 @@ fn watch_timer(app: &AppWindow, st: &State) -> slint::Timer {
 /// registration state, and a deferred driver update. No driver exists
 /// elsewhere, so there is nothing to mirror, watch or retry.
 #[cfg(windows)]
-fn driver_tick(app: &AppWindow, asio: &marquee_asio_shared::SharedSettings, n: u32) {
+fn driver_tick(app: &AppWindow, asio: &marquee_asio_shared::SharedSettings, n: u32, opened: bool) {
+    let mut refresh_devices = opened;
     if let Some(next) = asio.poll() {
         // Refresh displayed settings without reapplying an old live gain.
         // Peer UI changes already reached the live block. Replaying a
         // debounced disk snapshot here could roll back a newer live drag.
-        ui_model::apply_audio(app, &next);
-        return; // apply_audio already refreshed the registration state
+        refresh_devices |= audio::sync_settings(app, &next);
     }
 
     // Registration is machine-global, so the tray can register or
     // unregister behind our back. Only observable in the panel, and a
     // registry read plus a file read is more than the settings stat above.
-    if n.is_multiple_of(REG_REFRESH_EVERY) && app.get_settings_open() {
-        ui_model::refresh_asio_reg_status(app);
+    if refresh_devices {
+        audio::refresh_devices(app);
+    } else if n.is_multiple_of(REG_REFRESH_EVERY) && app.get_settings_open() {
+        audio::poll_status(app);
     }
     // Our own game has the driver loaded; nothing to retry until it exits.
     if n.is_multiple_of(UPDATE_RETRY_EVERY)
@@ -267,42 +303,89 @@ fn run_reg_action(app_weak: &slint::Weak<AppWindow>, register: bool) {
     let Some(app) = app_weak.upgrade() else {
         return;
     };
-    if app.global::<Audio>().get_reg_busy() {
+    if audio::is_headless(&app) || app.global::<Audio>().get_reg_busy() {
         return;
     }
     app.global::<Audio>().set_reg_busy(true);
-    let aw = app.as_weak();
-    std::thread::spawn(move || {
-        let result = if crate::launch::is_elevated() {
-            let r = if register {
-                asio_reg::register_driver()
+    run_worker(
+        &app,
+        "ASIO registration",
+        move || {
+            if !crate::launch::is_elevated() {
+                return asio_reg::request_elevated(register);
+            }
+            let message = if register {
+                asio_reg::register_driver()?;
+                "Marquee ASIO driver installed"
             } else {
-                asio_reg::unregister_driver()
+                asio_reg::unregister_driver()?;
+                "Marquee ASIO driver uninstalled"
             };
-            match r {
-                Ok(()) => Ok(asio_reg::RegResult {
-                    ok: true,
-                    registered: register,
-                    message: if register {
-                        "Marquee ASIO driver installed".into()
-                    } else {
-                        "Marquee ASIO driver uninstalled".into()
-                    },
-                }),
-                Err(e) => Err(e),
-            }
-        } else {
-            asio_reg::request_elevated(register)
-        };
-        let _ = slint::invoke_from_event_loop(move || {
-            let Some(app) = aw.upgrade() else { return };
+            Ok(asio_reg::RegResult {
+                ok: true,
+                registered: register,
+                message: message.into(),
+            })
+        },
+        finish_registration,
+    );
+}
+
+fn finish_registration(weak: slint::Weak<AppWindow>, result: Result<asio_reg::RegResult, String>) {
+    let Some(app) = weak.upgrade() else { return };
+    match result {
+        Ok(r) => {
+            audio::registration_finished(&app);
+            let kind = if r.ok {
+                ToastKind::Success
+            } else {
+                ToastKind::Error
+            };
+            toast(&app, kind, r.message);
+        }
+        Err(e) => {
             app.global::<Audio>().set_reg_busy(false);
-            ui_model::refresh_asio_reg_status(&app);
-            match result {
-                Ok(r) if r.ok => toast(&app, ToastKind::Success, r.message),
-                Ok(r) => toast(&app, ToastKind::Error, r.message),
-                Err(e) => toast(&app, ToastKind::Error, e),
-            }
-        });
-    });
+            toast(&app, ToastKind::Error, e);
+            audio::refresh_asio_reg_status(&app);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Toast;
+
+    #[test]
+    fn headless_registration_is_inert_and_worker_panic_releases_busy_state() {
+        i_slint_backend_testing::init_no_event_loop();
+        let app = AppWindow::new().unwrap();
+        audio::set_headless(&app);
+        run_reg_action(&app.as_weak(), true);
+        run_reg_action(&app.as_weak(), false);
+        assert!(!app.global::<Audio>().get_reg_busy());
+        app.global::<Audio>().set_reg_busy(true);
+        let result = worker_result("ASIO registration", || panic!("test panic"));
+        finish_registration(app.as_weak(), result);
+        assert!(!app.global::<Audio>().get_reg_busy());
+        assert_eq!(app.global::<Toast>().get_kind(), ToastKind::Error);
+        assert!(app.global::<Toast>().get_msg().contains("panicked"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn headless_update_is_inert_and_start_failure_releases_launch() {
+        i_slint_backend_testing::init_no_event_loop();
+        let app = AppWindow::new().unwrap();
+        audio::set_headless(&app);
+        auto_update_driver(&app);
+        assert!(!driver_updating());
+        UPDATE_IN_FLIGHT.with(|f| f.set(true));
+        UPDATE_DEFERRED.with(|d| d.set(true));
+        finish_update(app.as_weak(), Err("spawn failed".into()));
+        assert!(!driver_updating());
+        assert!(!UPDATE_DEFERRED.with(|d| d.get()));
+        assert_eq!(app.global::<Toast>().get_kind(), ToastKind::Error);
+        assert!(app.global::<Toast>().get_msg().contains("spawn failed"));
+    }
 }

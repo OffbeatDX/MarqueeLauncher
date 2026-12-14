@@ -23,11 +23,11 @@ export component SettingsPanel inherits Rectangle {
     // Whatever decides which controls are shown (see SettingsLayout in
     // panel_nav.rs): when it changes, Rust moves the focus off a control
     // that has gone.
-    property <int> layout-key: Servers.names.length * 100000 + Prefs.monitor-options.length * 1000
+    property <int> layout-key: Servers.names.length * 262144 + Prefs.monitor-options.length * 2048
         + (Prefs.attract ? 1 : 0) + (Prefs.second-screen ? 2 : 0) + (Audio.available ? 4 : 0)
         + (Audio.reg-action != "" ? 8 : 0) + (Audio.registered ? 16 : 0)
         + (Audio.mirror-index > 0 ? 32 : 0) + (Kiosk.has-pin ? 64 : 0) + (Sounds.enabled ? 128 : 0)
-        + (Prefs.touch-routing-available ? 256 : 0);
+        + (Prefs.touch-routing-available ? 256 : 0) + (Prefs.launcher-newer ? 512 : 0);
     changed layout-key => { Nav.settings-layout-changed(); }
     // A select's controller-picked value that accept will apply (Nav.settings-pending).
     pure function shown(slot: SettingsSlot, applied: int) -> int {
@@ -49,6 +49,13 @@ export component SettingsPanel inherits Rectangle {
     property <string> pin-current;
     // Bumped to focus the current-PIN field, which only exists once a PIN is set.
     property <int> focus-current;
+    callback nav-exit(int);
+    function focus-pin(slot: SettingsSlot) {
+        Nav.settings-grab = false;
+        Nav.settings-pending = -1;
+        Nav.settings-row = -1;
+        Nav.settings = slot;
+    }
     function submit-pin() {
         Kiosk.set-pin(root.pin-current, root.pin-field);
         root.pin-field = "";
@@ -129,6 +136,34 @@ export component SettingsPanel inherits Rectangle {
             }
             Check { label: Platform.autostart-label; checked: Prefs.autostart; nav-focused: root.nav == SettingsSlot.autostart; toggled(v) => { Prefs.toggled(PrefToggle.autostart, v); } }
             Check { label: "Auto-relaunch crashed games"; hint: "Retry up to 3 times after a crash"; checked: Prefs.relaunch-crash; nav-focused: root.nav == SettingsSlot.relaunch-crash; toggled(v) => { Prefs.toggled(PrefToggle.relaunch-crash, v); } }
+            Check {
+                label: "Check for launcher updates at startup";
+                hint: "Check GitHub for stable releases. Notifications only.";
+                checked: Prefs.launcher-updates;
+                nav-focused: root.nav == SettingsSlot.launcher-updates;
+                toggled(v) => { Prefs.toggled(PrefToggle.launcher-updates, v); }
+            }
+            Text {
+                text: Prefs.launcher-status == "" ? "Marquee Launcher " + About.version : Prefs.launcher-status;
+                color: Theme.text2; font-size: Theme.font-small; wrap: word-wrap;
+            }
+            HorizontalLayout {
+                alignment: start;
+                spacing: 10px;
+                Btn {
+                    label: Prefs.launcher-checking ? "Checking…" : Prefs.launcher-status == "" ? "Check now" : "Check again";
+                    nav-focused: root.nav == SettingsSlot.check-launcher;
+                    enabled: !Prefs.launcher-checking && !Prefs.launcher-opening;
+                    clicked => { Prefs.check-launcher(); }
+                }
+                if Prefs.launcher-newer : Btn {
+                    label: Prefs.launcher-opening ? "Opening…" : "View release";
+                    nav-focused: root.nav == SettingsSlot.view-launcher-release;
+                    enabled: !Prefs.launcher-opening;
+                    clicked => { Prefs.view-launcher-release(); }
+                }
+            }
+            if root.panel-open && Prefs.launcher-newer && Prefs.launcher-open-error != "" : ErrorText { text: Prefs.launcher-open-error; }
         }
 
         if Platform.has-subscreen : VerticalLayout {
@@ -409,6 +444,12 @@ export component SettingsPanel inherits Rectangle {
                 property <int> focus-tick: root.focus-current;
                 changed focus-tick => { self.focus-input(); }
                 nav-focused: root.nav == SettingsSlot.pin-current;
+                nav-escape: true;
+                escape-to-panel: true;
+                focus-gained => { root.focus-pin(SettingsSlot.pin-current); }
+                nav-step(d) => { root.nav-exit(d); }
+                accepted => { pin-input.focus-input(); }
+                blur-requested => { root.nav-exit(0); }
                 placeholder: "Current PIN";
                 mono: true;
                 password: true;
@@ -420,6 +461,12 @@ export component SettingsPanel inherits Rectangle {
                 pin-input := InputField {
                     horizontal-stretch: 1;
                     nav-focused: root.nav == SettingsSlot.pin-field;
+                    nav-escape: true;
+                    escape-to-panel: true;
+                    focus-gained => { root.focus-pin(SettingsSlot.pin-field); }
+                    nav-step(d) => { root.nav-exit(d); }
+                    accepted => { root.nav-exit(1); }
+                    blur-requested => { root.nav-exit(0); }
                     placeholder: Kiosk.has-pin ? "New PIN" : "4–6 digit PIN";
                     mono: true;
                     password: true;

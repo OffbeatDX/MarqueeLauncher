@@ -53,6 +53,7 @@ fn setup_window_common(app: &AppWindow, st: &State) {
     app.set_games(slint::ModelRc::from(st.view.model.clone()));
 
     ui_model::apply_config(app, &st.view, &st.cfg.borrow(), &st.asio);
+    ui_model::set_force_stop_display(app, &st.cfg.borrow().settings.force_stop_hotkey);
 
     {
         let app_weak = app.as_weak();
@@ -65,7 +66,12 @@ fn setup_window_common(app: &AppWindow, st: &State) {
                     return;
                 };
                 match config::migrate_and_save() {
-                    Ok(cfg) => {
+                    Ok(mut cfg) => {
+                        wiring::settings::sync_loaded_hotkey(
+                            &app,
+                            &mut cfg.settings,
+                            &st.cfg.borrow().settings,
+                        );
                         *st.cfg.borrow_mut() = cfg;
                         st.view
                             .sort_mode
@@ -187,18 +193,6 @@ pub fn run() -> Result<(), slint::PlatformError> {
 
     window_mode::apply(&app, st.cfg.borrow().settings.fullscreen);
 
-    {
-        // The ASIO settings debounce on their own thread, so a change made in
-        // the last moment before quitting needs its own flush.
-        let asio = st.asio.clone();
-        app.window().on_close_requested(move || {
-            config::flush_saves();
-            asio.flush();
-            let _ = slint::quit_event_loop();
-            slint::CloseRequestResponse::HideWindow
-        });
-    }
-
     let (_asio_watch_timer, _second_screen_timers) = wiring::install_all(&app, &st);
 
     for problem in load_problems {
@@ -269,7 +263,13 @@ pub fn run() -> Result<(), slint::PlatformError> {
                     return;
                 };
                 if elevated {
-                    hotkey::install(&app, &combo);
+                    if let Err(error) = hotkey::apply(&app, &combo) {
+                        // Keep the saved combo for a retry on Reload. The row
+                        // must still offer Clear while the shortcut is inactive.
+                        app.global::<Controls>()
+                            .set_force_stop_hotkey("Unavailable".into());
+                        hotkey::report_error(&app, error);
+                    }
                 }
                 wiring::hero::prewarm(&app, &st);
             })
@@ -280,11 +280,11 @@ pub fn run() -> Result<(), slint::PlatformError> {
     // exists: the zoom is computed from the window's monitor.
     zoom::apply(&app, st.cfg.borrow().settings.ui_zoom);
     let result = app.run();
-    // Every way out of the event loop (the close button, Quit, the marquee's
-    // close) ends here: flush debounced saves and restore the touchscreen.
-    config::flush_saves();
-    st.asio.flush();
+    wiring::launch::shutdown(&st);
     touchroute::restore();
+    for error in wiring::exit::flush(&st.asio) {
+        log::error!("Final save on exit: {error}");
+    }
     result
 }
 
@@ -319,7 +319,9 @@ pub mod e2e {
             let asio = marquee_asio_shared::SharedSettings::inert();
 
             let app = AppWindow::new()?;
-            let st = State::new(cfg, asio);
+            ui_model::audio::set_headless(&app);
+            // Never open the live driver mapping in headless mode.
+            let st = State::with_volume(cfg, asio, None);
             setup_window_common(&app, &st);
             // Lift the startup splash immediately in headless E2E mode (tests
             // that want to exercise background cover warming can set `warming`
@@ -350,11 +352,13 @@ pub mod e2e {
             let app_weak = self.app.as_weak();
             let win = wiring::second_screen::create_marquee_window(&app_weak, &self.st)
                 .expect("create wired MarqueeWindow");
+            win.set_show_volume(self.app.global::<Audio>().get_registered());
             let win_weak = win.as_weak();
+            let st = self.st.clone();
             self.app.on_mirror_changed(move || {
                 if let (Some(app), Some(w)) = (app_weak.upgrade(), win_weak.upgrade()) {
-                    w.set_running(app.get_running());
-                    wiring::second_screen::sync_search(&app, &w);
+                    wiring::second_screen::sync_session(&app, &w, &st);
+                    w.set_show_volume(app.global::<Audio>().get_registered());
                 }
             });
             win
@@ -379,6 +383,19 @@ pub mod e2e {
                 vertical,
             };
             self.send_action(action, &origin);
+        }
+
+        /// Simulate a device arrival without accessing physical controllers.
+        pub fn connect_pad(&self, id: &str, name: &str) {
+            self.st
+                .gp_shared
+                .lock()
+                .unwrap()
+                .connected
+                .push((id.into(), name.into()));
+            self.app
+                .global::<QuickBind>()
+                .invoke_check(id.into(), name.into());
         }
 
         /// Flush all coalesced background config saves to `self.config_dir`.

@@ -119,18 +119,28 @@ export global Attract {
 }
 
 // The card over the library when a game exits: what the session added up to.
-// Filled by wiring/launch.rs from the stats before and after the session. It
-// closes after `ticks` seconds (a Timer in app.slint), on a click, or on the
-// first controller or keyboard action (ui_model::apply_action).
+// Filled by wiring/launch.rs from the stats before and after the session.
+// Choosing an action pauses the countdown. Close is selected by default.
 export global Recap {
     in-out property <bool> shown;
+    in-out property <bool> play-focused;
+    in-out property <bool> paused;
+    public function choose(play: bool) {
+        self.play-focused = play;
+        self.paused = true;
+    }
     // Seconds left before it closes; it opens with `seconds`.
     in-out property <int> ticks;
     out property <int> seconds: 12;
     public function open() {
         self.ticks = self.seconds;
+        self.play-focused = false;
+        self.paused = false;
         self.shown = true;
     }
+    // UUID of the game that just finished, independent of carousel focus.
+    in property <string> game-id;
+    callback play-again();
     in property <string> game;
     in property <int> session-secs;
     in property <int> total-secs;
@@ -171,10 +181,21 @@ export global Prefs {
     in property <bool> touch-routing-available;
     in-out property <bool> autostart;
     in-out property <bool> relaunch-crash;
+    in-out property <bool> launcher-updates;
+    in property <bool> launcher-checking;
+    in property <bool> launcher-newer;
+    in property <string> launcher-status;
+    in property <bool> launcher-opening;
+    in property <string> launcher-open-error;
+    callback check-launcher();
+    callback view-launcher-release();
     // The spice2x cache and its updater.
     in property <string> spice-version;
     in-out property <bool> spice-updating;
-    // Set while an update is downloading ahead of a launch (the blocking dialog).
+    in property <bool> spice-prelaunch;
+    in property <bool> spice-installing;
+    in-out property <bool> spice-launch-focus;
+    callback cancel-spice(bool);
     in-out property <bool> spice-downloading;
     in-out property <float> spice-progress;
     callback theme-selected(int);
@@ -271,6 +292,7 @@ export global Kiosk {
 // Servers: the Settings list, its health checks, and the server editor
 // (wiring/settings.rs, wiring/editors.rs).
 export global Servers {
+    in property <int> assigned-count;
     in property <[string]> names;
     in property <[string]> urls;
     in property <[string]> kinds;
@@ -387,6 +409,7 @@ export global Stats {
 
 // "Scan for Arcade Games" (wiring/scan.rs).
 export global ScanState {
+    in property <string> guidance;
     in property <bool> busy;
     in property <[ScanRow]> rows;
     in property <int> selected;
@@ -405,8 +428,6 @@ export global SteamState {
     callback add-library();
     callback toggle(int);
     callback confirm();
-    // Hop back onto the event loop after a background Steam art fetch.
-    callback art-fetched(string, int, string, string);
 }
 
 // Controller/keyboard focus inside the panels and dialogs. Rust
@@ -415,6 +436,11 @@ export global SteamState {
 // `if`-built contents — it bumps an `*-accept` counter instead and the panel
 // runs the action itself.
 export global Nav {
+    // The open CSelect owns controller input. Zero options means no popup.
+    in-out property <int> popup-count;
+    in-out property <int> popup-index;
+    // 1 commits the highlighted option, -1 cancels, 0 keeps browsing.
+    in-out property <int> popup-result;
     in-out property <SettingsSlot> settings: SettingsSlot.none;
     in-out property <int> settings-row: -1;
     // A volume slider has the controller: ←/→ move it until accept or Back.

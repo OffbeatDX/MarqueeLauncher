@@ -35,7 +35,7 @@ pub(crate) fn game_editor_slots_for(
         K::Segatools => v.extend([Target, TargetBrowse]),
         K::Steam => {}
     }
-    if matches!(kind, K::Segatools | K::Steam) {
+    if kind != K::Spice {
         v.push(Track);
     }
     // Every kind: any game can draw its subscreen on the main monitor.

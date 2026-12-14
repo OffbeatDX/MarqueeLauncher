@@ -45,16 +45,60 @@ pub(crate) fn patch_steam_art(
     }
 }
 
-fn server_id_at(cfg: &config::Config, sega: bool, i: i32) -> Option<Uuid> {
-    if i < 0 {
-        return None;
-    }
+fn assigned_count(cfg: &config::Config, id: Uuid) -> usize {
     cfg.library
+        .games
+        .iter()
+        .filter(|game| game.server_id == Some(id))
+        .count()
+}
+
+fn validate_server_edit(
+    cfg: &config::Config,
+    id: Uuid,
+    segatools: bool,
+) -> Result<(), &'static str> {
+    let server = cfg
+        .server_of(Some(id))
+        .ok_or("This server was removed. Close the editor and add a new server.")?;
+    if server.segatools != segatools && assigned_count(cfg, id) > 0 {
+        return Err("Reassign the games using this server before changing its type.");
+    }
+    Ok(())
+}
+
+fn server_id_at(cfg: &config::Config, sega: bool, i: i32) -> Result<Option<Uuid>, &'static str> {
+    // Only the explicit "Use segatools.ini" choice bypasses the profile.
+    if sega && i == -1 {
+        return Ok(None);
+    }
+    let mut profiles = cfg
+        .library
         .servers
         .iter()
         .filter(|s| s.segatools == sega)
-        .nth(i as usize)
-        .map(|s| s.id)
+        .peekable();
+    if !sega && profiles.peek().is_none() {
+        return Err(
+            "Add a spice2x server in Settings → Servers → Add server, then select it here.",
+        );
+    }
+    let server = usize::try_from(i)
+        .ok()
+        .and_then(|index| profiles.nth(index))
+        .ok_or(if sega {
+            "Choose a segatools server or select Use segatools.ini."
+        } else {
+            "Choose a spice2x server for this game."
+        })?;
+    if server.id.is_nil() || server.validate_connection().is_err() {
+        return Err(if sega {
+            "Check the address and keychip in Settings → Servers or choose another server."
+        } else {
+            "Check the service URL and PCBID in Settings → Servers or choose another server."
+        });
+    }
+    Ok(Some(server.id))
 }
 
 fn base_game_entry_from_editor(app: &AppWindow, id: Uuid) -> config::GameEntry {
@@ -101,6 +145,7 @@ fn build_generic_game_entry(
         server_id: None,
         folder: app.global::<GameEdit>().get_workdir().trim().to_string(),
         exe: target,
+        track_image: app.global::<GameEdit>().get_track().trim().to_string(),
         args: parse_editor_args(app),
         generic: true,
         ..base
@@ -202,11 +247,23 @@ fn build_game_entry_from_editor(
         GameKind::Segatools => build_segatools_game_entry(
             app,
             base,
-            server_id_at(cfg, true, ge.get_server_index_sega()),
+            server_id_at(cfg, true, ge.get_server_index_sega())?,
         ),
         GameKind::Steam => build_steam_game_entry(app, base),
         GameKind::Spice => {
-            build_spice_game_entry(app, base, server_id_at(cfg, false, ge.get_server_index()))
+            // A scan can import games before the first profile exists. Allow
+            // editing those rows without assigning an unrelated server.
+            if ge.get_server_index() == -1
+                && editing_game_id.is_some_and(|id| {
+                    cfg.library
+                        .games
+                        .iter()
+                        .any(|g| g.id == id && g.is_spice() && g.server_id.is_none())
+                })
+            {
+                return build_spice_game_entry(app, base, None);
+            }
+            build_spice_game_entry(app, base, server_id_at(cfg, false, ge.get_server_index())?)
         }
     }
 }
@@ -215,23 +272,36 @@ fn build_game_entry_from_editor(
 const EDITOR_COVER_EDGE: u32 = 128;
 const EDITOR_BANNER_EDGE: u32 = 200;
 
-/// Reuse art already decoded for the carousel hero, or a warm art-cache entry, so the
-/// editor preview doesn't blank-then-pop while a fresh decode runs at a new cache key.
+/// Disk-cache edges the editor's banner preview can read instead of decoding:
+/// its own, the hero's usual buckets and the second screen's.
+const EDITOR_BANNER_CACHED: [u32; 7] = [768, 1024, 1280, 1536, BANNER_MAX_EDGE, 1792, 2048];
+
+/// Reuse art already decoded for the carousel hero, so the editor preview doesn't
+/// blank-then-pop. Anything else (a warm cache entry included: a 1600px one is
+/// ~10 MB of reading) loads through `load_editor_art_async`.
 fn editor_banner_preview(app: &AppWindow, source: &str) -> (Image, bool) {
-    if source.trim().is_empty() {
-        return (Image::default(), false);
-    }
-    if app.get_hero_has_banner() {
-        return (app.get_hero_banner(), true);
-    }
-    for edge in [EDITOR_BANNER_EDGE, 768, 1024, 1600] {
-        if artcache::is_cached(source, edge) {
-            if let Some(art) = artcache::ensure(source, edge) {
-                return (Image::from_rgba8(cached_to_pixels(art)), true);
-            }
-        }
+    if let Some(image) = super::hero::cached_banner(app, source) {
+        return (image, true);
     }
     (Image::default(), false)
+}
+
+/// Editor preview pixels for `path`: the first valid disk-cache entry among
+/// `cached`, else a fresh decode at `edge`. Runs on a worker.
+fn editor_art(path: &str, edge: u32, cached: &[u32]) -> Option<Pixels> {
+    let keys = artcache::preview_keys(path, cached);
+    cached_or_decode(keys, path, edge)
+}
+
+fn cached_or_decode(
+    keys: impl IntoIterator<Item = std::path::PathBuf>,
+    path: &str,
+    edge: u32,
+) -> Option<Pixels> {
+    keys.into_iter()
+        .find_map(|k| artcache::read_raw(&k))
+        .map(cached_to_pixels)
+        .or_else(|| decode_rgba(path, edge))
 }
 
 fn load_editor_art_async(
@@ -239,12 +309,13 @@ fn load_editor_art_async(
     path: String,
     edge: u32,
     is_cover: bool,
+    cached: &'static [u32],
 ) {
     if path.trim().is_empty() {
         return;
     }
     std::thread::spawn(move || {
-        let decoded = decode_rgba(&path, edge);
+        let decoded = std::panic::catch_unwind(|| editor_art(&path, edge, cached)).unwrap_or(None);
         let _ = slint::invoke_from_event_loop(move || {
             let Some(app) = app_weak.upgrade() else {
                 return;
@@ -260,13 +331,11 @@ fn load_editor_art_async(
             if current.as_str() != path {
                 return;
             }
-            if let Some(px) = decoded {
-                let img = Image::from_rgba8(px);
-                if is_cover {
-                    app.global::<GameEdit>().set_cover_img(img);
-                } else {
-                    app.global::<GameEdit>().set_banner_img(img);
-                }
+            let img = decoded.map(Image::from_rgba8).unwrap_or_default();
+            if is_cover {
+                app.global::<GameEdit>().set_cover_img(img);
+            } else {
+                app.global::<GameEdit>().set_banner_img(img);
             }
         });
     });
@@ -304,12 +373,11 @@ pub(crate) fn install(app: &AppWindow, st: &State) {
                 return;
             };
             let c = cfg.borrow();
-            let idx = i.max(0) as usize;
-            let Some(s) = c.library.servers.get(idx) else {
+            let Some(s) = c.library.servers.get(i as usize) else {
                 return;
             };
             editing_server_id.set(Some(s.id));
-            populate_server_editor(&app, Some(s));
+            populate_server_editor(&app, Some(s), assigned_count(&c, s.id));
         });
     }
 
@@ -321,7 +389,7 @@ pub(crate) fn install(app: &AppWindow, st: &State) {
                 return;
             };
             editing_server_id.set(None);
-            populate_server_editor(&app, None);
+            populate_server_editor(&app, None, 0);
         });
     }
 
@@ -337,6 +405,12 @@ pub(crate) fn install(app: &AppWindow, st: &State) {
             let name = app.global::<Servers>().get_name().trim().to_string();
             let url = app.global::<Servers>().get_url().trim().to_string();
             let segatools = app.global::<Servers>().get_segatools();
+            if let Some(id) = editing_server_id.get() {
+                if let Err(message) = validate_server_edit(&cfg.borrow(), id, segatools) {
+                    app.global::<Servers>().set_error(message.into());
+                    return;
+                }
+            }
             let pcbid = if segatools {
                 String::new()
             } else {
@@ -358,30 +432,26 @@ pub(crate) fn install(app: &AppWindow, st: &State) {
                 );
                 return;
             }
-            if !segatools && pcbid.is_empty() {
-                app.global::<Servers>()
-                    .set_error("PCBID is required for spice2x servers.".into());
+            let profile = config::ServerProfile {
+                id: editing_server_id.get().unwrap_or_else(Uuid::new_v4),
+                name,
+                url,
+                pcbid,
+                segatools,
+                keychip,
+            };
+            if let Err(message) = profile.validate_connection() {
+                app.global::<Servers>().set_error(message.into());
                 return;
             }
             finish_save(
                 Some(&app),
                 "library",
                 mutate_library(&cfg, |c| match editing_server_id.get() {
-                    None => c.library.servers.push(config::ServerProfile {
-                        id: Uuid::new_v4(),
-                        name: name.clone(),
-                        url,
-                        pcbid,
-                        segatools,
-                        keychip,
-                    }),
+                    None => c.library.servers.push(profile),
                     Some(sid) => {
                         if let Some(s) = c.library.servers.iter_mut().find(|s| s.id == sid) {
-                            s.name = name.clone();
-                            s.url = url;
-                            s.pcbid = pcbid;
-                            s.segatools = segatools;
-                            s.keychip = keychip;
+                            *s = profile;
                         }
                     }
                 }),
@@ -462,18 +532,37 @@ pub(crate) fn install(app: &AppWindow, st: &State) {
                 .filter(|s| s.segatools)
                 .position(|s| Some(s.id) == g.server_id)
                 .map(|i| i as i32)
-                .unwrap_or(-1);
-            let cover_img = view
-                .games
-                .row_data(idx)
-                .map(|gm| gm.cover)
-                .unwrap_or_default();
+                // A broken reference needs an explicit choice, including
+                // when the user wants to switch back to the existing INI.
+                .unwrap_or(if g.segatools && g.server_id.is_some() {
+                    -2
+                } else {
+                    -1
+                });
+            let cover = view.games.row_data(idx).filter(|gm| gm.has_cover);
+            let needs_cover = cover.is_none() && !g.icon_path.trim().is_empty();
+            let cover_img = cover.map(|gm| gm.cover).unwrap_or_default();
             let banner_source = banner_path(g).to_string();
             let (banner_img, banner_ready) = editor_banner_preview(&app, &banner_source);
             editing_game_id.set(Some(g.id));
             populate_game_editor(&app, Some(g), cover_img, banner_img, spice_idx, sega_idx);
+            if needs_cover {
+                load_editor_art_async(
+                    app.as_weak(),
+                    g.icon_path.clone(),
+                    EDITOR_COVER_EDGE,
+                    true,
+                    &[],
+                );
+            }
             if !banner_ready && !banner_source.is_empty() {
-                load_editor_art_async(app.as_weak(), banner_source, EDITOR_BANNER_EDGE, false);
+                load_editor_art_async(
+                    app.as_weak(),
+                    banner_source,
+                    EDITOR_BANNER_EDGE,
+                    false,
+                    &EDITOR_BANNER_CACHED,
+                );
             }
         });
     }
@@ -488,11 +577,14 @@ pub(crate) fn install(app: &AppWindow, st: &State) {
                 return;
             };
             clear_search(&app, &view);
-            let spice_idx = if cfg.borrow().library.servers.iter().any(|s| !s.segatools) {
-                0
-            } else {
-                -1
-            };
+            let spice_idx = cfg
+                .borrow()
+                .library
+                .servers
+                .iter()
+                .filter(|s| !s.segatools)
+                .position(|s| !s.id.is_nil() && s.validate_connection().is_ok())
+                .map_or(-1, |i| i as i32);
             editing_game_id.set(None);
             populate_game_editor(
                 &app,
@@ -543,7 +635,18 @@ pub(crate) fn install(app: &AppWindow, st: &State) {
             } else {
                 0
             };
-            let ui_game = to_ui_game(&cfg.borrow(), &entry, false);
+            // Keep the row's decoded cover when the file is unchanged; a new one
+            // is decoded off the UI thread once the row is in place.
+            let kept_cover = editing_id.and_then(|id| {
+                let c = cfg.borrow();
+                let pos = c.library.games.iter().position(|g| g.id == id)?;
+                reusable_cover(
+                    view.games.row_data(pos).as_ref(),
+                    &c.library.games[pos].icon_path,
+                    &entry.icon_path,
+                )
+            });
+            let ui_game = to_ui_game_with_cover(&cfg.borrow(), &entry, kept_cover);
             let mut saved_idx = None;
             let mut pushed_new = false;
             finish_save(
@@ -574,6 +677,7 @@ pub(crate) fn install(app: &AppWindow, st: &State) {
                     .display_of(new_idx)
                     .unwrap_or_else(|| (view.model.row_count() as i32 - 1).max(0));
                 app.set_focused_index(pos);
+                invalidate_cover(game_id);
             }
             app.set_game_editor_open(false);
             crate::wiring::hero::invalidate_and_refresh(&app);
@@ -641,7 +745,8 @@ pub(crate) fn install(app: &AppWindow, st: &State) {
                 };
                 if let Some(g) = cfg.borrow().library.games.get(gi).cloned() {
                     if gi < view.games.row_count() {
-                        view.update_row(gi, to_ui_game(&cfg.borrow(), &g, false));
+                        view.update_row(gi, to_ui_game_with_cover(&cfg.borrow(), &g, None));
+                        refresh_covers();
                     }
                 }
                 if view.display_of(gi) == Some(app.get_focused_index()) {
@@ -763,7 +868,7 @@ pub(crate) fn install(app: &AppWindow, st: &State) {
                 },
                 |app, p| {
                     app.global::<GameEdit>().set_cover_path(p.as_str().into());
-                    load_editor_art_async(app.as_weak(), p, EDITOR_COVER_EDGE, true);
+                    load_editor_art_async(app.as_weak(), p, EDITOR_COVER_EDGE, true, &[]);
                 },
             );
         });
@@ -780,17 +885,22 @@ pub(crate) fn install(app: &AppWindow, st: &State) {
                 },
                 |app, p| {
                     app.global::<GameEdit>().set_banner_path(p.as_str().into());
-                    load_editor_art_async(app.as_weak(), p, EDITOR_BANNER_EDGE, false);
+                    load_editor_art_async(app.as_weak(), p, EDITOR_BANNER_EDGE, false, &[]);
                 },
             );
         });
     }
 }
 
-fn populate_server_editor(app: &AppWindow, server: Option<&config::ServerProfile>) {
+fn populate_server_editor(
+    app: &AppWindow,
+    server: Option<&config::ServerProfile>,
+    assigned: usize,
+) {
     let se = app.global::<Servers>();
     let s = server.cloned().unwrap_or_default();
     se.set_is_new(server.is_none());
+    se.set_assigned_count(assigned as i32);
     se.set_title(s.name.as_str().into());
     se.set_name(s.name.as_str().into());
     se.set_url(s.url.as_str().into());
@@ -862,5 +972,142 @@ fn pick_into(
     };
     if let Some(p) = pick() {
         set(&app, p.to_string_lossy().into_owned());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile(segatools: bool) -> config::ServerProfile {
+        config::ServerProfile {
+            id: Uuid::new_v4(),
+            segatools,
+            url: "http://localhost:8080/".into(),
+            pcbid: "1234".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn assigned_server_type_is_locked_until_the_last_game_moves() {
+        for sega in [false, true] {
+            let mut cfg = config::Config::default();
+            let server = profile(sega);
+            let id = server.id;
+            cfg.library.servers.push(server);
+            let game = config::GameEntry {
+                server_id: Some(id),
+                segatools: sega,
+                ..Default::default()
+            };
+            cfg.library.games = vec![game.clone(), game];
+            assert_eq!(assigned_count(&cfg, id), 2);
+            assert!(validate_server_edit(&cfg, id, sega).is_ok());
+            assert!(validate_server_edit(&cfg, id, !sega).is_err());
+            cfg.library.games[0].server_id = None;
+            assert!(validate_server_edit(&cfg, id, !sega).is_err());
+            cfg.library.games[1].server_id = None;
+            assert!(validate_server_edit(&cfg, id, !sega).is_ok());
+            cfg.library.servers.clear();
+            assert!(validate_server_edit(&cfg, id, sega).is_err());
+        }
+    }
+
+    #[test]
+    fn picker_requires_a_matching_profile_except_for_explicit_ini_use() {
+        let mut cfg = config::Config::default();
+        let sega = profile(true);
+        let spice = profile(false);
+        cfg.library.servers.push(sega.clone());
+        assert!(server_id_at(&cfg, false, 0)
+            .unwrap_err()
+            .contains("Settings"));
+        assert_eq!(server_id_at(&cfg, true, -1), Ok(None));
+        assert!(server_id_at(&cfg, true, -2).is_err());
+        assert!(server_id_at(&cfg, true, 1).is_err());
+        cfg.library.servers.push(spice.clone());
+        assert_eq!(server_id_at(&cfg, true, 0), Ok(Some(sega.id)));
+        assert_eq!(server_id_at(&cfg, false, 0), Ok(Some(spice.id)));
+        assert!(server_id_at(&cfg, false, -1).is_err());
+        assert!(server_id_at(&cfg, false, 1).is_err());
+        cfg.library.servers[0].keychip = "abc\ndef".into();
+        cfg.library.servers[1].pcbid.clear();
+        assert!(server_id_at(&cfg, true, 0).is_err());
+        assert!(server_id_at(&cfg, false, 0).is_err());
+        cfg.library.servers = vec![sega, spice];
+        cfg.library.servers[0].url = "http:///".into();
+        cfg.library.servers[1].url = "   ".into();
+        assert!(server_id_at(&cfg, true, 0).is_err());
+        assert!(server_id_at(&cfg, false, 0).is_err());
+    }
+
+    #[test]
+    fn generic_script_retains_tracking_on_edit_and_allows_clearing_it() {
+        i_slint_backend_testing::init_no_event_loop();
+        let app = AppWindow::new().unwrap();
+        let entry = config::GameEntry {
+            id: Uuid::new_v4(),
+            name: "Game".into(),
+            exe: "start.cmd".into(),
+            generic: true,
+            track_image: "Game.exe".into(),
+            ..Default::default()
+        };
+        populate_game_editor(&app, Some(&entry), Image::default(), Image::default(), 0, 0);
+        let editor = app.global::<GameEdit>();
+        editor.set_name("Renamed game".into());
+        let save = || {
+            build_game_entry_from_editor(&app, &config::Config::default(), Some(entry.id)).unwrap()
+        };
+        assert_eq!(save().track_image, "Game.exe");
+        editor.set_track("  Other.exe  ".into());
+        assert_eq!(save().track_image, "Other.exe");
+        editor.set_track("".into());
+        assert!(save().track_image.is_empty());
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "marquee-editors-test-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A raw `MRG1` cache entry of `w`x`h` opaque pixels.
+    fn entry(w: u32, h: u32) -> Vec<u8> {
+        let mut b = b"MRG1".to_vec();
+        b.extend_from_slice(&w.to_le_bytes());
+        b.extend_from_slice(&h.to_le_bytes());
+        b.extend_from_slice(&[0u8; 8]);
+        b.extend(std::iter::repeat_n(255u8, (w * h * 4) as usize));
+        b
+    }
+
+    #[test]
+    fn editor_art_prefers_a_cached_entry_then_decodes() {
+        let dir = scratch("art");
+        let src = dir.join("banner.png");
+        image::RgbaImage::from_pixel(8, 4, image::Rgba([10, 20, 30, 255]))
+            .save(&src)
+            .unwrap();
+        let src = src.to_string_lossy().into_owned();
+        let missing = dir.join("missing.rgba");
+        let torn = dir.join("torn.rgba");
+        std::fs::write(&torn, b"MRG1").unwrap();
+        let good = dir.join("good.rgba");
+        std::fs::write(&good, entry(2, 1)).unwrap();
+
+        // The first valid entry wins over decoding the source.
+        let px = cached_or_decode([missing.clone(), torn.clone(), good], &src, 4).unwrap();
+        assert_eq!((px.width(), px.height()), (2, 1));
+        // No usable entry: decoded fresh, downscaled to the edge.
+        let px = cached_or_decode([missing.clone(), torn], &src, 4).unwrap();
+        assert_eq!((px.width(), px.height()), (4, 2));
+        assert!(cached_or_decode([missing], "", 4).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

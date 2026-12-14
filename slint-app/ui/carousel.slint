@@ -43,6 +43,7 @@ export component Carousel inherits Rectangle {
     in property <[Game]> games;
     in-out property <int> focused-index;
     in property <bool> input-enabled: true;
+    in property <bool> nav-active: true;
     in property <bool> reorder-enabled: false;
     in property <float> ui-scale: 1.0;
     // A plain click on a tile; the wheel steps with `scrolled-to`.
@@ -137,7 +138,7 @@ export component Carousel inherits Rectangle {
             tile-w: root.tw;
             tile-h: root.th;
             game: game;
-            focused: i == root.focused-index;
+            focused: root.nav-active && i == root.focused-index;
             x: root.tile-x(i);
             y: parent.height - root.lift - root.th;
             opacity: i == root.drag-from ? 0 : 1;
@@ -145,7 +146,7 @@ export component Carousel inherits Rectangle {
         }
 
         addtile := Rectangle {
-            property <bool> foc: root.focused-index == root.games.length;
+            property <bool> foc: root.nav-active && root.focused-index == root.games.length;
             width: root.tw;
             height: root.th;
             x: root.edge + root.games.length * (root.tw + root.gap);
@@ -441,6 +442,7 @@ export component NowPlaying inherits Rectangle {
     in property <bool> has-art;
     in property <int> elapsed;
     in property <bool> can-stop: true;
+    in property <string> waiting-label;
     // The main window's launch intro: the overlay fades in over the art, the
     // cover rises into place and the status reads STARTING with a working bar,
     // then it settles into NOW PLAYING and the session timer.
@@ -593,7 +595,7 @@ export component NowPlaying inherits Rectangle {
             VerticalLayout {
                 alignment: center;
                 Text {
-                    text: root.settled ? "NOW PLAYING" : "STARTING";
+                    text: root.waiting-label != "" ? root.waiting-label : root.settled ? "NOW PLAYING" : "STARTING";
                     color: Theme.accent-a;
                     font-size: Theme.font-body;
                     font-weight: 700;
@@ -687,7 +689,7 @@ export component NowPlaying inherits Rectangle {
                          : @linear-gradient(180deg, Theme.danger, Theme.danger-hover);
                     drop-shadow-blur: !root.can-stop ? 0px : (sa.has-hover ? 34px : 12px);
                     drop-shadow-color: Theme.danger-mid.with-alpha(sa.has-hover ? 0.6 : 0.3);
-                    animate sc, drop-shadow-blur { duration: Theme.dur-fast; easing: ease-out; }
+                    animate sc { duration: Theme.dur-fast; easing: ease-out; }
                     HorizontalLayout {
                         width: 100%;
                         height: 100%;
@@ -695,7 +697,7 @@ export component NowPlaying inherits Rectangle {
                         spacing: 9px;
                         VerticalLayout { alignment: center; Icon { size: 15px; data: Icons.stop; tint: Theme.media-ink; } }
                         VerticalLayout { alignment: center; Text {
-                            text: "Stop";
+                            text: root.waiting-label != "" ? "Cancel wait" : !root.can-stop ? "Exit in game" : "Stop";
                             color: Theme.media-ink;
                             font-size: 17px;
                             font-weight: 700;
@@ -706,7 +708,9 @@ export component NowPlaying inherits Rectangle {
                     width: 100%;
                     height: 100%;
                     enabled: root.can-stop;
-                    clicked => { root.stop(); }
+                    property <bool> cancelling;
+                    pointer-event(e) => { if (e.kind == PointerEventKind.down) { self.cancelling = root.waiting-label != ""; } }
+                    clicked => { if (self.cancelling == (root.waiting-label != "")) { root.stop(); } }
                 }
             }
         }

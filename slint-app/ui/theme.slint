@@ -30,9 +30,9 @@ export global Theme {
     // (chrome::ui_font, platform::mono_font); Windows keeps these.
     in-out property <string> font-ui: "Segoe UI";
     in-out property <string> font-mono: "Cascadia Code";
-    out property <length> font-micro: 10px;   // badges, axis readouts
-    out property <length> font-caption: 11px; // field labels, hints, secondary meta
-    out property <length> font-small: 12px;   // helper text, chips, tooltips
+    out property <length> font-micro: 11px;   // badges, axis readouts
+    out property <length> font-caption: 12px; // field labels, hints, secondary meta
+    out property <length> font-small: 13px;   // helper text, chips, tooltips
     out property <length> font-body: 13px;    // default UI text
     out property <length> font-body-lg: 14px; // list row titles, toasts
     out property <length> font-section: 15px; // section titles, card titles
@@ -95,20 +95,20 @@ export global Theme {
     out property <color> border:   dark ? #2a3450 : #c9d2e4;
     out property <color> text1:    dark ? #eef2fb : #141a28;
     out property <color> text2:    dark ? #b9c2d8 : #3c4660;
-    out property <color> text3:    dark ? #7e8aa6 : #6c7793;
+    out property <color> text3:    dark ? #8e9bb8 : #525f79;
     // Sunken fields (inputs, selects, list rows) sit a step below the panel.
     out property <color> field:    dark ? #070a1280 : #eef1f780;
 
     // ---- Accent ---------------------------------------------------------
-    out property <color> accent-a-base: dark ? #2ee6c8 : #0bb89b;
-    out property <color> accent-b-base: dark ? #7b5cff : #6a3cff;
+    out property <color> accent-a-base: dark ? #2ee6c8 : #16bca0;
+    out property <color> accent-b-base: dark ? #a089ff : #a488ff;
     // Follow the focused game's art (accent.rs); the bases are the fallback.
     in-out property <color> accent-a: accent-a-base;
     in-out property <color> accent-b: accent-b-base;
 
-    // Accent tuned for legibility as small text/badges on pale light surfaces.
-    // Dark theme keeps the vivid accent; light theme darkens it for contrast.
-    out property <color> accent-ink: dark ? accent-a : accent-a.darker(0.55);
+    // Keep labels legible on tinted badges. Even a white art accent becomes
+    // at most #5e5e5e on light surfaces (Slint divides brightness by 1 + factor).
+    out property <color> accent-ink: dark ? accent-a.mix(#ffffff, 0.8) : accent-a.darker(1.7);
 
     out property <brush> accent-grad: @linear-gradient(120deg, accent-a, accent-b);
     out property <brush> surface-grad: @linear-gradient(180deg, surface2, surface);
@@ -116,7 +116,7 @@ export global Theme {
 
     // Focus: one ring colour for every controller-focusable control, and the
     // soft glow under a focused tile or card.
-    out property <color> focus-ring: accent-a;
+    out property <color> focus-ring: dark ? accent-a : accent-ink;
     out property <color> glow: accent-a.with-alpha(0.45);
 
     // Elevation shadows. Dark theme needs deeper black to separate surfaces
@@ -128,11 +128,11 @@ export global Theme {
 
     // ---- Status ---------------------------------------------------------
     out property <color> text-on-accent: #05121a;
-    out property <color> favorite: #ff4db8;
-    out property <color> warning: #ffb454;
-    out property <color> ok: #2ecc71;
-    out property <color> bad: #e74c3c;
-    out property <color> error-text: dark ? #ff7da3 : #c4204f;
+    out property <color> favorite: dark ? #ff4db8 : #a21269;
+    out property <color> warning: dark ? #ffb454 : #834800;
+    out property <color> ok: dark ? #2ecc71 : #066336;
+    out property <color> bad: dark ? #ff7269 : #b52622;
+    out property <color> error-text: dark ? #ff7da3 : #b01b46;
 
     // Destructive actions. The quiet form (tinted fill, danger text) is the
     // default; `-confirm` is the armed "really delete?" state.

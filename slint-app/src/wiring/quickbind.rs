@@ -19,6 +19,13 @@
 //! freely: Launch's input answers yes, Back's no (or the dialog's buttons).
 //! The answer sets the profile's `relative_axis`. A button bind for
 //! browse-left asks nothing and leaves the profile as it was.
+//!
+//! Waiting its turn: the dialog takes the screen and the input, and a launch
+//! being prepared gives up when a dialog opens over it. So an automatic offer
+//! that arrives while the launcher is busy (a launch, a spice2x update, a
+//! game, another dialog) is held back: one retry timer looks again until the
+//! launcher has stayed idle, then offers whatever is still connected and
+//! unbound. The wizard's button starts the flow directly, as before.
 
 use super::persist::persist_settings;
 use crate::config;
@@ -35,11 +42,84 @@ use marquee_core::quickbind::{
     answer, asks, axis_name, bound, judge, spin_axis, Flow, Outcome, ESSENTIAL, STEPS,
 };
 
+/// How often a held-back offer looks again.
+const RETRY: Duration = Duration::from_millis(500);
+/// The pace once the launcher has stayed busy past `QUICK_LOOKS`: a game can
+/// run for hours, and nothing is waiting on a quick answer while it does.
+const RETRY_SLOW: Duration = Duration::from_secs(2);
+const QUICK_LOOKS: u32 = 20;
+/// Idle looks in a row before a held-back offer opens. An update handing over
+/// to the launch, or the launch to the game, is never taken for idle.
+const SETTLE: u32 = 2;
+
 #[derive(Default)]
 struct Ctx {
     flow: Option<Flow>,
     /// Controllers dismissed with "Not now" this session.
     dismissed: HashSet<String>,
+    /// An automatic offer waiting for the launcher to be idle.
+    deferred: Deferred,
+}
+
+/// An automatic offer held back because the launcher was busy. It names no
+/// controller: what is connected and unbound is read again at every look, so
+/// one that was unplugged, bound or ignored meanwhile is never offered.
+#[derive(Debug, Default, PartialEq)]
+struct Deferred {
+    /// An offer is held back, and the one retry timer is scheduled.
+    waiting: bool,
+    /// Held since the last look: the controller that just connected may not
+    /// be in the input thread's list yet, so one look may find nothing.
+    fresh: bool,
+    /// Looks so far that didn't find an idle launcher.
+    busy_looks: u32,
+    /// Idle looks in a row.
+    calm: u32,
+}
+
+/// What a look at a held-back offer decides.
+#[derive(Debug, PartialEq)]
+enum Look {
+    /// Not idle for long enough yet: look again after this long.
+    Wait(Duration),
+    /// Idle for long enough: offer now. The retry timer ends.
+    Offer,
+    /// Nothing left to offer. The retry timer ends.
+    Drop,
+}
+
+impl Deferred {
+    /// Hold an offer back. True when the retry timer has to be started: it
+    /// is already scheduled when an earlier offer is still waiting.
+    fn hold(&mut self) -> bool {
+        self.fresh = true;
+        !std::mem::replace(&mut self.waiting, true)
+    }
+
+    /// One look by the retry timer: `busy` is whether the launcher is, and
+    /// `eligible` whether a connected controller still wants the offer.
+    fn look(&mut self, busy: bool, eligible: bool) -> Look {
+        let fresh = std::mem::take(&mut self.fresh);
+        if !self.waiting || !(eligible || fresh) {
+            *self = Self::default();
+            return Look::Drop;
+        }
+        if busy || !eligible {
+            self.calm = 0;
+            self.busy_looks = self.busy_looks.saturating_add(1);
+            return Look::Wait(if self.busy_looks > QUICK_LOOKS {
+                RETRY_SLOW
+            } else {
+                RETRY
+            });
+        }
+        self.calm += 1;
+        if self.calm < SETTLE {
+            return Look::Wait(RETRY);
+        }
+        *self = Self::default();
+        Look::Offer
+    }
 }
 
 pub(crate) fn install(app: &AppWindow, st: &State) {
@@ -145,37 +225,106 @@ fn connected(st: &State) -> Vec<(String, String)> {
         .clone()
 }
 
-/// Offer the flow for a connected controller with no profile: `hint` is one
-/// that just connected (it may not be in the input thread's list yet).
-fn offer(app: &AppWindow, st: &State, ctx: &Rc<RefCell<Ctx>>, hint: Option<(String, String)>) {
+/// A launch is on its way, or a game has the screen: being prepared, running
+/// (or its spice2x config window open), or crashed and about to be relaunched.
+fn launching(app: &AppWindow, st: &State) -> bool {
+    // One lock at a time, each released before the next.
+    let session = st
+        .pid_state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_some();
+    let relaunch = st
+        .relaunch
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .pending
+        .is_some();
+    app.get_running() || app.get_preparing() || super::launch::preparing() || session || relaunch
+}
+
+/// Not a moment to open the dialog: something else has the screen or the
+/// input, or is about to. Opening it over a launch being prepared (or the
+/// update before one) would cancel that launch.
+fn busy(app: &AppWindow, st: &State, ctx: &Rc<RefCell<Ctx>>) -> bool {
     let controls = app.global::<crate::Controls>();
+    let prefs = app.global::<crate::Prefs>();
     let capturing =
         !controls.get_capturing_kb().is_empty() || !controls.get_pad_capturing_action().is_empty();
-    let busy = ctx.borrow().flow.is_some()
-        || app.get_running()
+    let binding = ctx.borrow().flow.is_some();
+    binding
         || app.get_warming()
+        || launching(app, st)
+        || prefs.get_spice_updating()
         || overlay_open(app)
+        || app.global::<crate::Recap>().get_shown()
         || app.global::<crate::Selection>().get_confirm_open()
-        || capturing;
-    if busy {
-        return;
-    }
+        || app.global::<crate::Nav>().get_popup_count() > 0
+        || capturing
+}
+
+/// The first of `candidates` to offer the flow to: no profile yet, not
+/// ignored, and not dismissed this session.
+fn pick(
+    st: &State,
+    ctx: &Rc<RefCell<Ctx>>,
+    candidates: Vec<(String, String)>,
+) -> Option<(String, String)> {
+    let c = st.cfg.borrow();
+    let cx = ctx.borrow();
+    candidates.into_iter().find(|(id, _)| {
+        !config::pad_exists(&c, id)
+            && !c.settings.ignored_pads.iter().any(|i| i == id)
+            && !cx.dismissed.contains(id)
+    })
+}
+
+/// Offer the flow for a connected controller with no profile: `hint` is one
+/// that just connected (it may not be in the input thread's list yet). While
+/// the launcher is busy the offer is held back instead (see `Deferred`).
+fn offer(app: &AppWindow, st: &State, ctx: &Rc<RefCell<Ctx>>, hint: Option<(String, String)>) {
     let mut candidates = connected(st);
     if let Some(h) = hint.filter(|(id, _)| !id.is_empty()) {
         candidates.insert(0, h);
     }
-    let pick = {
-        let c = st.cfg.borrow();
-        let cx = ctx.borrow();
-        candidates.into_iter().find(|(id, _)| {
-            !config::pad_exists(&c, id)
-                && !c.settings.ignored_pads.iter().any(|i| i == id)
-                && !cx.dismissed.contains(id)
-        })
+    // Nothing to offer (the usual case: a known controller reconnecting)
+    // holds nothing back and starts no timer.
+    let Some((id, name)) = pick(st, ctx, candidates) else {
+        return;
     };
-    if let Some((id, name)) = pick {
-        begin(app, st, ctx, id, name);
+    // An offer already waiting has the turn: this one joins it.
+    let waiting = ctx.borrow().deferred.waiting;
+    if waiting || busy(app, st, ctx) {
+        if ctx.borrow_mut().deferred.hold() {
+            schedule_look(app.as_weak(), st.clone(), ctx.clone(), RETRY);
+        }
+        return;
     }
+    begin(app, st, ctx, id, name);
+}
+
+/// The retry timer of a held-back offer: one look after `delay`, which either
+/// schedules the next or ends the chain. `Deferred::hold` starts it, and only
+/// while none is scheduled, so there is never more than one.
+fn schedule_look(
+    app_weak: slint::Weak<AppWindow>,
+    st: State,
+    ctx: Rc<RefCell<Ctx>>,
+    delay: Duration,
+) {
+    slint::Timer::single_shot(delay, move || {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        let is_busy = busy(&app, &st, &ctx);
+        let eligible = pick(&st, &ctx, connected(&st)).is_some();
+        let next = ctx.borrow_mut().deferred.look(is_busy, eligible);
+        match next {
+            Look::Wait(delay) => schedule_look(app_weak, st, ctx, delay),
+            Look::Offer => offer(&app, &st, &ctx, None),
+            Look::Drop => {}
+        }
+    });
 }
 
 fn begin(app: &AppWindow, st: &State, ctx: &Rc<RefCell<Ctx>>, id: String, name: String) {
@@ -505,5 +654,160 @@ mod tests {
         let early = vec![(3, "b1".to_string())];
         assert_eq!(judge(&early, 2, "b1"), Outcome::Taken("Back / close"));
         assert_eq!(judge(&got, STEPS.len(), "b9"), Outcome::Finish);
+    }
+
+    #[test]
+    fn a_held_back_offer_waits_for_a_settled_idle_launcher() {
+        let mut d = Deferred::default();
+        assert!(d.hold(), "the first offer held back starts the timer");
+        assert!(!d.hold(), "a second one joins it: still one timer");
+        // The launch is prepared, then the game runs.
+        assert_eq!(d.look(true, true), Look::Wait(RETRY));
+        assert_eq!(d.look(true, true), Look::Wait(RETRY));
+        // A gap between an update and the launch it hands over to isn't
+        // idle: the count starts again.
+        for _ in 1..SETTLE {
+            assert_eq!(d.look(false, true), Look::Wait(RETRY));
+        }
+        assert_eq!(d.look(true, true), Look::Wait(RETRY));
+        for _ in 1..SETTLE {
+            assert_eq!(d.look(false, true), Look::Wait(RETRY));
+        }
+        assert_eq!(d.look(false, true), Look::Offer);
+        // Offered once: nothing is left waiting, and a later one starts over.
+        assert_eq!(d, Deferred::default());
+        assert_eq!(d.look(false, true), Look::Drop);
+        assert!(d.hold());
+    }
+
+    #[test]
+    fn a_held_back_offer_ends_when_nothing_is_left_to_offer() {
+        // Unplugged (or bound in Controls, or ignored) while the game ran.
+        let mut d = Deferred::default();
+        d.hold();
+        assert_eq!(d.look(true, true), Look::Wait(RETRY));
+        assert_eq!(d.look(true, false), Look::Drop);
+        assert_eq!(d, Deferred::default());
+        // Just connected and not in the input thread's list yet: one look
+        // may find nothing, and offers nothing even on an idle launcher.
+        assert!(d.hold());
+        assert_eq!(d.look(false, false), Look::Wait(RETRY));
+        assert_eq!(d.look(false, false), Look::Drop);
+        assert!(d.hold());
+        assert_eq!(d.look(false, false), Look::Wait(RETRY));
+        for _ in 1..SETTLE {
+            assert_eq!(d.look(false, true), Look::Wait(RETRY));
+        }
+        assert_eq!(d.look(false, true), Look::Offer);
+    }
+
+    #[test]
+    fn a_long_wait_looks_less_often() {
+        let mut d = Deferred::default();
+        d.hold();
+        for _ in 0..QUICK_LOOKS {
+            assert_eq!(d.look(true, true), Look::Wait(RETRY));
+        }
+        assert_eq!(d.look(true, true), Look::Wait(RETRY_SLOW));
+        assert_eq!(d.look(true, true), Look::Wait(RETRY_SLOW));
+        // The game ends: settling is at the quick pace again.
+        for _ in 1..SETTLE {
+            assert_eq!(d.look(false, true), Look::Wait(RETRY));
+        }
+        assert_eq!(d.look(false, true), Look::Offer);
+    }
+
+    /// An idle launcher with one connected controller that has no profile.
+    fn unbound_pad() -> (AppWindow, State, Rc<RefCell<Ctx>>) {
+        i_slint_backend_testing::init_no_event_loop();
+        let app = AppWindow::new().unwrap();
+        app.set_warming(false);
+        let st = State::with_volume(
+            config::Config::default(),
+            marquee_asio_shared::SharedSettings::inert(),
+            None,
+        );
+        st.gp_shared.lock().unwrap().connected = vec![("pad-1".into(), "Pad".into())];
+        (app, st, Rc::default())
+    }
+
+    #[test]
+    fn a_launch_an_update_and_a_game_are_not_idle() {
+        let (app, st, ctx) = unbound_pad();
+        assert!(!busy(&app, &st, &ctx));
+
+        app.set_preparing(true);
+        assert!(busy(&app, &st, &ctx));
+        app.set_preparing(false);
+
+        let prefs = app.global::<crate::Prefs>();
+        prefs.set_spice_updating(true);
+        assert!(busy(&app, &st, &ctx));
+        prefs.set_spice_updating(false);
+
+        app.set_running(true);
+        assert!(busy(&app, &st, &ctx));
+        app.set_running(false);
+
+        // A crashed game waiting out its relaunch delay.
+        st.relaunch.lock().unwrap().pending = Some(uuid::Uuid::new_v4());
+        assert!(busy(&app, &st, &ctx));
+        *st.relaunch.lock().unwrap() = Default::default();
+
+        app.global::<crate::Recap>().set_shown(true);
+        assert!(busy(&app, &st, &ctx));
+        app.global::<crate::Recap>().set_shown(false);
+
+        assert!(!busy(&app, &st, &ctx));
+    }
+
+    #[test]
+    fn a_controller_connecting_during_a_launch_is_held_back() {
+        use i_slint_backend_testing::mock_elapsed_time;
+        let (app, st, ctx) = unbound_pad();
+        let qb = app.global::<QuickBind>();
+        let tick = RETRY + Duration::from_millis(50);
+        let held = |ctx: &Rc<RefCell<Ctx>>| ctx.borrow().deferred.waiting;
+
+        app.set_preparing(true);
+        offer(&app, &st, &ctx, Some(("pad-1".into(), "Pad".into())));
+        // The same controller reported again: nothing more is started.
+        offer(&app, &st, &ctx, None);
+        assert!(!qb.get_open());
+        assert!(held(&ctx));
+
+        // Prepared, and straight into the game: still held.
+        for _ in 0..3 {
+            mock_elapsed_time(tick);
+        }
+        app.set_running(true);
+        app.set_preparing(false);
+        for _ in 0..3 {
+            mock_elapsed_time(tick);
+        }
+        assert!(!qb.get_open());
+        assert!(ctx.borrow().flow.is_none());
+        assert!(held(&ctx));
+
+        // Unplugged while the game runs: the wait ends and its timer with it.
+        st.gp_shared.lock().unwrap().connected.clear();
+        mock_elapsed_time(tick);
+        assert_eq!(ctx.borrow().deferred, Deferred::default());
+        mock_elapsed_time(tick);
+        assert!(!qb.get_open());
+        assert!(!config::pad_exists(&st.cfg.borrow(), "pad-1"));
+    }
+
+    #[test]
+    fn a_known_controller_holds_nothing_back() {
+        let (app, st, ctx) = unbound_pad();
+        // Dismissed this session, and nothing connected: no offer, no timer.
+        ctx.borrow_mut().dismissed.insert("pad-1".into());
+        app.set_preparing(true);
+        offer(&app, &st, &ctx, Some(("pad-1".into(), "Pad".into())));
+        st.gp_shared.lock().unwrap().connected.clear();
+        offer(&app, &st, &ctx, None);
+        assert_eq!(ctx.borrow().deferred, Deferred::default());
+        assert!(!app.global::<QuickBind>().get_open());
     }
 }

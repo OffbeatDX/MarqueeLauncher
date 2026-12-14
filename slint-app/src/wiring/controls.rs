@@ -10,6 +10,34 @@ use std::sync::{Arc, Mutex};
 
 const FORCE_STOP_ACTION: &str = "__force_stop";
 
+fn edit_force_stop(app: &AppWindow, cfg: &Rc<RefCell<Config>>, combo: &str) {
+    let result = crate::hotkey::apply(app, combo);
+    finish_force_stop_edit(app, combo, result, || {
+        persist_settings(Some(app), cfg, |c| {
+            combo.clone_into(&mut c.settings.force_stop_hotkey);
+        });
+    });
+}
+
+fn finish_force_stop_edit(
+    app: &AppWindow,
+    combo: &str,
+    result: Result<(), String>,
+    save: impl FnOnce(),
+) {
+    // End capture even on rejection so the previous binding is visible again.
+    let controls = app.global::<Controls>();
+    if controls.get_capturing_kb() == FORCE_STOP_ACTION {
+        controls.set_capturing_kb("".into());
+    }
+    if let Err(error) = result {
+        crate::hotkey::report_error(app, error);
+        return;
+    }
+    save();
+    set_force_stop_display(app, combo);
+}
+
 pub(crate) fn install(app: &AppWindow, st: &State) {
     install_with_hid(app, st, true);
 }
@@ -184,14 +212,7 @@ pub(crate) fn install_with_hid(app: &AppWindow, st: &State, start_hid: bool) {
                         toast(&app, ToastKind::Error, "Use a modifier + key, or any F-key");
                         return;
                     }
-                    {
-                        let mut c = cfg.borrow_mut();
-                        c.settings.force_stop_hotkey = combo.clone();
-                        finish_save(Some(&app), "settings", c.queue_settings());
-                    }
-                    crate::hotkey::apply(&app, &combo);
-                    app.global::<Controls>().set_capturing_kb("".into());
-                    set_force_stop_display(&app, &combo);
+                    edit_force_stop(&app, &cfg, &combo);
                     return;
                 }
                 {
@@ -211,18 +232,12 @@ pub(crate) fn install_with_hid(app: &AppWindow, st: &State, start_hid: bool) {
             let Some(app) = app_weak.upgrade() else {
                 return;
             };
+            if action == FORCE_STOP_ACTION {
+                edit_force_stop(&app, &cfg, "");
+                return;
+            }
             if app.global::<Controls>().get_capturing_kb() == action {
                 app.global::<Controls>().set_capturing_kb("".into());
-            }
-            if action == FORCE_STOP_ACTION {
-                {
-                    let mut c = cfg.borrow_mut();
-                    c.settings.force_stop_hotkey.clear();
-                    finish_save(Some(&app), "settings", c.queue_settings());
-                }
-                crate::hotkey::apply(&app, "");
-                set_force_stop_display(&app, "");
-                return;
             }
             {
                 let mut c = cfg.borrow_mut();
@@ -634,4 +649,41 @@ fn apply_pad_change(
 ) {
     persist_settings(Some(app), cfg, f);
     rebuild_pad_profiles(app, &cfg.borrow(), gp_shared);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejected_force_stop_edit_keeps_display_and_skips_save() {
+        i_slint_backend_testing::init_no_event_loop();
+        let app = AppWindow::new().unwrap();
+        crate::ui_model::audio::set_headless(&app);
+        let controls = app.global::<Controls>();
+        set_force_stop_display(&app, "Ctrl+F9");
+        controls.set_capturing_kb(FORCE_STOP_ACTION.into());
+        finish_force_stop_edit(&app, "Alt+Q", Err("Already in use".into()), || {
+            panic!("queued a rejected edit")
+        });
+        assert!(controls.get_capturing_kb().is_empty());
+        assert_eq!(controls.get_force_stop_hotkey(), "Ctrl + F9");
+        let toast = app.global::<crate::Toast>();
+        assert_eq!(toast.get_kind(), ToastKind::Error);
+        assert_eq!(toast.get_msg(), "Already in use");
+    }
+
+    #[test]
+    fn headless_force_stop_edits_and_clear_commit_without_a_window() {
+        i_slint_backend_testing::init_no_event_loop();
+        let app = AppWindow::new().unwrap();
+        crate::ui_model::audio::set_headless(&app);
+        let mut saved = Vec::new();
+        for (combo, display) in [("Alt+Q", "Alt + Q"), ("", "Disabled")] {
+            let result = crate::hotkey::apply(&app, combo);
+            finish_force_stop_edit(&app, combo, result, || saved.push(combo));
+            assert_eq!(app.global::<Controls>().get_force_stop_hotkey(), display);
+        }
+        assert_eq!(saved, ["Alt+Q", ""]);
+    }
 }

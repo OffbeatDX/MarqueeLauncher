@@ -42,10 +42,6 @@ pub(crate) fn install(app: &AppWindow, st: &State) {
         });
     }
 
-    app.on_quit(|| {
-        let _ = slint::quit_event_loop();
-    });
-
     {
         let app_weak = app.as_weak();
         let cfg = cfg.clone();

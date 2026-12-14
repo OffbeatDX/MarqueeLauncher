@@ -88,6 +88,11 @@ export component ScanImport inherits Rectangle {
             }
         }
 
+        if !ScanState.busy && ScanState.guidance != "" : Rectangle { height: 10px; }
+        if !ScanState.busy && ScanState.guidance != "" : Text {
+            text: ScanState.guidance;
+            color: Theme.warning; font-size: Theme.font-small; wrap: word-wrap;
+        }
         Rectangle { height: 18px; }
         HorizontalLayout {
             spacing: 10px;

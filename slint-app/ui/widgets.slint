@@ -19,11 +19,13 @@ export component Icon inherits Rectangle {
     }
 }
 
-// A hover label for icon-only buttons. Fades in after a short pause so it
-// doesn't flash while the pointer merely crosses a row of buttons.
+// A hover/focus label for icon-only buttons. Fades in after a short pause on
+// hover so it doesn't flash while the pointer merely crosses a row of buttons,
+// and appears immediately when driven by keyboard or controller focus.
 export component Tip inherits Rectangle {
     in property <string> text;
     in property <bool> shown;
+    in property <bool> instant: false;
     in property <bool> below: true;
     in property <length> anchor-w;
     in property <length> anchor-h;
@@ -42,7 +44,7 @@ export component Tip inherits Rectangle {
     states [
         up when root.shown : {
             opacity: 1;
-            in { animate opacity { delay: 350ms; duration: Theme.dur-fast; } }
+            in { animate opacity { delay: root.instant ? 0ms : 350ms; duration: Theme.dur-fast; } }
             out { animate opacity { duration: 80ms; } }
         }
     ]
@@ -169,8 +171,9 @@ export component IconButton inherits Rectangle {
     in property <string> icon;
     in property <length> dim: 40px;
     in property <length> icon-size: 18px;
-    // What the button does, shown on hover. Icon-only buttons are otherwise
-    // guesswork, especially on a cabinet the user didn't set up.
+    // What the button does, shown on hover and keyboard/controller focus.
+    // Icon-only buttons are otherwise guesswork, especially on a cabinet the
+    // user didn't set up.
     in property <string> tip;
     in property <bool> tip-below: true;
     // A toggled-on state (e.g. a favourite): the icon takes `active-tint`.
@@ -182,8 +185,8 @@ export component IconButton inherits Rectangle {
     height: dim;
     border-radius: Theme.radius-md;
     border-width: 1px;
-    border-color: ta.has-hover ? Theme.accent-a : Theme.border;
-    background: ta.has-hover ? Theme.surface2 : Theme.surface.with-alpha(0.85);
+    border-color: (ta.has-hover || root.nav-focused) ? Theme.accent-a : Theme.border;
+    background: (ta.has-hover || root.nav-focused) ? Theme.surface2 : Theme.surface.with-alpha(0.85);
     animate background, border-color { duration: Theme.dur-fast; easing: ease-out; }
     ta := TouchArea {
         clicked => { root.clicked(); }
@@ -193,12 +196,13 @@ export component IconButton inherits Rectangle {
         y: (parent.height - self.height) / 2;
         size: root.icon-size;
         data: root.icon;
-        tint: root.active ? root.active-tint : (ta.has-hover ? Theme.text1 : Theme.text2);
+        tint: root.active ? root.active-tint : ((ta.has-hover || root.nav-focused) ? Theme.text1 : Theme.text2);
     }
     FocusRing { shown: root.nav-focused; }
     if root.tip != "" : Tip {
         text: root.tip;
-        shown: ta.has-hover;
+        shown: ta.has-hover || root.nav-focused;
+        instant: root.nav-focused;
         below: root.tip-below;
         anchor-w: root.width;
         anchor-h: root.height;
@@ -536,7 +540,6 @@ export component VolumeSlider inherits Rectangle {
         // contact is driving it.
         drop-shadow-blur: root.grabbed ? 14px : ((ta.pressed || root.mt-active) ? 10px : 4px);
         drop-shadow-color: root.grabbed ? Theme.glow : Theme.shadow-soft;
-        animate drop-shadow-blur { duration: Theme.dur-fast; easing: ease-out; }
     }
 
     ta := TouchArea {

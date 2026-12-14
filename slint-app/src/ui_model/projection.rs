@@ -1,4 +1,3 @@
-use super::image::{load_image, BANNER_MAX_EDGE, COVER_MAX_EDGE};
 use crate::config::{Config, GameEntry};
 use crate::{AppWindow, Game, GameKind, Servers};
 use slint::ComponentHandle;
@@ -52,13 +51,14 @@ pub(crate) fn refresh_servers(app: &AppWindow, cfg: &Config, games_model: &Rc<Ve
         .filter(|s| !s.segatools)
         .map(|s| s.name.as_str().into())
         .collect();
-    let sega_names: Vec<SharedString> = cfg
+    let mut sega_names: Vec<SharedString> = cfg
         .library
         .servers
         .iter()
         .filter(|s| s.segatools)
         .map(|s| s.name.as_str().into())
         .collect();
+    sega_names.insert(0, "Use segatools.ini".into());
     app.global::<Servers>()
         .set_names_spice(ModelRc::from(Rc::new(VecModel::from(spice_names))));
     app.global::<Servers>()
@@ -95,14 +95,26 @@ fn server_index(cfg: &Config, g: &GameEntry) -> i32 {
         .map_or(-1, |i| i as i32)
 }
 
-pub(crate) fn to_ui_game(cfg: &Config, g: &GameEntry, with_banner: bool) -> Game {
-    let (cover, has_cover) = load_image(&g.icon_path, COVER_MAX_EDGE);
-    let (banner, has_banner) = if with_banner {
-        load_image(banner_path(g), BANNER_MAX_EDGE)
-    } else {
-        (Image::default(), false)
-    };
-    build_game(cfg, g, cover, has_cover, banner, has_banner)
+/// `g` as a library row with `cover` already decoded (none: no cover yet).
+/// Nothing is decoded here: rows are built on the UI thread, and new art goes
+/// through `refresh_covers`.
+pub(crate) fn to_ui_game_with_cover(cfg: &Config, g: &GameEntry, cover: Option<Image>) -> Game {
+    let has_cover = cover.is_some();
+    build_game(
+        cfg,
+        g,
+        cover.unwrap_or_default(),
+        has_cover,
+        Image::default(),
+        false,
+    )
+}
+
+/// The cover a rebuilt row can keep from `old` (the row it replaces): only when
+/// the game's cover file is unchanged and the old row had it decoded.
+pub(crate) fn reusable_cover(old: Option<&Game>, old_path: &str, new_path: &str) -> Option<Image> {
+    old.filter(|g| g.has_cover && old_path == new_path && !new_path.trim().is_empty())
+        .map(|g| g.cover.clone())
 }
 
 /// How a saved game launches, in the same precedence `launch.rs` uses.
@@ -216,6 +228,25 @@ mod tests {
         );
         assert!(known_series("Taiko Drum").is_none());
         assert!(known_series("Portal 2").is_none());
+    }
+
+    #[test]
+    fn rows_reuse_a_cover_only_for_the_same_file() {
+        let cfg = Config::default();
+        let entry = GameEntry {
+            icon_path: "a.png".into(),
+            ..GameEntry::default()
+        };
+        let with = to_ui_game_with_cover(&cfg, &entry, Some(Image::default()));
+        assert!(with.has_cover && !with.has_banner);
+        let without = to_ui_game_with_cover(&cfg, &entry, None);
+        assert!(!without.has_cover);
+
+        assert!(reusable_cover(Some(&with), "a.png", "a.png").is_some());
+        assert!(reusable_cover(Some(&with), "a.png", "b.png").is_none());
+        assert!(reusable_cover(Some(&without), "a.png", "a.png").is_none());
+        assert!(reusable_cover(None, "a.png", "a.png").is_none());
+        assert!(reusable_cover(Some(&with), "", "").is_none());
     }
 
     #[test]

@@ -361,6 +361,7 @@ fn scenario_game_and_server_editors() {
         ed.set_kind(GameKind::Generic);
         ed.set_name("Test Rhythm Game".into());
         ed.set_target(exe.to_str().unwrap().into());
+        ed.set_track("rhythm.exe".into());
         ed.set_args("--launch-product=league_of_legends\n--launch-patchline=live".into());
         ed.invoke_save();
 
@@ -418,6 +419,7 @@ fn scenario_game_and_server_editors() {
         );
         t.app.invoke_game_edit();
         assert!(t.app.get_game_editor_open());
+        assert_eq!(t.app.global::<GameEdit>().get_track(), "rhythm.exe");
         assert_eq!(
             t.app.global::<GameEdit>().get_args(),
             "--launch-product=league_of_legends\n--launch-patchline=live"
@@ -472,6 +474,9 @@ fn scenario_settings_theme_clock_and_reload() {
         assert_eq!(t.cfg.borrow().settings.clock_12h, !was_12h);
 
         let was_attract = prefs.get_attract();
+        assert!(!prefs.get_launcher_updates());
+        prefs.invoke_toggled(PrefToggle::LauncherUpdates, true);
+        assert!(t.cfg.borrow().settings.launcher_updates);
         prefs.invoke_toggled(PrefToggle::Attract, !was_attract);
         assert_eq!(prefs.get_attract(), !was_attract);
 
@@ -484,12 +489,45 @@ fn scenario_settings_theme_clock_and_reload() {
 
     {
         let t = TestApp::mount(dir.clone()).expect("remount settings test");
+        assert!(t.app.global::<Prefs>().get_launcher_updates());
         assert!(
             !t.app.global::<Theme>().get_dark(),
             "light theme persisted across reload"
         );
     }
 
+    cleanup_dir(&dir);
+}
+
+fn scenario_failed_save_reload() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = scratch_dir("locked_reload");
+    let mut cfg = Config::default();
+    seed_config(&dir, &mut cfg);
+    let t = TestApp::mount(dir.clone()).unwrap();
+    t.app.set_settings_open(true);
+    settle_ui();
+    let prefs = t.app.global::<Prefs>();
+    let original = t.cfg.borrow().settings.clock_12h;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(t.path("settings.json"))
+        .unwrap();
+    t.app.invoke_toggle_clock();
+    prefs.invoke_reload();
+    settle_ui();
+    assert!(t
+        .app
+        .global::<marquee_slint::Toast>()
+        .get_msg()
+        .contains("settings.json"));
+    assert_eq!(t.cfg.borrow().settings.clock_12h, !original);
+    drop(file);
+    prefs.invoke_reload();
+    settle_ui();
+    assert_eq!(t.cfg.borrow().settings.clock_12h, !original);
+    drop(t);
     cleanup_dir(&dir);
 }
 
@@ -503,6 +541,27 @@ fn scenario_kiosk_pin_gate_and_controller_panel_nav() {
 
     let t = TestApp::mount(dir.clone()).expect("mount pin/nav test");
     assert!(t.app.global::<Kiosk>().get_has_pin());
+    let marquee = t.attach_marquee();
+    for (name, window) in [("main", t.app.window()), ("marquee", marquee.window())] {
+        window.dispatch_event(slint::platform::WindowEvent::CloseRequested);
+        assert!(
+            t.app.get_pin_open(),
+            "{name} close must request the kiosk PIN"
+        );
+        assert_eq!(t.app.global::<Kiosk>().get_pending(), GuardedAction::Quit);
+        t.send_pad_action(Action::Back, true);
+        assert!(!t.app.get_pin_open());
+    }
+    t.app.set_preparing(true);
+    t.app.invoke_mirror_changed();
+    assert!(marquee.get_preparing());
+    t.send_pad_action(Action::Settings, true);
+    assert!(!t.app.get_pin_open(), "preparation owns cabinet input");
+    assert!(render_at(&t.app, 960, 540, "preparing_launch").2);
+    t.app.set_preparing(false);
+    t.app.invoke_mirror_changed();
+    assert!(!marquee.get_preparing());
+    drop(marquee);
 
     // Requesting Settings while PIN-locked opens the PIN pad, not Settings.
     t.send_pad_action(Action::Settings, true);
@@ -548,9 +607,42 @@ fn scenario_kiosk_pin_gate_and_controller_panel_nav() {
         "second NavDown advances to the next Settings slot"
     );
 
+    let toast = t.app.global::<marquee_slint::Toast>();
+    toast.set_msg("Saved settings.json. You can continue using the launcher.".into());
+    toast.set_ticks(100);
+    for (width, height) in [(720, 960), (960, 540), (1280, 720)] {
+        render_at(&t.app, width, height, &format!("toast_settings_{width}"));
+        let (x, y, w, h) = element_rect(&t.app, "AppWindow::toast");
+        let (panel_x, ..) = element_rect(&t.app, "AppWindow::settings-p");
+        assert!(x >= 0. && y >= 0. && w > 0. && h > 0. && x + w <= panel_x);
+    }
     let (w, h, non_zero) = render_720p(&t.app, "05_settings_panel_nav");
     assert_eq!((w, h), (1280, 720));
     assert!(non_zero);
+
+    let prefs = t.app.global::<Prefs>();
+    let nav = t.app.global::<Nav>();
+    nav.set_settings(SettingsSlot::CheckLauncher);
+    let before = toast.get_msg();
+    t.send_pad_action(Action::Launch, true);
+    assert!(prefs.get_launcher_newer());
+    assert!(prefs.get_launcher_status().contains("2099.1.1.1"));
+    assert!(!prefs.get_launcher_updates(), "manual checks don't opt in");
+    assert_eq!(toast.get_msg(), before);
+    t.send_pad_action(Action::NavDown, true);
+    assert_eq!(nav.get_settings(), SettingsSlot::ViewLauncherRelease);
+    t.send_pad_action(Action::Launch, true);
+    assert!(!prefs.get_launcher_open_error().is_empty());
+    assert!(!prefs.get_launcher_opening());
+    assert_eq!(toast.get_msg(), before);
+    prefs.invoke_toggled(PrefToggle::LauncherUpdates, true);
+    prefs.invoke_toggled(PrefToggle::LauncherUpdates, false);
+    assert!(
+        prefs.get_launcher_newer(),
+        "manual results survive preference changes"
+    );
+    prefs.invoke_check_launcher();
+    assert!(prefs.get_launcher_open_error().is_empty());
 
     // Back closes Settings.
     t.send_pad_action(Action::Back, true);
@@ -619,10 +711,22 @@ fn scenario_multi_resolution_and_session_recap() {
 
     let t = TestApp::mount(dir.clone()).expect("mount multi-res test");
 
+    for (width, height) in [(960, 540), (720, 960)] {
+        let (w, h, ok) = render_at(&t.app, width, height, &format!("compact_{width}x{height}"));
+        assert!(ok);
+        assert_eq!((w, h), (width, height));
+    }
+
     // 1920x1080 desktop/cabinet layout.
     let (w, h, ok) = render_at(&t.app, 1920, 1080, "07_carousel_1080p");
     assert_eq!((w, h), (1920, 1080));
     assert!(ok);
+
+    assert!(render_at(&t.app, 1024, 576, "compact_1024x576").2);
+    t.app
+        .set_focused_index(t.app.get_games().row_count() as i32);
+    assert!(render_at(&t.app, 960, 540, "compact_add").2);
+    t.app.set_focused_index(0);
 
     // 720x1280 portrait layout (vertical arcade cabinet / tate).
     let (w, h, ok) = render_at(&t.app, 720, 1280, "08_carousel_portrait");
@@ -631,7 +735,10 @@ fn scenario_multi_resolution_and_session_recap() {
 
     // Session Recap overlay with milestone & record flourish.
     let recap = t.app.global::<Recap>();
-    recap.set_game("Sound Voltex Exceed Gear".into());
+    let completed = cfg.library.games[0].id.to_string();
+    t.app.invoke_record_playtime(completed.clone().into(), 2415);
+    assert_eq!(recap.get_game_id().as_str(), completed);
+    assert_eq!(recap.get_game().as_str(), "Sound Voltex Exceed Gear");
     recap.set_session_secs(2415);
     recap.set_total_secs(20915);
     recap.set_plays(25);
@@ -647,6 +754,65 @@ fn scenario_multi_resolution_and_session_recap() {
     let (w, h, ok) = render_720p(&t.app, "09_session_recap");
     assert_eq!((w, h), (1280, 720));
     assert!(ok);
+    assert!(!recap.get_play_focused());
+    t.send_pad_action(Action::NavRight, true);
+    assert!(recap.get_play_focused() && recap.get_paused());
+    let remaining = recap.get_ticks();
+    mock_elapsed_time(Duration::from_secs(2));
+    assert_eq!(recap.get_ticks(), remaining);
+    assert!(render_at(&t.app, 960, 540, "recap_compact").2);
+    t.send_pad_action(Action::NavLeft, true);
+    t.send_pad_action(Action::Launch, true);
+    assert!(!recap.get_shown());
+
+    // Keep the real replay routing but replace the final launch with a spy.
+    // A marquee search leaves only another game on screen during the recap.
+    let launches = Rc::new(std::cell::Cell::new(0));
+    let seen = launches.clone();
+    let weak = t.app.as_weak();
+    t.app.on_launch(move || {
+        let app = weak.upgrade().unwrap();
+        let game = app
+            .get_games()
+            .row_data(app.get_focused_index() as usize)
+            .unwrap();
+        assert_eq!(game.name.as_str(), "Sound Voltex Exceed Gear");
+        seen.set(seen.get() + 1);
+    });
+    for route in 0..3 {
+        recap.invoke_open();
+        t.app.set_search_text("DDR".into());
+        t.app.invoke_search_changed();
+        settle_ui();
+        assert_eq!(t.app.get_games().row_count(), 1);
+        t.send_pad_action(Action::NavRight, true);
+        match route {
+            0 => t.send_pad_action(Action::Launch, true),
+            1 => {
+                use slint::platform::WindowEvent;
+                let window = t.app.window();
+                window.dispatch_event(WindowEvent::KeyPressed { text: " ".into() });
+                window.dispatch_event(WindowEvent::KeyReleased { text: " ".into() });
+            }
+            _ => ElementHandle::find_by_element_id(&t.app, "SessionRecap::replay-button")
+                .next()
+                .unwrap()
+                .mock_single_click(PointerEventButton::Left),
+        }
+        settle_ui();
+        assert!(!recap.get_shown());
+        assert_eq!(launches.get(), route + 1);
+    }
+    recap.set_game_id(uuid::Uuid::new_v4().to_string().into());
+    recap.invoke_open();
+    t.send_pad_action(Action::NavRight, true);
+    t.send_pad_action(Action::Launch, true);
+    assert!(!recap.get_shown());
+    assert_eq!(
+        launches.get(),
+        3,
+        "missing game must never replay the selection"
+    );
 
     drop(t);
     cleanup_dir(&dir);
@@ -791,6 +957,14 @@ fn scenario_search_sync_and_asio_buffer_options() {
     assert_eq!(t.app.get_games().row_count(), 3);
     assert_eq!(marquee.get_games().row_count(), 3);
 
+    // Back from an empty search must still dismiss both keyboards.
+    t.app.invoke_focus_search();
+    flush_changes();
+    t.send_pad_action(Action::Back, true);
+    flush_changes();
+    assert!(!t.app.get_search_focused());
+    assert!(!marquee.get_search_open());
+
     // 9. Opening an overlay or starting a game blurs search and closes the subscreen OSD keyboard.
     t.app.invoke_focus_search();
     flush_changes();
@@ -811,6 +985,18 @@ fn scenario_search_sync_and_asio_buffer_options() {
     assert!(!t.app.get_search_focused());
     assert!(!marquee.get_search_open());
     assert!(!marquee.get_kbd_open());
+
+    t.app.set_waiting_label("Waiting for game".into());
+    t.app.invoke_mirror_changed();
+    flush_changes();
+    marquee.set_stop_armed(true);
+    t.app.set_waiting_label(Default::default());
+    t.app.invoke_mirror_changed();
+    flush_changes();
+    assert!(
+        !marquee.get_stop_armed(),
+        "waiting confirmation must not carry into play"
+    );
 
     drop(marquee);
     drop(t);
@@ -902,6 +1088,17 @@ fn scenario_window_max_size_unbounded() {
     // Back to 720p for state transitions.
     render_720p(&t.app, "max_unbounded_720p");
 
+    t.send_pad_action(Action::NavUp, true);
+    assert_eq!(t.app.get_filter_focus(), 0);
+    for _ in 1..t.app.get_filter_slots() {
+        t.send_pad_action(Action::NavRight, true);
+    }
+    let sort = t.app.global::<Prefs>().get_sort_index();
+    t.send_pad_action(Action::Launch, true);
+    assert_ne!(t.app.global::<Prefs>().get_sort_index(), sort);
+    t.send_pad_action(Action::NavDown, true);
+    assert_eq!(t.app.get_filter_focus(), -1);
+
     // Clicking the sort pill still cycles sort modes cleanly.
     let before_sort = t.app.global::<Prefs>().get_sort_index();
     let pill = ElementHandle::find_by_element_id(&t.app, "AppWindow::sort-pill")
@@ -972,6 +1169,25 @@ fn scenario_window_max_size_unbounded() {
         (8.0..=28.0).contains(&overflow_gap),
         "sort-pill should sit directly after shrunk chip-flick (gap={overflow_gap})"
     );
+    ElementHandle::find_by_element_id(&t.app, "AppWindow::later-filters")
+        .next()
+        .expect("overflow scroll button")
+        .mock_single_click(PointerEventButton::Left);
+    settle_ui();
+    assert!(
+        ElementHandle::find_by_element_id(&t.app, "AppWindow::earlier-filters")
+            .next()
+            .is_some()
+    );
+    t.app.set_filter_focus(24);
+    render_at(&t.app, 720, 960, "overflow_last_portrait");
+    assert!(
+        ElementHandle::find_by_element_id(&t.app, "AppWindow::later-filters")
+            .next()
+            .is_none()
+    );
+    t.app.set_filter_focus(-1);
+    render_720p(&t.app, "overflow_last_720p");
 
     // Library with a single game (no smart filter chips at all): sort-pill aligns flush
     // with the left padding and AppWindow max-size remains unbounded.
@@ -993,6 +1209,68 @@ fn scenario_window_max_size_unbounded() {
     cleanup_dir(&dir);
 }
 
+fn scenario_deferred_quick_bind() {
+    let dir = scratch_dir("deferred_pad");
+    let mut cfg = Config::default();
+    cfg.library
+        .games
+        .push(make_game("Arcade One", "one.exe", "", ""));
+    seed_config(&dir, &mut cfg);
+    let t = TestApp::mount(dir.clone()).unwrap();
+    let prefs = t.app.global::<Prefs>();
+    let qb = t.app.global::<marquee_slint::QuickBind>();
+    let tick = || mock_elapsed_time(Duration::from_millis(550));
+    prefs.set_spice_updating(true);
+    t.connect_pad("new-pad", "New controller");
+    tick();
+    assert!(!qb.get_open());
+    prefs.set_spice_updating(false);
+    t.app.set_preparing(true);
+    tick();
+    assert!(!qb.get_open());
+    t.app.set_running(true);
+    t.app.set_preparing(false);
+    tick();
+    assert!(!qb.get_open());
+    assert!(!config::pad_exists(&t.cfg.borrow(), "new-pad"));
+    t.app.set_running(false);
+    tick();
+    assert!(!qb.get_open());
+    tick();
+    assert!(qb.get_open());
+    assert_eq!(qb.get_pad_name().as_str(), "New controller");
+    assert!(config::pad_exists(&t.cfg.borrow(), "new-pad"));
+    qb.invoke_dismiss();
+    tick();
+    tick();
+    assert!(!qb.get_open());
+    drop(t);
+    cleanup_dir(&dir);
+}
+
+fn scenario_migration_navigation() {
+    let dir = scratch_dir("migration_nav");
+    let mut cfg = Config::default();
+    cfg.library
+        .games
+        .push(make_game("Test game", "game.exe", "", ""));
+    seed_config(&dir, &mut cfg);
+    let t = TestApp::mount(dir.clone()).expect("mount migration test");
+    t.app.set_migration_offer(true);
+    settle_ui();
+    t.send_pad_action(Action::NavLeft, false);
+    assert_eq!(t.app.get_migration_focus(), 0);
+    t.send_pad_action(Action::Launch, false);
+    assert!(!t.app.get_migration_offer());
+    t.app.set_migration_offer(true);
+    settle_ui();
+    t.send_pad_action(Action::Back, true);
+    assert!(!t.app.get_migration_offer());
+    assert_eq!(t.cfg.borrow().library.games.len(), 1);
+    drop(t);
+    cleanup_dir(&dir);
+}
+
 #[test]
 fn end_to_end_suite() {
     init_headless_backend();
@@ -1001,9 +1279,12 @@ fn end_to_end_suite() {
     scenario_search_smart_chips_sort_and_selection_remove();
     scenario_game_and_server_editors();
     scenario_settings_theme_clock_and_reload();
+    scenario_failed_save_reload();
     scenario_kiosk_pin_gate_and_controller_panel_nav();
     scenario_multi_resolution_and_session_recap();
     scenario_art_cache_mrg1_and_marquee_window();
     scenario_search_sync_and_asio_buffer_options();
     scenario_window_max_size_unbounded();
+    scenario_deferred_quick_bind();
+    scenario_migration_navigation();
 }

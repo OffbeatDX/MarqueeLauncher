@@ -4,7 +4,7 @@ import { Game, GameKind, ButtonKind, ToastKind, GuardedAction, PrefToggle, Chip,
 import { TextLimits } from "format.slint";
 import { Toast, Prefs, Kiosk, Servers, Controls, ScanState, SteamState, Nav, Recap, Selection, Hints, QuickBind, Attract, Platform } from "stores.slint";
 import { SessionRecap } from "recap.slint";
-import { Icon, IconButton, ClockButton, ProgressBar } from "widgets.slint";
+import { Icon, IconButton, ClockButton, ProgressBar, FocusRing } from "widgets.slint";
 import { Btn } from "forms.slint";
 import { Scrim, AccentHeader, SlidePanel, ModalOverlay, Linger } from "common.slint";
 import { Carousel, HeroInfo, NowPlaying } from "carousel.slint";
@@ -30,9 +30,9 @@ export component AppWindow inherits Window {
     no-frame: false;
     preferred-width: 1280px;
     preferred-height: 720px;
-    // Orientation-aware floor: 1280x720 landscape, 720x1280 portrait.
-    min-width: root.viewport-h > root.viewport-w ? 720px : 1280px;
-    min-height: root.viewport-h > root.viewport-w ? 1280px : 720px;
+    // Compact layout bounds, mirrored by window_math::minimum_size.
+    min-width: root.viewport-h > root.viewport-w ? 720px : 960px;
+    min-height: root.viewport-h > root.viewport-w ? 960px : 540px;
     background: Theme.bg;
 
     in property <string> app-version;
@@ -56,6 +56,25 @@ export component AppWindow inherits Window {
     in property <float> backdrop-dir-a;
     in property <float> backdrop-dir-b;
     in property <[Chip]> filter-chips;
+    // Chips followed by Sort. -1 leaves navigation on the carousel.
+    in-out property <int> filter-focus: -1;
+    property <bool> show-filters: !root.welcome && !root.no-match && Selection.count == 0
+        && (root.filter-chips.length > 0 || root.games.length > 0);
+    out property <int> filter-slots: root.show-filters && !root.overlay-open && !root.show-wizard
+        && !root.running && !Recap.shown && !Attract.on && !root.search-focused
+        && !Prefs.spice-updating && !Selection.confirm-open && !QuickBind.open
+        ? root.filter-chips.length + (Prefs.sort-names.length > 0 ? 1 : 0) : 0;
+    changed filter-slots => {
+        if (root.filter-focus >= root.filter-slots) { root.filter-focus = -1; }
+    }
+    public function activate-filter() {
+        if (root.filter-focus < 0 || root.filter-focus >= root.filter-slots) { return; }
+        if (root.filter-focus < root.filter-chips.length) {
+            root.filter-chip(root.filter-chips[root.filter-focus].id);
+        } else {
+            Prefs.sort-selected(Math.mod(Prefs.sort-index + 1, Prefs.sort-names.length));
+        }
+    }
     in-out property <string> search-text;
     out property <bool> search-focused: search-field.focused;
     callback focus-changed();
@@ -75,12 +94,18 @@ export component AppWindow inherits Window {
 
     // ---- The running game ------------------------------------------------
     in-out property <bool> running: false;
+    in-out property <bool> preparing;
+    callback resume-after-exit-prompt();
+    in-out property <bool> return-to-game;
+    changed preparing => { fs.focus(); }
     // Seconds into the session, set by Rust from the launch timestamp while
     // the window is on screen (wiring/session.rs), not counted here: a
     // counting timer drifts, and would tick a minimised window's UI.
     in-out property <int> elapsed: 0;
     // False when the game runs elevated and the launcher can't stop it.
     in property <bool> can-stop: true;
+    in property <string> waiting-label;
+    changed waiting-label => { root.mirror-changed(); }
     callback stop();
     // The launch intro has settled (wiring/session.rs minimises the window).
     callback intro-settled();
@@ -124,6 +149,10 @@ export component AppWindow inherits Window {
     in-out property <bool> steam-import-open: false;
     in-out property <bool> pin-open: false;
     in-out property <bool> migration-offer: false;
+    // Migration dialog focus: 0 Not now, 1 Import.
+    in-out property <int> migration-focus: 1;
+    // Bumped to open the focused CSelect dropdown inside GameEditor.
+    property <int> editor-select-tick: 0;
     property <bool> overlay-open: root.settings-open || root.controls-open || root.server-editor-open || root.game-editor-open || root.stats-open || root.scan-open || root.steam-import-open || root.pin-open || root.migration-offer;
 
     in-out property <bool> filter-active: false;
@@ -156,10 +185,10 @@ export component AppWindow inherits Window {
     // The button legend (Hints): the list for whatever has the input. It sits
     // in the bottom padding, below the carousel, and is drawn above the
     // panels and dialogs so it stays readable over their scrims.
-    property <bool> modal-open: root.server-editor-open || root.game-editor-open || root.scan-open
-        || root.steam-import-open || root.pin-open || Selection.confirm-open;
+    property <bool> modal-open: root.preparing || root.server-editor-open || root.game-editor-open || root.scan-open
+        || root.steam-import-open || root.pin-open || Selection.confirm-open || root.migration-offer;
     property <bool> controls-top: root.controls-open && !root.modal-open && !root.stats-open;
-    property <[HintItem]> hint-items: Selection.confirm-open ? Hints.dialog
+    property <[HintItem]> hint-items: (Selection.confirm-open || root.migration-offer || root.recap-visible || root.filter-focus >= 0) ? Hints.dialog
         : root.controls-top && Controls.capturing-kb != "" ? Hints.capture-kb
         : root.controls-top && Controls.pad-capturing-action != ""
             ? (Controls.pad-capturing-id == Hints.pad-id ? Hints.capture-self : Hints.capture-pad)
@@ -168,11 +197,14 @@ export component AppWindow inherits Window {
         : (root.show-wizard || root.welcome) ? Hints.hub
         : Hints.library;
     property <bool> hints-shown: !root.running && !root.warming && !QuickBind.open && root.hint-items.length > 0;
-    property <length> hint-h: max(22px, 26px * root.ui-scale);
+    property <length> hint-font: Math.clamp(15px * root.ui-scale, 13px, 18px);
+    property <length> hint-h: max(24px, 29px * root.ui-scale);
     property <length> hint-gap: max(4px, 8px * root.ui-scale);
     // Beside a slide-in panel, not under it.
+    property <length> drawer-width: 480px;
+    property <length> drawer-space: root.settings-open || root.stats-open || root.controls-open ? root.drawer-width : 0px;
     property <length> hint-max-w: max(0px, root.width - 2 * root.pad-x
-        - ((root.settings-open || root.stats-open || root.controls-open) && !root.modal-open ? 480px : 0px));
+        - (root.modal-open ? 0px : root.drawer-space));
     // Which path card the add screen has focused. Nav right past the last tile steps
     // through the cards; nav left off card 0 drops back into the carousel (Rust side,
     // ui_model::apply_action). Reset whenever the add tile is left.
@@ -187,6 +219,7 @@ export component AppWindow inherits Window {
     in-out property <bool> onboarding-done: false;
     in-out property <int> wizard-focus: 0;
     out property <bool> show-wizard: root.first-run && !root.onboarding-done;
+    changed show-wizard => { if (root.show-wizard && search-field.focused) { fs.focus(); } }
     // Single dispatch for a wizard slot in the current step — pointer, keyboard, and
     // gamepad all route here. Slot layouts mirror OnboardingWizard's buttons.
     callback wizard-activate(int);
@@ -280,6 +313,7 @@ export component AppWindow inherits Window {
     changed search-text => { root.search-changed(); root.mirror-changed(); }
     changed search-focused => { root.mirror-changed(); }
     focus-search => {
+        if (root.show-wizard) { return; }
         if (Attract.on) { Attract.wake(""); }
         if (!search-field.focused) { fs.focus(); }
         search-field.focus-input();
@@ -287,6 +321,10 @@ export component AppWindow inherits Window {
     unfocus-search => {
         if (search-field.focused) { fs.focus(); }
     }
+
+    // Slint may have restored focus to a text field behind the dropdown.
+    property <bool> select-open: Nav.popup-count > 0;
+    changed select-open => { if (!root.select-open) { fs.focus(); } }
 
     // Opening or closing an overlay resets its controller focus (Nav).
     changed server-editor-open => {
@@ -300,6 +338,7 @@ export component AppWindow inherits Window {
         Nav.game-editor = GameEditorSlot.none;
         Nav.game-editor-accept = 0;
         Nav.game-editor-adjust = 0;
+        root.editor-select-tick = 0;
     }
     changed settings-open => {
         if (root.settings-open) { settings-p.reset(); Servers.check(); }
@@ -332,11 +371,14 @@ export component AppWindow inherits Window {
         Nav.steam-accept = 0;
     }
     changed pin-open => {
-        if (!root.pin-open) { fs.focus(); }
+        if (!root.pin-open) { fs.focus(); root.resume-after-exit-prompt(); }
         Nav.pin = -1;
         Nav.pin-accept = 0;
     }
-    changed migration-offer => { if (!root.migration-offer) { fs.focus(); } }
+    changed migration-offer => {
+        if (root.migration-offer) { root.migration-focus = 1; }
+        else { fs.focus(); }
+    }
     // Clicking in the remove dialog can take focus; hand it back on close.
     property <bool> remove-confirm: Selection.confirm-open;
     changed remove-confirm => { if (!root.remove-confirm) { fs.focus(); } }
@@ -366,14 +408,74 @@ export component AppWindow inherits Window {
         Controls.capturing-kb = action;
         fs.focus();
     }
+    // Step an open panel or dialog by one control via the Rust key-combo
+    // path (falling back to horizontal arrows if vertical binds were cleared),
+    // releasing immediately so no autorepeat timer lingers.
+    function overlay-step(d: int) {
+        let vk = d > 0 ? Key.DownArrow : Key.UpArrow;
+        if (root.key-combo(vk, false, false, false)) {
+            root.key-release(vk);
+        } else {
+            let hk = d > 0 ? Key.RightArrow : Key.LeftArrow;
+            if (root.key-combo(hk, false, false, false)) {
+                root.key-release(hk);
+            }
+        }
+    }
     fs := FocusScope {
         width: 100%;
         height: 100%;
         key-pressed(event) => {
+            if (root.preparing) {
+                if (!event.repeat && (event.text == Key.Escape || event.text == Key.Return || event.text == " ")) { root.stop(); }
+                return accept;
+            }
+            if (root.pin-open && event.text == Key.Escape) {
+                root.pin-open = false;
+                return accept;
+            }
+            if (root.running && root.waiting-label != "" && event.text == Key.Escape) {
+                root.stop();
+                return accept;
+            }
             if (root.running) { return reject; }
+            if (Prefs.spice-updating) {
+                if (Prefs.spice-installing) { return accept; }
+                if (event.text == Key.Escape) {
+                    Prefs.cancel-spice(false);
+                } else if (event.text == Key.Return || event.text == " ") {
+                    if (!event.repeat) { Prefs.cancel-spice(Prefs.spice-launch-focus); }
+                } else if (event.text == Key.LeftArrow || event.text == Key.UpArrow) {
+                    Prefs.spice-launch-focus = false;
+                } else if (event.text == Key.RightArrow || event.text == Key.DownArrow) {
+                    Prefs.spice-launch-focus = Prefs.spice-prelaunch;
+                } else if (event.text == Key.Tab || event.text == Key.Backtab) {
+                    Prefs.spice-launch-focus = Prefs.spice-prelaunch && !Prefs.spice-launch-focus;
+                } else if (!event.repeat) {
+                    root.key-combo(event.text, event.modifiers.shift, event.modifiers.control, event.modifiers.alt);
+                }
+                return accept;
+            }
             // Attract mode: the key only wakes the library.
             if (Attract.swallow) {
                 Attract.wake(event.text);
+                return accept;
+            }
+            // The legacy migration dialog sits above everything: arrows/Tab pick
+            // Not now or Import, Enter/Space activates it, Escape dismisses.
+            if (root.migration-offer) {
+                if (event.text == Key.LeftArrow || event.text == Key.UpArrow) {
+                    root.migration-focus = 0;
+                } else if (event.text == Key.RightArrow || event.text == Key.DownArrow) {
+                    root.migration-focus = 1;
+                } else if (event.text == Key.Tab || event.text == Key.Backtab) {
+                    root.migration-focus = root.migration-focus == 0 ? 1 : 0;
+                } else if (event.text == Key.Return || event.text == " ") {
+                    if (root.migration-focus == 1) { root.migrate-legacy(); }
+                    else { root.dismiss-migration(); }
+                } else if (event.text == Key.Escape) {
+                    root.dismiss-migration();
+                }
                 return accept;
             }
             // Quick-bind listens to its controller; the keyboard can only back out.
@@ -390,22 +492,89 @@ export component AppWindow inherits Window {
                 if (event.text == Key.Escape) { Controls.cancel-capture(); }
                 return accept;
             }
-            // The remove dialog owns the keys: ←/→ pick a button (it opens on
-            // Cancel), Enter presses it, Escape backs out.
+            // The remove dialog owns the keys: arrows/Tab pick a button (it
+            // opens on Cancel), Enter/Space presses it, Escape backs out.
             if (Selection.confirm-open) {
-                if (event.text == Key.LeftArrow) { Selection.confirm-focus = 0; }
-                else if (event.text == Key.RightArrow) { Selection.confirm-focus = 1; }
-                else if (event.text == Key.Return) {
+                if (event.text == Key.LeftArrow || event.text == Key.UpArrow) { Selection.confirm-focus = 0; }
+                else if (event.text == Key.RightArrow || event.text == Key.DownArrow) { Selection.confirm-focus = 1; }
+                else if (event.text == Key.Tab || event.text == Key.Backtab) { Selection.confirm-focus = Selection.confirm-focus == 0 ? 1 : 0; }
+                else if (event.text == Key.Return || event.text == " ") {
                     if (Selection.confirm-focus == 1) { Selection.confirm-remove(); }
                     else { Selection.confirm-open = false; }
                 }
                 else if (event.text == Key.Escape) { Selection.confirm-open = false; }
                 return accept;
             }
+            if (root.recap-visible) {
+                if (event.text == Key.Tab || event.text == Key.Backtab) {
+                    Recap.choose(!Recap.play-focused);
+                    return accept;
+                }
+                if (event.text == " " || event.text == Key.Return || event.text == Key.Escape) {
+                    if (event.repeat) { return accept; }
+                    Recap.shown = false;
+                    if (event.text != Key.Escape && Recap.play-focused) { Recap.play-again(); }
+                    return accept;
+                }
+            }
+            if (root.filter-slots > 0 && !event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta) {
+                if (event.text == Key.Tab || event.text == Key.Backtab) {
+                    let back = event.text == Key.Backtab || event.modifiers.shift;
+                    let next = root.filter-focus + (back ? -1 : 1);
+                    root.filter-focus = next < -1 ? root.filter-slots - 1 : next >= root.filter-slots ? -1 : next;
+                    return accept;
+                }
+                if (root.filter-focus >= 0 && (event.text == " " || event.text == Key.Return)) {
+                    if (!event.repeat) { root.activate-filter(); }
+                    return accept;
+                }
+                if (root.filter-focus >= 0 && event.text == Key.Escape) {
+                    root.filter-focus = -1;
+                    return accept;
+                }
+            }
+            // Inside panels and dialogs: Tab/Shift+Tab walk panel_nav without
+            // leaking focus to controls behind the overlay, Space activates (or
+            // opens a focused dropdown in the game editor), and Alt+Down / F4
+            // open a focused dropdown.
+            if (root.overlay-open) {
+                if (root.game-editor-open
+                    && (Nav.game-editor == GameEditorSlot.server
+                        || Nav.game-editor == GameEditorSlot.spice-binary
+                        || Nav.game-editor == GameEditorSlot.rotation)
+                    && (event.text == Key.F4
+                        || (event.text == Key.DownArrow && event.modifiers.alt)
+                        || (event.text == " " && !event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta))) {
+                    root.editor-select-tick += 1;
+                    return accept;
+                }
+                if (!event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta) {
+                    if (event.text == Key.Backtab || (event.text == Key.Tab && event.modifiers.shift)) {
+                        root.overlay-step(-1);
+                        return accept;
+                    }
+                    if (event.text == Key.Tab && !event.modifiers.shift) {
+                        root.overlay-step(1);
+                        return accept;
+                    }
+                    if (event.text == " ") {
+                        if (root.key-combo(Key.Return, false, false, false)) {
+                            root.key-release(Key.Return);
+                        }
+                        return accept;
+                    }
+                }
+            }
             // First-run wizard: arrow keys move focus within the step, Enter
             // activates, Escape steps back. Suppressed while a modal is up (it owns
             // input). Other keys fall through.
             if (root.show-wizard && !root.overlay-open) {
+                if (event.text == Key.Tab || event.text == Key.Backtab) {
+                    let back = event.text == Key.Backtab || event.modifiers.shift;
+                    root.wizard-focus = Math.mod(root.wizard-focus + (back ? -1 : 1) + root.wizard-slots, root.wizard-slots);
+                    return accept;
+                }
+                if (event.text == "/") { return accept; }
                 if (event.text == Key.LeftArrow || event.text == Key.UpArrow) {
                     root.wizard-focus = Math.max(0, root.wizard-focus - 1);
                     return accept;
@@ -547,7 +716,7 @@ export component AppWindow inherits Window {
                 property <length> bar-h: max(34px, 40px * ui-scale);
                 property <length> icon-dim: max(32px, 40px * ui-scale);
                 height: self.bar-h;
-                spacing: max(8px, 14px * ui-scale);
+                spacing: root.viewport-w <= 760 ? 6px : max(8px, 14px * ui-scale);
                 Rectangle {
                     width: 5px;
                     border-radius: Theme.radius-xs;
@@ -586,7 +755,7 @@ export component AppWindow inherits Window {
                     search-field := SearchField {
                         text <=> root.search-text;
                         escape => { root.search-text = ""; fs.focus(); }
-                        submit => { if (!root.on-add && !root.no-match && !root.running) { fs.focus(); root.launch(); } }
+                        submit => { if (!root.show-wizard && !root.overlay-open && !root.on-add && !root.no-match && !root.running) { fs.focus(); root.launch(); } }
                     }
                 }
                 IconButton { icon: Icons.chart; tip: "Stats"; dim: topbar.icon-dim; clicked => { root.open-stats(); } }
@@ -696,7 +865,7 @@ export component AppWindow inherits Window {
                                 font-weight: 800;
                             }
                         }
-                        HorizontalLayout {
+                        if root.viewport-h > 600 : HorizontalLayout {
                             alignment: center;
                             Text {
                                 text: "Choose how to add games.";
@@ -705,14 +874,14 @@ export component AppWindow inherits Window {
                                 horizontal-alignment: center;
                             }
                         }
-                        Rectangle { height: 2px; }
+                        if root.viewport-h > 600 : Rectangle { height: 2px; }
                         PathCardGrid {
                             cards: root.welcome-cards;
                             viewport-w: root.viewport-w;
                             ui-scale: root.ui-scale;
                             row-width: min(root.width - 2 * root.pad-x, 420px);
                             compact: true;
-                            focus-index: root.add-focus;
+                            focus-index: root.filter-focus < 0 ? root.add-focus : -1;
                             activated(i) => { root.add-focus = i; root.activate-welcome-card(i); }
                         }
                     }
@@ -726,7 +895,7 @@ export component AppWindow inherits Window {
                     height: parent.height;
                     ui-scale: root.ui-scale;
                     compact: root.compact || root.stacked-hero;
-                    minimal: root.viewport-h <= 540;
+                    minimal: root.viewport-h <= 600;
                     game: root.current;
                     centered: root.stacked-hero;
                     now: root.now-unix;
@@ -790,7 +959,7 @@ export component AppWindow inherits Window {
                 }
             }
 
-            if !root.welcome && !root.no-match && Selection.count == 0 && (root.filter-chips.length > 0 || root.games.length > 0) : HorizontalLayout {
+            if root.show-filters : HorizontalLayout {
                 // `alignment: start` keeps `sort-pill` right beside the filter chips
                 // (not pushed to the right edge) AND gives this row an unbounded
                 // max-width so Slint never leaks a finite max_inner_size to AppWindow
@@ -798,42 +967,89 @@ export component AppWindow inherits Window {
                 alignment: start;
                 height: max(30px, 36px * ui-scale);
                 spacing: Theme.spacing-md;
-                if root.filter-chips.length > 0 : chip-flick := Flickable {
+                if root.filter-chips.length > 0 : chip-flick := Rectangle {
                     horizontal-stretch: 1;
                     min-width: 0px;
                     preferred-width: chiprow.preferred-width;
                     max-width: chiprow.preferred-width;
                     height: parent.height;
-                    content-width: max(self.width, chiprow.preferred-width);
-                    content-height: self.height;
-                    // Filters as tabs: plain labels, the active one bright and underlined
-                    // in its own tint.
-                    chiprow := HorizontalLayout {
-                        spacing: max(16px, 26px * ui-scale);
-                        for chip in root.filter-chips : Rectangle {
-                            height: parent.height;
-                            width: lbl.preferred-width + 4px;
-                            cta := TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => { root.filter-chip(chip.id); fs.focus(); }
-                            }
-                            lbl := Text {
-                                x: (parent.width - self.width) / 2;
-                                y: (parent.height - self.height) / 2 - 2px;
-                                text: chip.label;
-                                color: chip.active || cta.has-hover ? Theme.text1 : Theme.text2;
-                                font-size: max(12px, 15px * ui-scale);
-                                font-weight: chip.active ? 700 : 500;
-                                animate color { duration: Theme.dur-fast; }
-                            }
-                            Rectangle {
-                                y: parent.height - self.height;
-                                height: 3px;
-                                width: chip.active ? lbl.width : 0px;
-                                x: (parent.width - self.width) / 2;
-                                border-radius: Theme.radius-xs;
-                                background: chip.tint;
-                                animate width { duration: Theme.dur-med; easing: ease-out; }
+                    property <length> gutter: chiprow.preferred-width > self.width ? self.height + 4px : 0px;
+                    property <length> limit: max(0px, tabs.content-width - tabs.width);
+                    changed limit => { tabs.content-x = Math.clamp(tabs.content-x, -self.limit, 0px); }
+                    function page(direction: int) {
+                        root.filter-focus = -1;
+                        tabs.content-x = Math.clamp(tabs.content-x - direction * tabs.width / 2, -self.limit, 0px);
+                        fs.focus();
+                    }
+                    if tabs.content-x < -0.5px : earlier-filters := IconButton {
+                        x: 0px;
+                        dim: parent.height;
+                        icon: Icons.chevron-left;
+                        tip: "Previous filters";
+                        clicked => { chip-flick.page(-1); }
+                    }
+                    if tabs.content-x > -chip-flick.limit + 0.5px : later-filters := IconButton {
+                        x: parent.width - self.width;
+                        dim: parent.height;
+                        icon: Icons.chevron-right;
+                        tip: "More filters";
+                        clicked => { chip-flick.page(1); }
+                    }
+                    tabs := Flickable {
+                        x: parent.gutter;
+                        width: parent.width - 2 * parent.gutter;
+                        height: parent.height;
+                        content-width: max(self.width, chiprow.preferred-width);
+                        content-height: self.height;
+                        // Filters as tabs: plain labels, the active one bright and underlined
+                        // in its own tint.
+                        chiprow := HorizontalLayout {
+                            spacing: max(16px, 26px * ui-scale);
+                            for chip[i] in root.filter-chips : Rectangle {
+                                property <bool> nav-focused: root.filter-focus == i;
+                                property <length> available: tabs.width;
+                                property <length> start: self.x + tabs.content-x;
+                                // Never draw or activate fragments at either scroll edge.
+                                property <bool> whole: self.start >= -0.5px && self.start + self.width <= self.available + 0.5px;
+                                opacity: self.whole ? 1 : 0;
+                                function reveal() {
+                                    if (!self.nav-focused) { return; }
+                                    if (self.start < 0px) { tabs.content-x = -self.x; }
+                                    else if (self.start + self.width > self.available) { tabs.content-x = self.available - self.x - self.width; }
+                                }
+                                init => { self.reveal(); }
+                                changed nav-focused => { self.reveal(); }
+                                changed available => { self.reveal(); }
+                                changed x => { self.reveal(); }
+                                changed width => { self.reveal(); }
+                                height: parent.height;
+                                width: min(lbl.preferred-width + 12px, root.viewport-w * 0.32px);
+                                FocusRing { shown: parent.nav-focused; outset: 0px; }
+                                cta := TouchArea {
+                                    enabled: parent.whole;
+                                    mouse-cursor: pointer;
+                                    clicked => { root.filter-focus = -1; root.filter-chip(chip.id); fs.focus(); }
+                                }
+                                lbl := Text {
+                                    width: parent.width - 12px;
+                                    overflow: elide;
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2 - 2px;
+                                    text: chip.label;
+                                    color: chip.active || cta.has-hover ? Theme.text1 : Theme.text2;
+                                    font-size: Math.clamp(17px * ui-scale, 13px, 21px);
+                                    font-weight: chip.active ? 700 : 500;
+                                    animate color { duration: Theme.dur-fast; }
+                                }
+                                Rectangle {
+                                    y: parent.height - self.height;
+                                    height: 3px;
+                                    width: chip.active ? lbl.width : 0px;
+                                    x: (parent.width - self.width) / 2;
+                                    border-radius: Theme.radius-xs;
+                                    background: chip.tint;
+                                    animate width { duration: Theme.dur-med; easing: ease-out; }
+                                }
                             }
                         }
                     }
@@ -842,6 +1058,10 @@ export component AppWindow inherits Window {
                     horizontal-stretch: 0;
                     alignment: center;
                     sort-pill := Rectangle {
+                        FocusRing { shown: root.filter-focus == root.filter-chips.length; outset: 0px; }
+                        property <string> sort-label: Prefs.sort-index >= 0 && Prefs.sort-index < Prefs.sort-names.length
+                            ? Prefs.sort-names[Prefs.sort-index]
+                            : "Manual";
                         height: max(24px, 28px * ui-scale);
                         width: sort-row.preferred-width;
                         border-radius: Theme.radius-md;
@@ -852,6 +1072,7 @@ export component AppWindow inherits Window {
                         sta := TouchArea {
                             mouse-cursor: pointer;
                             clicked => {
+                                root.filter-focus = -1;
                                 Prefs.sort-selected(Math.mod(Prefs.sort-index + 1, Prefs.sort-names.length));
                                 fs.focus();
                             }
@@ -867,11 +1088,9 @@ export component AppWindow inherits Window {
                             VerticalLayout {
                                 alignment: center;
                                 Text {
-                                    text: Prefs.sort-index >= 0 && Prefs.sort-index < Prefs.sort-names.length
-                                        ? Prefs.sort-names[Prefs.sort-index]
-                                        : "Manual";
+                                    text: sort-pill.sort-label;
                                     color: sta.has-hover ? Theme.text1 : Theme.text2;
-                                    font-size: Theme.font-small;
+                                    font-size: root.hint-font;
                                     font-weight: 600;
                                 }
                             }
@@ -888,6 +1107,7 @@ export component AppWindow inherits Window {
                 ui-scale: root.ui-scale;
                 reorder-enabled: Prefs.sort-index == 0 && !root.search-active && !root.filter-active;
                 input-enabled: !root.running;
+                nav-active: root.filter-focus < 0;
                 games: root.games;
                 focused-index: root.focused-index;
                 changed travel-lean => { root.rail-lean = self.travel-lean; }
@@ -895,17 +1115,19 @@ export component AppWindow inherits Window {
                 tile-clicked(i) => {
                     if (!root.running) {
                         if (Selection.count > 0) { Selection.clear(); }
+                        root.filter-focus = -1;
                         root.focused-index = i;
                         fs.focus();
                     }
                 }
-                scrolled-to(i) => { if (!root.running && !root.overlay-open) { root.focused-index = i; fs.focus(); } }
+                scrolled-to(i) => { if (!root.running && !root.overlay-open) { root.filter-focus = -1; root.focused-index = i; fs.focus(); } }
                 tile-toggled(i) => { if (!root.running) { Selection.toggle(i); fs.focus(); } }
                 tile-extended(i, add) => { if (!root.running) { Selection.extend(i, add); fs.focus(); } }
                 // First click reveals the add screen's paths; clicking the tile again
                 // (already focused) takes the manual-entry shortcut it used to take.
                 add-clicked => {
                     if (!root.running) {
+                        root.filter-focus = -1;
                         if (root.on-add) { Kiosk.guarded(GuardedAction.add); }
                         else { root.focused-index = root.games.length; }
                         fs.focus();
@@ -974,12 +1196,16 @@ export component AppWindow inherits Window {
         Scrim { shown: root.settings-open; dismiss => { root.settings-open = false; } }
         SlidePanel {
             open: root.settings-open;
-            panel-width: 480px;
+            panel-width: root.drawer-width;
             anchor-width: root.width;
             settings-p := SettingsPanel {
                 width: 100%;
                 height: 100%;
                 panel-open: root.settings-open;
+                nav-exit(d) => {
+                    fs.focus();
+                    if (d != 0) { root.overlay-step(d); }
+                }
                 close => { root.settings-open = false; }
             }
         }
@@ -987,7 +1213,7 @@ export component AppWindow inherits Window {
         Scrim { shown: root.stats-open; dismiss => { root.stats-open = false; } }
         SlidePanel {
             open: root.stats-open;
-            panel-width: 480px;
+            panel-width: root.drawer-width;
             anchor-width: root.width;
             stats-p := StatsPanel {
                 width: 100%;
@@ -999,7 +1225,7 @@ export component AppWindow inherits Window {
         Scrim { shown: root.controls-open; dismiss => { root.controls-open = false; } }
         SlidePanel {
             open: root.controls-open;
-            panel-width: 480px;
+            panel-width: root.drawer-width;
             anchor-width: root.width;
             controls-p := ControlsPanel {
                 width: 100%;
@@ -1012,7 +1238,10 @@ export component AppWindow inherits Window {
                     fs.focus();
                 }
                 cancel-capture => { Controls.cancel-capture(); }
-                pad-rename-done => { fs.focus(); }
+                pad-rename-done(d) => {
+                    fs.focus();
+                    if (d != 0) { root.overlay-step(d); }
+                }
             }
         }
     }
@@ -1032,23 +1261,27 @@ export component AppWindow inherits Window {
         has-art: root.hero-has-banner;
         elapsed: root.elapsed;
         can-stop: root.can-stop;
+        waiting-label: root.waiting-label;
         stop => { root.stop(); }
         intro-done => { root.intro-settled(); }
     }
 
-    // After a game exits: what the session added up to. Hidden (but still
-    // counting down) while a panel or editor is open over the library.
-    if Recap.shown && !root.running && !root.overlay-open : SessionRecap {
+    out property <bool> recap-visible: Recap.shown && !root.running && !root.overlay-open
+        && !Selection.confirm-open && !QuickBind.open && !Prefs.spice-updating;
+    changed recap-visible => { if (root.recap-visible) { fs.focus(); } }
+    if root.recap-visible : SessionRecap {
         width: 100%;
         height: 100%;
         ui-scale: root.ui-scale;
         close => { Recap.shown = false; fs.focus(); }
-        play-again => { Recap.shown = false; fs.focus(); root.launch(); }
+        play-again => { Recap.shown = false; fs.focus(); Recap.play-again(); }
     }
     Timer {
         interval: 1s;
-        running: Recap.shown && !root.running;
+        running: root.recap-visible && !Recap.paused;
         triggered => {
+            // A tick can already be queued when input pauses the countdown.
+            if (Recap.paused || !root.recap-visible) { return; }
             Recap.ticks -= 1;
             if (Recap.ticks <= 0) { Recap.shown = false; }
         }
@@ -1060,14 +1293,23 @@ export component AppWindow inherits Window {
         width: 100%;
         height: 100%;
         cancel => { root.server-editor-open = false; }
+        nav-exit(d) => {
+            fs.focus();
+            if (d != 0) { root.overlay-step(d); }
+        }
     }
 
     game-editor-l := Linger { open: root.game-editor-open; }
     if game-editor-l.shown : GameEditor {
         leaving: !root.game-editor-open;
+        select-open-tick: root.editor-select-tick;
         width: 100%;
         height: 100%;
         cancel => { root.game-editor-open = false; }
+        nav-exit(d) => {
+            fs.focus();
+            if (d != 0) { root.overlay-step(d); }
+        }
         // "Pick installed…" hands over to the multi-select Steam import.
         pick-steam-bulk => { root.game-editor-open = false; SteamState.open-scan(); }
     }
@@ -1094,17 +1336,25 @@ export component AppWindow inherits Window {
         width: 100%;
         height: 100%;
         cancel => { root.pin-open = false; }
+        nav-key(k) => {
+            if (root.key-combo(k, false, false, false)) {
+                root.key-release(k);
+                return true;
+            }
+            return false;
+        }
     }
 
-    // Blocking progress while spice2x updates before a launch: nothing to
-    // cancel, so neither Escape nor the scrim dismisses it.
-    spice-l := Linger { open: Prefs.spice-downloading && !root.running && !root.overlay-open; }
+    // Also covers Settings during a manual update, including the initial check.
+    property <bool> spice-dialog-open: Prefs.spice-updating && !root.running;
+    changed spice-dialog-open => { if (root.spice-dialog-open) { fs.focus(); } }
+    spice-l := Linger { open: root.spice-dialog-open; }
     if spice-l.shown && !root.running : ModalOverlay {
-        leaving: !(Prefs.spice-downloading && !root.running && !root.overlay-open);
-        card-width: 380px;
+        leaving: !root.spice-dialog-open;
+        card-width: 460px;
         body-padding: Theme.spacing-lg;
         body-spacing: Theme.spacing-md;
-        cancel => { }
+        cancel => { if (!Prefs.spice-installing) { Prefs.cancel-spice(false); } }
         HorizontalLayout {
             spacing: Theme.spacing-sm;
             VerticalLayout {
@@ -1121,14 +1371,33 @@ export component AppWindow inherits Window {
             VerticalLayout {
                 alignment: center;
                 Text {
-                    text: "Updating spice2x… \{Math.round(Prefs.spice-progress)}%";
+                    text: Prefs.spice-installing ? "Installing spice2x…"
+                        : Prefs.spice-downloading ? "Downloading spice2x… \{Math.round(Prefs.spice-progress)}%"
+                        : "Checking for spice2x updates…";
                     color: Theme.text1;
                     font-size: Theme.font-section;
                     font-weight: 700;
                 }
             }
         }
-        ProgressBar { value: Prefs.spice-progress / 100; }
+        if Prefs.spice-downloading && !Prefs.spice-installing : ProgressBar {
+            value: Prefs.spice-progress / 100;
+        }
+        if !Prefs.spice-installing : HorizontalLayout {
+            spacing: Theme.spacing-sm;
+            alignment: end;
+            Btn {
+                label: "Cancel";
+                nav-focused: !Prefs.spice-launch-focus;
+                clicked => { Prefs.cancel-spice(false); }
+            }
+            if Prefs.spice-prelaunch : Btn {
+                label: "Launch installed version";
+                kind: ButtonKind.accent;
+                nav-focused: Prefs.spice-launch-focus;
+                clicked => { Prefs.cancel-spice(true); }
+            }
+        }
     }
 
     if root.hints-shown : Rectangle {
@@ -1168,7 +1437,7 @@ export component AppWindow inherits Window {
                             horizontal-alignment: center;
                             vertical-alignment: center;
                             color: Theme.text1;
-                            font-size: Theme.font-caption;
+                            font-size: root.hint-font - 1px;
                             font-weight: 700;
                         }
                     }
@@ -1178,7 +1447,7 @@ export component AppWindow inherits Window {
                     Text {
                         text: item.label;
                         color: Theme.text2;
-                        font-size: Theme.font-small;
+                        font-size: root.hint-font;
                     }
                 }
             }
@@ -1201,9 +1470,12 @@ export component AppWindow inherits Window {
         property <color> tint: Toast.kind == ToastKind.success ? Theme.accent-ink
                              : Toast.kind == ToastKind.error ? Theme.error-text
                              : Theme.text2;
-        width: min(toast-row.preferred-width, 560px);
+        // Keep the entire open drawer usable, including on portrait screens.
+        property <length> right-edge: root.width - root.drawer-space;
+        property <length> inset: min(30px, self.right-edge * 0.05);
+        width: min(toast-row.preferred-width, 560px, max(0px, self.right-edge - 2 * self.inset));
         height: max(48px, toast-row.preferred-height);
-        x: parent.width - self.width - 30px;
+        x: self.right-edge - self.width - self.inset;
         // Above the button legend when it shows.
         y: parent.height - self.height - (Toast.shown ? 30px : 18px)
             - (root.hints-shown ? root.hint-h + root.hint-gap : 0px);
@@ -1319,6 +1591,23 @@ export component AppWindow inherits Window {
 
     Splash { active: root.warming; }
 
+    if root.preparing : ModalOverlay {
+        card-width: 380px;
+        body-spacing: Theme.spacing-md;
+        cancel => { root.stop(); }
+        AccentHeader { modal: true; title: "Preparing launch…"; }
+        Text {
+            text: root.current.name;
+            color: Theme.text1;
+            font-size: Theme.font-section;
+            font-weight: 600;
+            wrap: word-wrap;
+            max-height: 44px;
+            overflow: elide;
+        }
+        Btn { label: "Cancel launch"; nav-focused: true; clicked => { root.stop(); } }
+    }
+
     migration-l := Linger { open: root.migration-offer; }
     if migration-l.shown : ModalOverlay {
         leaving: !root.migration-offer;
@@ -1337,11 +1626,13 @@ export component AppWindow inherits Window {
             alignment: end;
             Btn {
                 label: "Not now";
+                nav-focused: root.migration-focus == 0;
                 clicked => { root.dismiss-migration(); }
             }
             Btn {
                 label: "Import";
                 kind: ButtonKind.accent;
+                nav-focused: root.migration-focus == 1;
                 clicked => { root.migrate-legacy(); }
             }
         }

@@ -28,10 +28,19 @@ use std::time::{Duration, Instant};
 
 struct Session {
     stage: Stage,
-    /// When the game was launched: the session timer counts from here.
-    started: Instant,
+    /// None while a script or Steam is still handing off to the game.
+    started: Option<Instant>,
+    paused: Option<Duration>,
     /// Dropped with the session, which stops it.
     _ticker: slint::Timer,
+}
+
+impl Session {
+    fn elapsed(&self) -> Duration {
+        self.paused
+            .or_else(|| self.started.map(|at| at.elapsed()))
+            .unwrap_or_default()
+    }
 }
 
 thread_local! {
@@ -52,8 +61,9 @@ pub(crate) fn install(app: &AppWindow) {
 ///
 /// The session ticker runs from `started`, so its ticks land just after each
 /// whole second of the session. It only touches the UI while the window is
-/// on screen: minimised, a tick is a check and nothing more.
-pub(crate) fn begin(app: &AppWindow, started: Instant) {
+/// on screen.
+pub(crate) fn begin(app: &AppWindow) {
+    app.set_return_to_game(false);
     // The game's now, not the launcher's (main.rs re-takes it after).
     crate::timing::set_fine(false);
     app.set_elapsed(0);
@@ -71,43 +81,63 @@ pub(crate) fn begin(app: &AppWindow, started: Instant) {
     SESSION.with(|s| {
         *s.borrow_mut() = Some(Session {
             stage: Stage::Intro,
-            started,
+            started: None,
+            paused: None,
             _ticker: ticker,
         })
     });
 }
 
-/// The game exited or was stopped: bring the launcher back in front. Safe to
-/// call more than once per session (a Stop is followed by the exit callback);
-/// only the first call does anything.
-///
-/// Touch goes back to the marquee first (touchroute.rs), before the window
-/// comes back and before a crash relaunch can start the next session. Every
-/// way a session ends comes through here: the exit callback (a normal exit or
-/// a crash, relaunched or not) and a successful Stop.
+pub(crate) fn playing(started: Instant) {
+    SESSION.with(|s| {
+        if let Some(session) = s.borrow_mut().as_mut() {
+            session.started = Some(started);
+            session.paused = None;
+        }
+    });
+}
+
+pub(crate) fn pause(played: Duration) {
+    SESSION.with(|s| {
+        if let Some(session) = s.borrow_mut().as_mut() {
+            session.paused = Some(played);
+        }
+    });
+}
+
+pub(crate) fn shutdown() {
+    SESSION.with(|s| s.take());
+}
+
+/// Called once after confirmed exit or cancellation of a pending handoff.
 pub(crate) fn end(app: &AppWindow) {
     crate::touchroute::game_ended();
-    if SESSION.with(|s| s.borrow_mut().take()).is_none() {
-        return;
+    if SESSION.with(|s| s.take()).is_some() {
+        bring_back(app);
     }
-    bring_back(app);
 }
 
 fn step(app: &AppWindow, event: Event) {
-    let Some((minimise, started)) = SESSION.with(|s| {
+    let Some((minimise, elapsed)) = SESSION.with(|s| {
         let mut s = s.borrow_mut();
         let session = s.as_mut()?;
-        let (next, minimise) = advance(session.stage, event, crate::launcher_is_foreground());
+        // Keep the cancel control visible even if Steam takes foreground.
+        let keep_visible = session.started.is_none() || crate::launcher_is_foreground();
+        let (next, minimise) = advance(session.stage, event, keep_visible);
         session.stage = next;
-        Some((minimise, session.started))
+        Some((minimise, session.elapsed()))
     }) else {
         return;
     };
     if event == Event::Tick && !app.window().is_minimized() {
-        app.set_elapsed(elapsed_secs(started.elapsed()));
+        app.set_elapsed(elapsed_secs(elapsed));
     }
     // Outside the borrow: ShowWindow dispatches WM_SIZE into Slint right here.
     if minimise && app.get_running() {
+        if app.get_pin_open() {
+            app.set_return_to_game(true);
+            return;
+        }
         log::info!(target: "session", "intro settled; minimising the launcher");
         minimise_main(app);
     }
@@ -123,12 +153,12 @@ pub(crate) fn elapsed_secs_now() -> i32 {
     SESSION.with(|s| {
         s.borrow()
             .as_ref()
-            .map_or(0, |sess| elapsed_secs(sess.started.elapsed()))
+            .map_or(0, |sess| elapsed_secs(sess.elapsed()))
     })
 }
 
 #[cfg(windows)]
-fn minimise_main(_app: &AppWindow) {
+pub(super) fn minimise_main(_app: &AppWindow) {
     let hwnd = touchbridge::find_window(touchbridge::MAIN_WINDOW_TITLE);
     if !hwnd.is_null() {
         touchbridge::minimize_alone(hwnd);
@@ -138,7 +168,7 @@ fn minimise_main(_app: &AppWindow) {
 /// No marquee window to keep up here (that is Windows-only), so the main
 /// window simply minimises.
 #[cfg(not(windows))]
-fn minimise_main(app: &AppWindow) {
+pub(super) fn minimise_main(app: &AppWindow) {
     app.window().set_minimized(true);
 }
 

@@ -10,6 +10,9 @@ export component PinPad inherits Rectangle {
     // Closed and playing its exit (common.slint Linger).
     in property <bool> leaving: false;
     callback cancel();
+    // Forward directional/Tab navigation through AppWindow's key handler so
+    // keyboard grid navigation shares Rust's panel_nav logic and audio cues.
+    callback nav-key(string) -> bool;
     property <int> idle: 0;
     // Controller focus slot, moved from Rust (ui_model/panel_nav.rs — keep in sync):
     //   0-8 keys 1-9 · 9 Back · 10 key 0 · 11 Enter · 12 Cancel.  -1 = none.
@@ -17,6 +20,12 @@ export component PinPad inherits Rectangle {
     property <int> accept-tick: Nav.pin-accept;
     changed nav-index => { root.idle = 0; }
     changed accept-tick => { if (self.accept-tick > 0) { root.nav-activate(); } }
+    pure function pin-row-step(cur: int, delta: int) -> int {
+        if (cur < 0 || cur > 12) { return delta < 0 ? 12 : 0; }
+        if (cur == 12) { return delta < 0 ? 10 : 12; }
+        if (delta > 0) { return cur + 3 >= 12 ? 12 : cur + 3; }
+        return cur - 3 < 0 ? cur : cur - 3;
+    }
     function nav-activate() {
         root.idle = 0;
         if (root.nav-index >= 0 && root.nav-index <= 8) { Kiosk.digit((root.nav-index + 1) + ""); }
@@ -44,11 +53,45 @@ export component PinPad inherits Rectangle {
             if (root.leaving) { return accept; }
             root.idle = 0;
             if (event.text == Key.Escape) { root.cancel(); return accept; }
-            if (event.text == Key.Backspace) { Kiosk.back(); return accept; }
-            if (event.text == Key.Return) { Kiosk.ok(); return accept; }
+            if (event.text == Key.Backspace) { Nav.pin = -1; Kiosk.back(); return accept; }
+            if (event.text == Key.LeftArrow || event.text == Key.Backtab
+                || (event.text == Key.Tab && event.modifiers.shift)) {
+                if (!root.nav-key(Key.LeftArrow)) {
+                    Nav.pin = Nav.pin < 0 ? 12 : max(0, Nav.pin - 1);
+                }
+                return accept;
+            }
+            if (event.text == Key.RightArrow || (event.text == Key.Tab && !event.modifiers.shift)) {
+                if (!root.nav-key(Key.RightArrow)) {
+                    Nav.pin = Nav.pin < 0 ? 0 : min(12, Nav.pin + 1);
+                }
+                return accept;
+            }
+            if (event.text == Key.UpArrow) {
+                if (!root.nav-key(Key.UpArrow)) {
+                    Nav.pin = root.pin-row-step(Nav.pin, -1);
+                }
+                return accept;
+            }
+            if (event.text == Key.DownArrow) {
+                if (!root.nav-key(Key.DownArrow)) {
+                    Nav.pin = root.pin-row-step(Nav.pin, 1);
+                }
+                return accept;
+            }
+            if (event.text == " ") {
+                if (root.nav-index >= 0) { root.nav-activate(); }
+                return accept;
+            }
+            if (event.text == Key.Return) {
+                if (root.nav-index >= 0) { root.nav-activate(); }
+                else { Kiosk.ok(); }
+                return accept;
+            }
             if (event.text == "0" || event.text == "1" || event.text == "2" || event.text == "3"
                 || event.text == "4" || event.text == "5" || event.text == "6" || event.text == "7"
                 || event.text == "8" || event.text == "9") {
+                Nav.pin = -1;
                 Kiosk.digit(event.text);
                 return accept;
             }

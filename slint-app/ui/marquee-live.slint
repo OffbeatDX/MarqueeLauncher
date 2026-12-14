@@ -12,6 +12,7 @@ export component MarqueeLive inherits Rectangle {
     in property <Game> game;
     in property <int> elapsed;
     in property <bool> can-stop: true;
+    in property <string> waiting-label;
     in property <bool> stop-armed;
     in property <length> strip-x;
     in property <length> strip-y;
@@ -66,7 +67,7 @@ export component MarqueeLive inherits Rectangle {
                 height: self.preferred-height;
                 spacing: 4px;
                 Text {
-                    text: "NOW PLAYING";
+                    text: root.waiting-label != "" ? root.waiting-label : "NOW PLAYING";
                     color: Theme.accent-a;
                     font-size: 15px;
                     font-weight: 700;
@@ -126,15 +127,16 @@ export component MarqueeLive inherits Rectangle {
             : (root.stop-armed ? Theme.danger.brighter(0.2) : Theme.danger));
         drop-shadow-blur: root.can-stop ? (root.stop-armed ? 36px : 16px) : 0px;
         drop-shadow-color: Theme.danger-mid.with-alpha(root.stop-armed ? 0.7 : 0.4);
-        animate background, drop-shadow-blur { duration: Theme.dur-fast; easing: ease-out; }
+        animate background { duration: Theme.dur-fast; easing: ease-out; }
         HorizontalLayout {
             alignment: center;
             spacing: 12px;
             VerticalLayout { alignment: center; Icon { size: 26px; data: Icons.stop; tint: Theme.media-ink; } }
             VerticalLayout {
                 alignment: center;
-                Text {
-                    text: root.stop-armed ? "Tap again to stop" : "Stop game";
+                stop-label := Text {
+                    text: root.waiting-label != "" ? (root.stop-armed ? "Tap again to cancel" : "Cancel wait")
+                        : !root.can-stop ? "Exit in game" : root.stop-armed ? "Tap again to stop" : "Stop game";
                     color: Theme.media-ink;
                     font-size: 26px;
                     font-weight: 700;

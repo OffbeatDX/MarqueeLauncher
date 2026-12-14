@@ -3,6 +3,7 @@ import { Theme } from "theme.slint";
 import { GameKind, ButtonKind, GameEditorSlot } from "types.slint";
 import { TextLimits } from "format.slint";
 import { Servers, GameEdit, Nav, Prefs, Platform } from "stores.slint";
+import { FocusRing } from "widgets.slint";
 import { FieldLabel, ErrorText, Check, CSelect, InputField, Btn, InputWithBrowse, ArtPreview } from "forms.slint";
 import { AccentHeader, ModalOverlay } from "common.slint";
 import { ModalFooter, DeferredFocus, SegPick } from "editor-chrome.slint";
@@ -10,7 +11,13 @@ import { ModalFooter, DeferredFocus, SegPick } from "editor-chrome.slint";
 export component MultiField inherits Rectangle {
     in property <bool> nav-focused: false;
     in-out property <string> text <=> ti.text;
+    callback focus-gained();
+    callback nav-step(int);
+    callback blur-requested();
     public function focus-input() { ti.focus(); }
+    changed nav-focused => {
+        if (!root.nav-focused && ti.has-focus) { root.blur-requested(); }
+    }
     height: 120px;
     border-radius: Theme.radius-md;
     border-width: 1px;
@@ -35,7 +42,24 @@ export component MultiField inherits Rectangle {
             page-height: sv.visible-height;
             selection-background-color: Theme.accent-a;
             selection-foreground-color: Theme.text-on-accent;
+            changed has-focus => {
+                if (self.has-focus) { root.focus-gained(); }
+            }
             key-pressed(event) => {
+                if (!event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta) {
+                    if (event.text == Key.Escape) {
+                        root.blur-requested();
+                        return EventResult.accept;
+                    }
+                    if (event.text == Key.Backtab || (event.text == Key.Tab && event.modifiers.shift)) {
+                        root.nav-step(-1);
+                        return EventResult.accept;
+                    }
+                    if (event.text == Key.Tab && !event.modifiers.shift) {
+                        root.nav-step(1);
+                        return EventResult.accept;
+                    }
+                }
                 if (event.text == Key.Return
                         && !event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta
                         && self.cursor-position-byte-offset == self.anchor-position-byte-offset
@@ -58,6 +82,7 @@ export component MultiField inherits Rectangle {
             }
         }
     }
+    FocusRing { shown: root.nav-focused && !ti.has-focus; outset: 0px; }
 }
 
 export component GameEditor inherits Rectangle {
@@ -84,6 +109,11 @@ export component GameEditor inherits Rectangle {
     // multi-pick, wired in app.slint) rather than a per-game single picker.
     callback pick-steam-bulk();
     callback cancel();
+    // Leave text input back to the window's key handler, optionally stepping
+    // panel_nav by `delta` (-1 up/Shift+Tab, +1 down/Tab, 0 blur only).
+    callback nav-exit(int);
+    // Bumped from AppWindow to open the focused CSelect popup via keyboard.
+    in property <int> select-open-tick: 0;
     property <bool> confirm-delete: false;
     // Controller focus. Rust owns the slot order (ui_model/panel_nav.rs) and
     // bumps Nav.game-editor-accept for accept, which runs here because the
@@ -92,7 +122,16 @@ export component GameEditor inherits Rectangle {
     property <int> accept-tick: Nav.game-editor-accept;
     // Text fields inside `if` blocks focus themselves when this ticks (`fr`).
     property <int> focus-req: 0;
+    // Selects inside `if` blocks open their popup when this ticks (`pr`).
+    property <int> popup-req: 0;
     changed accept-tick => { if (self.accept-tick > 0) { root.nav-activate(); } }
+    changed select-open-tick => {
+        if (self.select-open-tick > 0 && (root.nav == GameEditorSlot.server
+            || root.nav == GameEditorSlot.spice-binary
+            || root.nav == GameEditorSlot.rotation)) {
+            root.popup-req += 1;
+        }
+    }
     property <int> adjust-tick: Nav.game-editor-adjust;
     changed adjust-tick => { if (self.adjust-tick > 0) { root.nav-adjust(Nav.adjust-dir); } }
     // ←/→: step a select (stopping at its ends) or flip a toggle. Other
@@ -101,7 +140,8 @@ export component GameEditor inherits Rectangle {
         if (root.nav == GameEditorSlot.kind) { GameEdit.kind = root.kind-at(Math.clamp(root.kind-index(GameEdit.kind) + d, 0, root.kind-count - 1)); }
         else if (root.nav == GameEditorSlot.server) {
             if (root.spice && Servers.names-spice.length > 0) { GameEdit.server-index = Math.clamp(GameEdit.server-index + d, 0, Servers.names-spice.length - 1); }
-            if (root.sega && Servers.names-sega.length > 0) { GameEdit.server-index-sega = Math.clamp(GameEdit.server-index-sega + d, 0, Servers.names-sega.length - 1); }
+            // First option uses the existing INI. Profile indices start at zero.
+            if (root.sega && Servers.names-sega.length > 0) { GameEdit.server-index-sega = Math.clamp(GameEdit.server-index-sega + d, -1, Servers.names-sega.length - 2); }
         }
         else if (root.nav == GameEditorSlot.spice-binary) { GameEdit.exe-index = Math.clamp(GameEdit.exe-index + d, 0, 1); }
         else if (root.nav == GameEditorSlot.autoupdate) { GameEdit.autoupdate = !GameEdit.autoupdate; }
@@ -120,7 +160,7 @@ export component GameEditor inherits Rectangle {
         else if (root.nav == GameEditorSlot.folder-browse) { GameEdit.browse-folder(); }
         else if (root.nav == GameEditorSlot.server) {
             if (root.spice && Servers.names-spice.length > 0) { GameEdit.server-index = Math.mod(GameEdit.server-index + 1, Servers.names-spice.length); }
-            if (root.sega && Servers.names-sega.length > 0) { GameEdit.server-index-sega = Math.mod(GameEdit.server-index-sega + 1, Servers.names-sega.length); }
+            if (root.sega && Servers.names-sega.length > 0) { GameEdit.server-index-sega = Math.mod(GameEdit.server-index-sega + 2, Servers.names-sega.length) - 1; }
         }
         else if (root.nav == GameEditorSlot.spice-binary) { GameEdit.exe-index = Math.mod(GameEdit.exe-index + 1, 2); }
         else if (root.nav == GameEditorSlot.autoupdate) { GameEdit.autoupdate = !GameEdit.autoupdate; }
@@ -136,7 +176,7 @@ export component GameEditor inherits Rectangle {
         else if (root.nav == GameEditorSlot.cancel) { root.cancel(); }
         else if (root.nav == GameEditorSlot.save) { GameEdit.save(); }
     }
-    DeferredFocus { do-focus => { nf.focus-input(); } }
+    DeferredFocus { do-focus => { if (root.nav == GameEditorSlot.none) { nf.focus-input(); } } }
 
     dialog := ModalOverlay {
         leaving: root.leaving;
@@ -161,14 +201,24 @@ export component GameEditor inherits Rectangle {
             InputField {
                 property <int> fr: root.nav == GameEditorSlot.steam-appid ? root.focus-req : 0;
                 changed fr => { if (self.fr > 0) { self.focus-input(); } }
-                horizontal-stretch: 1; placeholder: "AppID (e.g. 2420510)"; mono: true; text <=> GameEdit.steam-appid; nav-focused: root.nav == GameEditorSlot.steam-appid; accepted => { GameEdit.save(); }
+                horizontal-stretch: 1; placeholder: "AppID (e.g. 2420510)"; mono: true; text <=> GameEdit.steam-appid; nav-focused: root.nav == GameEditorSlot.steam-appid; nav-escape: true;
+                focus-gained => { Nav.game-editor = GameEditorSlot.steam-appid; }
+                nav-step(d) => { root.nav-exit(d); }
+                blur-requested => { root.nav-exit(0); }
+                accepted => { GameEdit.save(); }
             }
             Btn { label: "Browse installed…"; kind: ButtonKind.subtle; nav-focused: root.nav == GameEditorSlot.steam-pick; clicked => { root.pick-steam-bulk(); } }
         }
         if root.steam : Rectangle { height: 14px; }
 
         FieldLabel { text: "NAME"; }
-        nf := InputField { placeholder: "Game name"; text <=> GameEdit.name; nav-focused: root.nav == GameEditorSlot.name; accepted => { GameEdit.save(); } }
+        nf := InputField {
+            placeholder: "Game name"; text <=> GameEdit.name; nav-focused: root.nav == GameEditorSlot.name; nav-escape: true;
+            focus-gained => { Nav.game-editor = GameEditorSlot.name; }
+            nav-step(d) => { root.nav-exit(d); }
+            blur-requested => { root.nav-exit(0); }
+            accepted => { GameEdit.save(); }
+        }
         Rectangle { height: 14px; }
 
         if root.spice : FieldLabel { text: "GAME FOLDER"; hint: "Folder containing the game and spice2x"; }
@@ -179,37 +229,54 @@ export component GameEditor inherits Rectangle {
             placeholder: "C:\\Games\\…"; text <=> GameEdit.folder;
             nav-focused-field: root.nav == GameEditorSlot.folder;
             nav-focused-browse: root.nav == GameEditorSlot.folder-browse;
+            nav-escape: true;
+            focus-gained => { Nav.game-editor = GameEditorSlot.folder; }
+            nav-step(d) => { root.nav-exit(d); }
+            blur-requested => { root.nav-exit(0); }
             browse => { GameEdit.browse-folder(); }
         }
         if root.spice || root.sega : Rectangle { height: 14px; }
 
-        if root.spice || root.sega : FieldLabel { text: "SERVER"; }
+        if root.spice || root.sega : FieldLabel { text: "SERVER"; hint: root.spice ? "Required" : "Optional — keep the game's INI or select a profile"; }
         if root.spice : CSelect {
+            property <int> pr: root.nav == GameEditorSlot.server ? root.popup-req : 0;
+            changed pr => { if (self.pr > 0) { self.open-popup(); } }
             options: Servers.names-spice;
             current: GameEdit.server-index;
             nav-focused: root.nav == GameEditorSlot.server;
             selected(i) => { GameEdit.server-index = i; }
         }
         if root.sega : CSelect {
+            property <int> pr: root.nav == GameEditorSlot.server ? root.popup-req : 0;
+            changed pr => { if (self.pr > 0) { self.open-popup(); } }
             options: Servers.names-sega;
-            current: GameEdit.server-index-sega;
+            current: GameEdit.server-index-sega + 1;
             nav-focused: root.nav == GameEditorSlot.server;
-            selected(i) => { GameEdit.server-index-sega = i; }
+            selected(i) => { GameEdit.server-index-sega = i - 1; }
         }
-        if Platform.has-arcade && root.spice && Servers.names-spice.length == 0 : Rectangle { height: 4px; }
-        if Platform.has-arcade && root.spice && Servers.names-spice.length == 0 : Text {
-            text: "No spice2x servers yet. Add one in Settings.";
+        if root.spice && (GameEdit.server-index < 0 || GameEdit.server-index >= Servers.names-spice.length) : Rectangle { height: 4px; }
+        if root.spice && (GameEdit.server-index < 0 || GameEdit.server-index >= Servers.names-spice.length) : Text {
+            text: Servers.names-spice.length > 0 ? "Choose a spice2x server to launch this game."
+                : Platform.has-arcade ? "Add a spice2x server in Settings → Servers → Add server, then select it here."
+                : "Set up a spice2x server on Windows before playing this game.";
             color: Theme.warning; font-size: Theme.font-small; wrap: word-wrap;
         }
-        if Platform.has-arcade && root.sega && Servers.names-sega.length == 0 : Rectangle { height: 4px; }
-        if Platform.has-arcade && root.sega && Servers.names-sega.length == 0 : Text {
-            text: "No segatools servers yet. Add one in Settings.";
+        if root.sega && GameEdit.server-index-sega < -1 : Rectangle { height: 4px; }
+        if root.sega && GameEdit.server-index-sega < -1 : Text {
+            text: "The assigned server is incompatible. Choose a segatools server or select Use segatools.ini.";
             color: Theme.warning; font-size: Theme.font-small; wrap: word-wrap;
+        }
+        if Platform.has-arcade && root.sega && Servers.names-sega.length == 1 : Rectangle { height: 4px; }
+        if Platform.has-arcade && root.sega && Servers.names-sega.length == 1 : Text {
+            text: "To override the INI, add a segatools server in Settings → Servers → Add server.";
+            color: Theme.text2; font-size: Theme.font-small; wrap: word-wrap;
         }
         if root.spice || root.sega : Rectangle { height: 14px; }
 
         if root.spice : FieldLabel { text: "SPICE BINARY"; }
         if root.spice : CSelect {
+            property <int> pr: root.nav == GameEditorSlot.spice-binary ? root.popup-req : 0;
+            changed pr => { if (self.pr > 0) { self.open-popup(); } }
             options: ["spice64.exe", "spice.exe"];
             current: GameEdit.exe-index;
             nav-focused: root.nav == GameEditorSlot.spice-binary;
@@ -226,6 +293,10 @@ export component GameEditor inherits Rectangle {
             placeholder: Platform.program-placeholder; text <=> GameEdit.target;
             nav-focused-field: root.nav == GameEditorSlot.target;
             nav-focused-browse: root.nav == GameEditorSlot.target-browse;
+            nav-escape: true;
+            focus-gained => { Nav.game-editor = GameEditorSlot.target; }
+            nav-step(d) => { root.nav-exit(d); }
+            blur-requested => { root.nav-exit(0); }
             browse => { GameEdit.browse-target(); }
         }
         if root.generic : Rectangle { height: 14px; }
@@ -236,6 +307,10 @@ export component GameEditor inherits Rectangle {
             placeholder: "(optional)"; text <=> GameEdit.workdir;
             nav-focused-field: root.nav == GameEditorSlot.workdir;
             nav-focused-browse: root.nav == GameEditorSlot.workdir-browse;
+            nav-escape: true;
+            focus-gained => { Nav.game-editor = GameEditorSlot.workdir; }
+            nav-step(d) => { root.nav-exit(d); }
+            blur-requested => { root.nav-exit(0); }
             browse => { GameEdit.browse-workdir(); }
         }
         if root.generic : Rectangle { height: 14px; }
@@ -251,6 +326,9 @@ export component GameEditor inherits Rectangle {
             changed fr => { if (self.fr > 0) { self.focus-input(); } }
             text <=> GameEdit.args;
             nav-focused: root.nav == GameEditorSlot.args;
+            focus-gained => { Nav.game-editor = GameEditorSlot.args; }
+            nav-step(d) => { root.nav-exit(d); }
+            blur-requested => { root.nav-exit(0); }
         }
         if root.spice || root.generic : Rectangle { height: 14px; }
 
@@ -261,17 +339,34 @@ export component GameEditor inherits Rectangle {
             placeholder: "start.bat"; text <=> GameEdit.target;
             nav-focused-field: root.nav == GameEditorSlot.target;
             nav-focused-browse: root.nav == GameEditorSlot.target-browse;
+            nav-escape: true;
+            focus-gained => { Nav.game-editor = GameEditorSlot.target; }
+            nav-step(d) => { root.nav-exit(d); }
+            blur-requested => { root.nav-exit(0); }
             browse => { GameEdit.browse-target(); }
         }
         if root.sega : Rectangle { height: 14px; }
 
-        if root.sega || root.steam : FieldLabel { text: "GAME PROCESS"; hint: "Used to track playtime and stop the game"; }
-        if root.sega || root.steam : InputField {
+        if !root.spice : FieldLabel {
+            text: "GAME PROCESS";
+            hint: root.generic ? "Optional — game executable launched by the script"
+                : root.steam ? "Optional — executable to track for playtime" : "Executable started by the script";
+        }
+        if !root.spice : InputField {
             property <int> fr: root.nav == GameEditorSlot.track ? root.focus-req : 0;
             changed fr => { if (self.fr > 0) { self.focus-input(); } }
-            placeholder: root.sega ? "e.g. chusanApp.exe" : Platform.process-placeholder; mono: true; text <=> GameEdit.track; nav-focused: root.nav == GameEditorSlot.track; accepted => { GameEdit.save(); }
+            placeholder: root.sega ? "e.g. chusanApp.exe" : Platform.process-placeholder; mono: true; text <=> GameEdit.track; nav-focused: root.nav == GameEditorSlot.track; nav-escape: true;
+            focus-gained => { Nav.game-editor = GameEditorSlot.track; }
+            nav-step(d) => { root.nav-exit(d); }
+            blur-requested => { root.nav-exit(0); }
+            accepted => { GameEdit.save(); }
         }
-        if root.sega || root.steam : Rectangle { height: 14px; }
+        if Platform.has-arcade && (root.sega || root.generic) && GameEdit.track == "" : Rectangle { height: 4px; }
+        if Platform.has-arcade && (root.sega || root.generic) && GameEdit.track == "" : Text {
+            text: "If the script exits before the game, enter the game’s .exe name from Task Manager → Details so playtime and Stop follow the game.";
+            color: Theme.text2; font-size: Theme.font-small; wrap: word-wrap;
+        }
+        if !root.spice : Rectangle { height: 14px; }
 
         Rectangle { height: 1px; background: Theme.border; }
         Rectangle { height: 14px; }
@@ -288,6 +383,8 @@ export component GameEditor inherits Rectangle {
 
         if Platform.has-rotation : FieldLabel { text: "SCREEN ROTATION"; hint: "Applied on launch, restored on exit"; }
         if Platform.has-rotation : CSelect {
+            property <int> pr: root.nav == GameEditorSlot.rotation ? root.popup-req : 0;
+            changed pr => { if (self.pr > 0) { self.open-popup(); } }
             options: ["No change", "0° (Landscape)", "90° (Portrait)", "180° (Flipped landscape)", "270° (Flipped portrait)"];
             current: GameEdit.rotation-index;
             nav-focused: root.nav == GameEditorSlot.rotation;

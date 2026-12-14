@@ -5,21 +5,17 @@ use crate::config::is_dark_theme;
 use crate::config::{self, Config};
 use crate::state::State;
 use crate::ui_model::*;
-use crate::{monitor, touchbridge, AppWindow, Audio, MarqueeWindow, Prefs, Theme};
+use crate::{
+    monitor, touchbridge, AppWindow, Audio, MarqueeWindow, Prefs, QuickBind, Recap, Selection,
+    Theme,
+};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use uuid::Uuid;
 
 pub(crate) fn install(app: &AppWindow, st: &State) -> (slint::Timer, Rc<slint::Timer>) {
-    let State {
-        cfg,
-        pid_state,
-        view,
-        can_stop,
-        volume,
-        asio,
-        ..
-    } = st;
+    let State { cfg, asio, .. } = st;
 
     let second_win: Rc<RefCell<Option<MarqueeWindow>>> = Rc::new(RefCell::new(None));
     let last_mon: Rc<RefCell<Option<monitor::MonInfo>>> = Rc::new(RefCell::new(None));
@@ -36,7 +32,7 @@ pub(crate) fn install(app: &AppWindow, st: &State) -> (slint::Timer, Rc<slint::T
     // A fast tick that only runs while covers are still streaming in: it
     // repaints the marquee so covers patched after the splash lifted show up
     // there too, and stops itself once the last one is in. Everything else the
-    // marquee mirrors (running, can-stop, theme, clock) is pushed by the slow
+    // marquee mirrors (the launch, can-stop, theme, clock) is pushed by the slow
     // poll below, which also runs whenever one of them changes.
     let redraw_timer = Rc::new(slint::Timer::default());
     let kick_redraw: Rc<dyn Fn()> = {
@@ -48,7 +44,13 @@ pub(crate) fn install(app: &AppWindow, st: &State) -> (slint::Timer, Rc<slint::T
             let (Some(app), Some(t)) = (app_weak.upgrade(), timer.upgrade()) else {
                 return;
             };
-            if t.running() || !shown.get() || !streaming(&app) {
+            if t.running() || !shown.get() {
+                return;
+            }
+            if !streaming(&app) {
+                if let Some(w) = win.borrow().as_ref() {
+                    w.window().request_redraw();
+                }
                 return;
             }
             let app_weak = app_weak.clone();
@@ -86,10 +88,6 @@ pub(crate) fn install(app: &AppWindow, st: &State) -> (slint::Timer, Rc<slint::T
     {
         let app_weak = app.as_weak();
         let cfg = cfg.clone();
-        let _pid_state = pid_state.clone();
-        let view = view.clone();
-        let _can_stop = can_stop.clone();
-        let _volume = volume.clone();
         let asio = asio.clone();
         let st = st.clone();
         let touch_bridge = touch_bridge.clone();
@@ -97,7 +95,6 @@ pub(crate) fn install(app: &AppWindow, st: &State) -> (slint::Timer, Rc<slint::T
         let last_dark: Cell<Option<bool>> = Cell::new(None);
         let installed = Cell::new(false);
         let grid_installed = Cell::new(false);
-        let last_running = Cell::new(false);
         // Enumerating monitors/pointer devices every tick is polling for events Windows
         // already delivers. The watcher flags WM_DISPLAYCHANGE/WM_DEVICECHANGE/
         // WM_POINTERDEVICECHANGE; between events the last snapshot is reused. A slow
@@ -110,9 +107,14 @@ pub(crate) fn install(app: &AppWindow, st: &State) -> (slint::Timer, Rc<slint::T
             let Some(app) = app_weak.upgrade() else {
                 return;
             };
+            // Before anything below can return: the launch is followed even
+            // while there is no marquee to show it on, so one that comes back
+            // mid-game names the game that is running.
+            observe(&app, &st);
             let hide = |win: &RefCell<Option<MarqueeWindow>>| {
                 if shown.get() {
                     if let Some(w) = win.borrow().as_ref() {
+                        w.set_covers_enabled(false);
                         let _ = w.hide();
                     }
                     shown.set(false);
@@ -216,25 +218,8 @@ pub(crate) fn install(app: &AppWindow, st: &State) -> (slint::Timer, Rc<slint::T
                             w.window().set_size(size);
                             *last_mon.borrow_mut() = Some(m.clone());
                         }
-                        let running_now = app.get_running();
-                        if running_now && !last_running.get() {
-                            if let Some(idx) = focused_game_index(&app, &view) {
-                                let c = cfg.borrow();
-                                if let Some(ge) = c.library.games.get(idx) {
-                                    show_now_game(w, &c, ge);
-                                }
-                            }
-                        }
-                        last_running.set(running_now);
-                        w.set_running(running_now);
-                        w.set_elapsed(if running_now {
-                            super::session::elapsed_secs_now()
-                        } else {
-                            0
-                        });
-                        w.set_can_stop(app.get_can_stop());
+                        let live = sync(&app, w, &st).phase == Phase::Live;
                         w.set_warming(app.get_warming());
-                        sync_search(&app, w);
                         // Setting an unchanged value is a no-op in Slint, so
                         // the minute-resolution clock only repaints when it
                         // turns over. The theme is marked on change.
@@ -265,6 +250,7 @@ pub(crate) fn install(app: &AppWindow, st: &State) -> (slint::Timer, Rc<slint::T
                             w.set_tile_scale(cfg.borrow().settings.marquee_tile_scale);
                         }
                         if !shown.get() {
+                            w.set_covers_enabled(true);
                             let _ = w.show();
                             shown.set(true);
                             // Mapping the window can move/resize it (DPI reconciliation,
@@ -281,7 +267,7 @@ pub(crate) fn install(app: &AppWindow, st: &State) -> (slint::Timer, Rc<slint::T
                             grid_installed.set(true);
                             log::info!(target: "touchbridge", "subclassed grid window");
                         }
-                        touch_bridge.update(true, primary, Some(m), Some(w.as_weak()), running_now);
+                        touch_bridge.update(true, primary, Some(m), Some(w.as_weak()), live);
                     }
                     kick_redraw();
                 }
@@ -297,7 +283,7 @@ pub(crate) fn install(app: &AppWindow, st: &State) -> (slint::Timer, Rc<slint::T
             );
         }
         {
-            // Running, can-stop and the theme reach the marquee as they change.
+            // The launch, can-stop and the theme reach the marquee as they change.
             let tick = tick.clone();
             app.on_mirror_changed(move || tick());
         }
@@ -312,26 +298,288 @@ fn streaming(app: &AppWindow) -> bool {
     app.get_warming() || crate::ui_model::covers_streaming()
 }
 
+/// Where the launcher is with a game, as far as the marquee shows it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Phase {
+    /// Nothing launching or running: the grid takes taps.
+    Idle,
+    /// A launch is being prepared and can still be called off; no game yet.
+    Preparing,
+    /// A session is up: waiting for its game to appear, or playing.
+    Live,
+}
+
+/// The launch the marquee mirrors, kept apart from the window that shows it.
+///
+/// The window comes and goes (the second screen is switched off, its monitor
+/// is unplugged, it is created late) and the launcher's focus moves on while a
+/// game runs. Neither may change which game the card names, so the game is
+/// taken once, when a launch is first seen, and held by id until it is over.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Mirror {
+    ticket: Option<Uuid>,
+    phase: Phase,
+    /// Goes up with every launch. A Stop or Cancel control belongs to the
+    /// launch it was drawn for and is refused once this has moved on.
+    serial: i32,
+    game: Option<Uuid>,
+}
+
+impl Mirror {
+    const fn new() -> Self {
+        Self {
+            ticket: None,
+            phase: Phase::Idle,
+            serial: 0,
+            game: None,
+        }
+    }
+
+    /// Take in what the launcher reports now. `launching` names the game a
+    /// launch is for, and is asked only when a new launch is first seen.
+    fn observe(
+        &mut self,
+        preparing: bool,
+        running: bool,
+        launching: impl FnOnce() -> Option<Uuid>,
+    ) {
+        // A game that exists is the thing to show, and to stop.
+        let next = if running {
+            Phase::Live
+        } else if preparing {
+            Phase::Preparing
+        } else {
+            Phase::Idle
+        };
+        if next == self.phase {
+            return;
+        }
+        match (self.phase, next) {
+            (_, Phase::Idle) => self.game = None,
+            // The session a preparation was for: still the same launch.
+            (Phase::Preparing, Phase::Live) => {}
+            // From idle, or straight from one launch into the next with the
+            // moment between them unseen.
+            _ => {
+                self.serial = self.serial.wrapping_add(1);
+                self.game = launching();
+            }
+        }
+        self.phase = next;
+    }
+}
+
+thread_local! {
+    /// One per UI thread rather than per window: it has to outlive the window.
+    static MIRROR: RefCell<Mirror> = const { RefCell::new(Mirror::new()) };
+}
+
+/// Preparation is tied to the selected row. Once spawned, the watcher ticket
+/// and game ID below take precedence even if the marquee missed transitions.
+fn launching_game(app: &AppWindow, st: &State) -> Option<Uuid> {
+    let idx = focused_game_index(app, &st.view)?;
+    st.cfg.borrow().library.games.get(idx).map(|g| g.id)
+}
+
+fn observe(app: &AppWindow, st: &State) -> Mirror {
+    let active = if app.get_running() {
+        st.pid_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|session| (session.ticket, session.game_id))
+    } else {
+        None
+    };
+    MIRROR.with(|m| {
+        let mut m = m.borrow_mut();
+        if let Some((ticket, game)) = active {
+            if m.ticket != Some(ticket) {
+                m.serial = m.serial.wrapping_add(1);
+                m.ticket = Some(ticket);
+                m.game = Some(game);
+            }
+            m.phase = Phase::Live;
+            return *m;
+        }
+        m.ticket = None;
+        m.observe(app.get_preparing(), app.get_running(), || {
+            launching_game(app, st)
+        });
+        *m
+    })
+}
+
+/// What a marquee control was drawn for, or what the launcher is doing now.
+/// The two have to agree before a tap on that control is acted on.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct Card {
+    phase: Phase,
+    serial: i32,
+    /// Set while the session still waits for its game, when the control reads
+    /// "Cancel wait" rather than "Stop game".
+    waiting: slint::SharedString,
+}
+
+fn card_on(w: &MarqueeWindow) -> Card {
+    Card {
+        phase: if w.get_running() {
+            Phase::Live
+        } else if w.get_preparing() {
+            Phase::Preparing
+        } else {
+            Phase::Idle
+        },
+        serial: w.get_session_serial(),
+        waiting: w.get_waiting_label(),
+    }
+}
+
+/// A tap on Stop. It ends a game, so the card that was tapped has to be the
+/// session running now: the same launch, and still the same control (a
+/// "Cancel wait" that has since become "Stop game" confirms nothing).
+fn may_stop(tapped: &Card, now: &Card, can_stop: bool) -> bool {
+    can_stop && now.phase == Phase::Live && tapped == now
+}
+
+/// A tap on Cancel during preparation. The launcher's `stop` calls off a
+/// preparation but ends a game once there is one, so this only goes through
+/// while that same preparation is pending and no session exists.
+fn may_cancel(tapped: &Card, now: &Card, session: bool) -> bool {
+    !session
+        && now.phase == Phase::Preparing
+        && tapped.phase == Phase::Preparing
+        && tapped.serial == now.serial
+}
+
+/// Why a tile tap can't start a game right now.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Hold {
+    /// A session is up or a launch is already being prepared.
+    Busy,
+    /// A panel or dialog on the main screen has the launcher.
+    Dialog,
+}
+
+impl Hold {
+    /// What the marquee says in place of "tap to launch". A launch in hand
+    /// needs no note: it has a card of its own over the grid.
+    fn note(self) -> &'static str {
+        match self {
+            Hold::Busy => "",
+            Hold::Dialog => "Finish on the main screen to launch",
+        }
+    }
+}
+
+fn launch_hold(busy: bool, dialog: bool) -> Option<Hold> {
+    if busy {
+        Some(Hold::Busy)
+    } else if dialog {
+        Some(Hold::Dialog)
+    } else {
+        None
+    }
+}
+
+fn hold_of(app: &AppWindow) -> Option<Hold> {
+    let prefs = app.global::<Prefs>();
+    launch_hold(
+        app.get_running() || app.get_preparing(),
+        overlay_open(app)
+            || prefs.get_spice_updating()
+            || app.global::<Selection>().get_confirm_open()
+            || app.global::<QuickBind>().get_open(),
+    )
+}
+
+/// Bring the marquee's view of the launch up to date with the launcher. The
+/// only place it is written, whoever asks: the tick, a tap that needs the
+/// truth before it acts, or the window when its inputs are flipped for it.
+/// Returns what the marquee shows once this is done.
+fn sync(app: &AppWindow, w: &MarqueeWindow, st: &State) -> Card {
+    let m = observe(app, st);
+    {
+        // The card before the flag that reveals it, so the overlay never comes
+        // up naming the game before. A game no longer in the library gets a
+        // blank card rather than someone else's.
+        let c = st.cfg.borrow();
+        // A preparation becoming its session keeps the card it already has
+        // (and the banner decoded for it). Any other launch than the one this
+        // window last drew gets a fresh one, even for the same game again:
+        // its stats are as of this launch.
+        let handed_over = w.get_preparing() && m.phase == Phase::Live;
+        if w.get_session_serial() != m.serial && !handed_over {
+            clear_now_game(w);
+        }
+        let game = m
+            .game
+            .and_then(|id| c.library.games.iter().find(|g| g.id == id));
+        match game {
+            Some(ge) => show_now_game(w, &c, ge),
+            None => clear_now_game(w),
+        }
+    }
+    let live = m.phase == Phase::Live;
+    w.set_session_serial(m.serial);
+    w.set_preparing(m.phase == Phase::Preparing);
+    w.set_running(live);
+    w.set_elapsed(if live {
+        super::session::elapsed_secs_now()
+    } else {
+        0
+    });
+    w.set_can_stop(app.get_can_stop());
+    w.set_waiting_label(app.get_waiting_label());
+    if !app.get_can_stop() {
+        w.set_stop_armed(false);
+    }
+    w.set_hold_note(hold_of(app).map_or("", Hold::note).into());
+    sync_search(app, w);
+    Card {
+        phase: m.phase,
+        serial: m.serial,
+        waiting: app.get_waiting_label(),
+    }
+}
+
+/// [`sync`] for callers that only need the marquee brought up to date.
+pub(crate) fn sync_session(app: &AppWindow, w: &MarqueeWindow, st: &State) {
+    sync(app, w, st);
+}
+
+fn clear_now_game(w: &MarqueeWindow) {
+    if w.get_now_game_id().is_empty() {
+        return;
+    }
+    // Also drops the banner, and makes a decode still in flight miss.
+    w.set_now_game_id(Default::default());
+    w.set_now_game(Default::default());
+}
+
 fn show_now_game(w: &MarqueeWindow, c: &Config, ge: &config::GameEntry) {
     // Show the tile immediately without art, then decode the banner (up to 1600px) on a
     // worker and patch it in. Decoding on the event loop here stalls the frame at the exact
     // moment a game launches.
+    let want = ge.id.to_string();
+    if w.get_now_game_id().as_str() == want {
+        return; // already this launch's card
+    }
+    w.set_now_game_id(want.as_str().into());
     w.set_now_game(to_ui_game_no_art(c, ge));
     let source = banner_path(ge).to_string();
     if source.trim().is_empty() {
         return;
     }
-    let want = ge.name.clone();
     let ww = w.as_weak();
     std::thread::spawn(move || {
-        let Some(art) = crate::artcache::ensure(&source, BANNER_MAX_EDGE) else {
+        let Some((px, _)) = cached_pixels(&source, BANNER_MAX_EDGE) else {
             return;
         };
-        let px = cached_to_pixels(art);
         let _ = slint::invoke_from_event_loop(move || {
             let Some(w) = ww.upgrade() else { return };
             let mut g = w.get_now_game();
-            if g.name.as_str() != want {
+            if w.get_now_game_id().as_str() != want {
                 return; // a different game started while we were decoding
             }
             g.banner = slint::Image::from_rgba8(px);
@@ -343,13 +591,13 @@ fn show_now_game(w: &MarqueeWindow, c: &Config, ge: &config::GameEntry) {
 
 /// Mirror the main window's search query and typing focus onto the subscreen.
 /// Focusing the main search box opens search (and the OSD keyboard) on the
-/// subscreen; leaving it or starting a game puts them away again.
+/// subscreen; leaving it or starting a launch puts them away again.
 pub(crate) fn sync_search(app: &AppWindow, w: &MarqueeWindow) {
     let text = app.get_search_text();
     if w.get_search_text() != text {
         w.set_search_text(text);
     }
-    let want_open = !app.get_running() && app.get_search_focused();
+    let want_open = !app.get_running() && !app.get_preparing() && app.get_search_focused();
     if w.get_search_open() != want_open {
         w.set_search_open(want_open);
     }
@@ -374,6 +622,14 @@ fn apply_search_key(w: &MarqueeWindow, app_weak: &slint::Weak<AppWindow>, vk: i3
         }
         13 => {
             if w.get_games().row_count() == 0 {
+                return;
+            }
+            // Nothing can launch just now: keep the search as it is rather
+            // than close it for a tap that would be refused.
+            if app_weak
+                .upgrade()
+                .is_some_and(|app| hold_of(&app).is_some())
+            {
                 return;
             }
             if let Some(app) = app_weak.upgrade() {
@@ -424,7 +680,7 @@ fn search_char(vk: i32) -> Option<char> {
 fn wire_volume(
     win: &MarqueeWindow,
     app_weak: &slint::Weak<AppWindow>,
-    asio: &Rc<marquee_asio_shared::SharedSettings>,
+    asio: &std::sync::Arc<marquee_asio_shared::SharedSettings>,
     volume: &Rc<Option<marquee_asio_shared::VolumeShare>>,
 ) {
     {
@@ -471,10 +727,12 @@ pub(crate) fn create_marquee_window(
     let win = MarqueeWindow::new().ok()?;
     win.global::<Theme>()
         .set_font_ui(crate::chrome::ui_font().into());
+    win.on_cover_range(crate::ui_model::set_marquee_cover_range);
     win.set_games(ModelRc::from(view.model.clone()));
     if let Some(app) = app_weak.upgrade() {
         win.set_warming(app.get_warming());
-        sync_search(&app, &win);
+        // A window created mid-game starts on that game's card.
+        sync_session(&app, &win, st);
     }
     win.set_clock_text(crate::clock::now_string(cfg.borrow().settings.clock_12h).into());
     win.set_can_stop(can_stop.load(std::sync::atomic::Ordering::Relaxed));
@@ -514,20 +772,72 @@ pub(crate) fn create_marquee_window(
         });
     }
 
-    win.window().on_close_requested(|| {
-        let _ = slint::quit_event_loop();
-        slint::CloseRequestResponse::HideWindow
-    });
+    // Closing the marquee asks the launcher to exit the way its own close
+    // button does (kiosk PIN, a game still running, unsaved changes). Until
+    // that goes through, both windows and the event loop stay up.
+    {
+        let aw = app_weak.clone();
+        win.window().on_close_requested(move || {
+            if let Some(app) = aw.upgrade() {
+                crate::wiring::exit::request(&app);
+            }
+            slint::CloseRequestResponse::KeepWindowShown
+        });
+    }
 
+    // The window's own session inputs changed, whoever set them: derive the
+    // card from the launcher rather than trust that it was pushed to match.
     {
         let aw = app_weak.clone();
         let win_weak = win.as_weak();
-        win.on_stop(move || {
-            if let Some(app) = aw.upgrade() {
-                app.invoke_stop();
+        let st = st.clone();
+        win.on_resync(move || {
+            if let (Some(app), Some(w)) = (aw.upgrade(), win_weak.upgrade()) {
+                sync_session(&app, &w, &st);
             }
-            if let Some(w) = win_weak.upgrade() {
-                w.set_running(false);
+        });
+    }
+
+    {
+        let aw = app_weak.clone();
+        let mirror = win.as_weak();
+        let st = st.clone();
+        win.on_stop(move || {
+            let (Some(app), Some(w)) = (aw.upgrade(), mirror.upgrade()) else {
+                return;
+            };
+            // Judged against the launcher as it is now, not as the marquee last
+            // drew it: a tap on an out-of-date control (another session's Stop,
+            // a Cancel wait that has become Stop) must never end a game.
+            let tapped = card_on(&w);
+            let now = sync(&app, &w, &st);
+            if may_stop(&tapped, &now, app.get_can_stop()) {
+                app.invoke_stop();
+            } else {
+                w.set_stop_armed(false);
+                app.invoke_mirror_changed();
+            }
+        });
+    }
+
+    {
+        let aw = app_weak.clone();
+        let mirror = win.as_weak();
+        let st = st.clone();
+        win.on_cancel_launch(move || {
+            let (Some(app), Some(w)) = (aw.upgrade(), mirror.upgrade()) else {
+                return;
+            };
+            let tapped = card_on(&w);
+            let now = sync(&app, &w, &st);
+            let session = st
+                .pid_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_some();
+            if may_cancel(&tapped, &now, session) {
+                app.invoke_stop();
+                sync_session(&app, &w, &st);
             }
         });
     }
@@ -563,12 +873,16 @@ pub(crate) fn create_marquee_window(
     {
         let aw = app_weak.clone();
         let win_weak = win.as_weak();
+        let st = st.clone();
         win.on_search_toggled(move |open| {
             if open {
                 let Some(app) = aw.upgrade() else { return };
-                if app.get_running() {
+                // Search ends in a launch and takes the main window's typing
+                // focus: not during a launch, nor from under a dialog there.
+                if hold_of(&app).is_some() {
                     if let Some(w) = win_weak.upgrade() {
                         w.set_search_open(false);
+                        sync_session(&app, &w, &st);
                     }
                     return;
                 }
@@ -641,26 +955,45 @@ pub(crate) fn create_marquee_window(
         let win_weak = win.as_weak();
         win.on_tile_launched(move |idx| {
             let Some(app) = aw.upgrade() else { return };
-            if app.get_running() {
+            let w = win_weak.upgrade();
+            let resync = |app: &AppWindow| {
+                if let Some(w) = &w {
+                    sync_session(app, w, &st);
+                }
+            };
+            // A touch here is input to the launcher: it ends attract mode as a
+            // tap on the main window would, and like that tap does no more.
+            // Then nothing launches under a session, a preparation, a dialog
+            // on the main screen or the launcher closing. A refused tap brings
+            // the marquee up to date, so it shows why instead of doing nothing.
+            if crate::attract::intercept(&app) || hold_of(&app).is_some() {
+                resync(&app);
                 return;
             }
             let Some(config_idx) = view.source_index(idx) else {
                 return;
             };
+            // The recap is a card, not a question: a tile tapped while it is
+            // up launches, as it always has.
+            app.global::<Recap>().set_shown(false);
             clear_search(&app, &view);
             app.invoke_unfocus_search();
-            if let Some(pos) = view.display_of(config_idx) {
-                app.set_focused_index(pos);
-            }
+            // The launcher starts the game in focus, so without this tile in
+            // focus there is nothing to start (it would be some other game).
+            let Some(pos) = view.display_of(config_idx) else {
+                resync(&app);
+                return;
+            };
+            app.set_focused_index(pos);
             start_game(&app, &aw, &st, false);
-            if let Some(w) = win_weak.upgrade() {
+            if let Some(w) = &w {
                 // Leave search: the shared query was just cleared above.
-                // `show_now_game` runs from the `running` transition (`tick`)
-                // so a failed launch or pre-launch update never flashes the live card.
                 w.set_search_open(false);
                 w.set_search_text(Default::default());
-                w.set_running(app.get_running());
             }
+            // Whether that began a preparation or was refused is already
+            // decided; the marquee shows which, from the launcher's own state.
+            resync(&app);
         });
     }
 
@@ -851,5 +1184,235 @@ fn wire_keypad(
             Side::Right => win.on_right_opened(cb),
             Side::Left => win.on_left_opened(cb),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{LaunchPhase, Running};
+
+    fn card(phase: Phase, serial: i32, waiting: &str) -> Card {
+        Card {
+            phase,
+            serial,
+            waiting: waiting.into(),
+        }
+    }
+
+    /// A session as the launch code installs it. Nothing here sends a stop,
+    /// so the receiving end is dropped.
+    fn session(game_id: Uuid) -> Running {
+        let (stop, _) = std::sync::mpsc::channel();
+        Running {
+            game_id,
+            ticket: Uuid::new_v4(),
+            phase: LaunchPhase::Playing,
+            stop,
+            can_stop: true,
+            restore_rotation: None,
+        }
+    }
+
+    /// A launcher with two games, the first in focus, and no launch wiring:
+    /// `stop` does whatever the test installs.
+    fn launcher() -> (AppWindow, State, Uuid, Uuid) {
+        i_slint_backend_testing::init_no_event_loop();
+        let app = AppWindow::new().unwrap();
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut cfg = Config::default();
+        for id in [a, b] {
+            cfg.library.games.push(config::GameEntry {
+                id,
+                generic: true,
+                ..Default::default()
+            });
+        }
+        let st = State::with_volume(cfg, marquee_asio_shared::SharedSettings::inert(), None);
+        *st.view.map.borrow_mut() = vec![0, 1];
+        app.set_focused_index(0);
+        (app, st, a, b)
+    }
+
+    fn set_session(st: &State, session: Option<Running>) {
+        *st.pid_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = session;
+    }
+
+    #[test]
+    fn the_card_keeps_the_launched_game_when_the_focus_moves_on() {
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut m = Mirror::new();
+        m.observe(true, false, || Some(a));
+        assert_eq!((m.phase, m.game, m.serial), (Phase::Preparing, Some(a), 1));
+        // Through the hand-over and the session the focus is never asked again.
+        m.observe(true, false, || panic!("already has its game"));
+        m.observe(false, true, || panic!("already has its game"));
+        m.observe(false, true, || panic!("already has its game"));
+        assert_eq!((m.phase, m.game, m.serial), (Phase::Live, Some(a), 1));
+        m.observe(false, false, || panic!("idle names no game"));
+        assert_eq!((m.phase, m.game, m.serial), (Phase::Idle, None, 1));
+        m.observe(false, true, || Some(b));
+        assert_eq!((m.phase, m.game, m.serial), (Phase::Live, Some(b), 2));
+    }
+
+    #[test]
+    fn a_launch_first_seen_after_the_marquee_comes_back_is_a_new_launch() {
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut m = Mirror::new();
+        m.observe(false, true, || Some(a));
+        // Detached while `a` ended and `b` began: the idle moment went unseen.
+        m.observe(true, false, || Some(b));
+        assert_eq!((m.phase, m.game, m.serial), (Phase::Preparing, Some(b), 2));
+        // Called off: the launch is over, and that is not a new one.
+        m.observe(false, false, || None);
+        assert_eq!((m.phase, m.game, m.serial), (Phase::Idle, None, 2));
+    }
+
+    #[test]
+    fn a_game_that_exists_outranks_a_preparation_and_an_unknown_game_stays_unknown() {
+        let mut m = Mirror::new();
+        m.observe(true, true, || None);
+        assert_eq!((m.phase, m.game), (Phase::Live, None));
+    }
+
+    #[test]
+    fn stop_needs_the_tapped_card_to_be_the_session_running_now() {
+        let live = card(Phase::Live, 3, "");
+        assert!(may_stop(&live, &live, true));
+        assert!(!may_stop(&live, &live, false), "the launcher can't stop it");
+        assert!(
+            !may_stop(&live, &card(Phase::Live, 4, ""), true),
+            "another session took its place"
+        );
+        assert!(!may_stop(&live, &card(Phase::Idle, 3, ""), true));
+        assert!(!may_stop(&card(Phase::Preparing, 3, ""), &live, true));
+        // "Cancel wait" and "Stop game" are different controls.
+        let waiting = card(Phase::Live, 3, "WAITING FOR STEAM");
+        assert!(may_stop(&waiting, &waiting, true));
+        assert!(!may_stop(&waiting, &live, true));
+        assert!(!may_stop(&live, &waiting, true));
+    }
+
+    #[test]
+    fn cancel_only_reaches_the_preparation_it_was_drawn_for() {
+        let prep = card(Phase::Preparing, 5, "");
+        assert!(may_cancel(&prep, &prep, false));
+        assert!(
+            !may_cancel(&prep, &card(Phase::Live, 5, ""), false),
+            "the game started: stop would end it"
+        );
+        assert!(!may_cancel(&prep, &prep, true), "a session exists");
+        assert!(!may_cancel(&prep, &card(Phase::Preparing, 6, ""), false));
+        assert!(!may_cancel(&prep, &card(Phase::Idle, 5, ""), false));
+        assert!(!may_cancel(&card(Phase::Live, 5, ""), &prep, false));
+    }
+
+    #[test]
+    fn quick_launch_is_held_while_busy_or_behind_a_dialog() {
+        assert_eq!(launch_hold(false, false), None);
+        assert_eq!(launch_hold(true, false), Some(Hold::Busy));
+        assert_eq!(launch_hold(false, true), Some(Hold::Dialog));
+        assert_eq!(launch_hold(true, true), Some(Hold::Busy));
+        // A launch in hand shows its own card; a dialog is said in words.
+        assert!(Hold::Busy.note().is_empty());
+        assert!(!Hold::Dialog.note().is_empty());
+    }
+
+    #[test]
+    fn a_running_session_names_its_own_game_whatever_is_in_focus() {
+        let (app, st, a, b) = launcher();
+        // Focus sits on `a`; the session that is up is for `b`.
+        set_session(&st, Some(session(b)));
+        app.set_running(true);
+        let first = observe(&app, &st);
+        assert_eq!((first.phase, first.game), (Phase::Live, Some(b)));
+        app.set_focused_index(1);
+        assert_eq!(observe(&app, &st), first, "seen again: the same launch");
+        // Another session of the same game, the gap between them unseen.
+        set_session(&st, Some(session(b)));
+        let second = observe(&app, &st);
+        assert_eq!(second.game, Some(b));
+        assert_ne!(second.serial, first.serial);
+        set_session(&st, None);
+        app.set_running(false);
+        let idle = observe(&app, &st);
+        assert_eq!((idle.phase, idle.game), (Phase::Idle, None));
+        // With no session behind it, a launch is the game in focus when seen.
+        app.set_focused_index(0);
+        app.set_preparing(true);
+        assert_eq!(observe(&app, &st).game, Some(a));
+        app.set_focused_index(1);
+        assert_eq!(observe(&app, &st).game, Some(a));
+    }
+
+    #[test]
+    fn stale_cancel_and_stop_taps_never_reach_the_launcher() {
+        let (app, st, a, b) = launcher();
+        let stops = Rc::new(Cell::new(0));
+        {
+            let stops = stops.clone();
+            app.on_stop(move || stops.set(stops.get() + 1));
+        }
+        let w = create_marquee_window(&app.as_weak(), &st).unwrap();
+
+        app.set_preparing(true);
+        sync_session(&app, &w, &st);
+        assert!(w.get_preparing() && !w.get_running());
+        assert_eq!(w.get_now_game_id().as_str(), a.to_string());
+        w.invoke_cancel_launch();
+        assert_eq!(stops.get(), 1, "a pending preparation is called off");
+
+        // The game starts before the marquee hears of it. The same `stop`
+        // would now end it, so the tap only brings the card up to date.
+        app.set_preparing(false);
+        set_session(&st, Some(session(a)));
+        app.set_running(true);
+        w.invoke_cancel_launch();
+        assert_eq!(stops.get(), 1);
+        assert!(w.get_running() && !w.get_preparing());
+        assert_eq!(w.get_now_game_id().as_str(), a.to_string());
+
+        w.invoke_stop();
+        assert_eq!(stops.get(), 2, "the session on the card is stopped");
+
+        // Another session takes its place under an armed Stop.
+        set_session(&st, Some(session(b)));
+        w.set_stop_armed(true);
+        w.invoke_stop();
+        assert_eq!(stops.get(), 2);
+        assert!(!w.get_stop_armed());
+        assert_eq!(w.get_now_game_id().as_str(), b.to_string());
+
+        // Over: the card goes with it.
+        set_session(&st, None);
+        app.set_running(false);
+        sync_session(&app, &w, &st);
+        assert!(!w.get_running() && w.get_now_game_id().is_empty());
+        w.invoke_stop();
+        assert_eq!(stops.get(), 2);
+    }
+
+    #[test]
+    fn a_tile_tap_starts_nothing_while_the_launcher_is_held() {
+        let (app, st, ..) = launcher();
+        let w = create_marquee_window(&app.as_weak(), &st).unwrap();
+
+        app.set_settings_open(true);
+        w.invoke_tile_launched(1);
+        assert_eq!(w.get_hold_note().as_str(), Hold::Dialog.note());
+        w.set_search_open(true);
+        w.invoke_search_toggled(true);
+        assert!(!w.get_search_open(), "nor does search open under a dialog");
+        app.set_settings_open(false);
+
+        app.set_preparing(true);
+        w.invoke_tile_launched(1);
+        assert!(w.get_preparing() && w.get_hold_note().is_empty());
+
+        // A tap that goes ahead focuses its tile first: none of these did.
+        assert_eq!(app.get_focused_index(), 0);
+        assert!(!app.get_running());
     }
 }

@@ -1,19 +1,21 @@
 use crate::config::{self, GameEntry, GameStats};
-use crate::state::{Running, State};
+use crate::state::{LaunchPhase, Running, State};
 use crate::ui_model::*;
-use crate::{launch, updater, AppWindow, Prefs, Recap, ToastKind};
+use crate::{launch, AppWindow, Prefs, Recap, ToastKind};
 use slint::{ComponentHandle, Model};
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use uuid::Uuid;
 
+mod preparation;
+pub(super) use preparation::preparing;
+
+type EventDrain = std::rc::Rc<dyn Fn()>;
 thread_local! {
-    /// The game (and config_mode) chosen when the async spice update started,
-    /// carried to the launch_now handoff. By id, not focus: keyboard, mouse and
-    /// the second screen can all move focus while the update runs.
-    static PENDING_LAUNCH: Cell<Option<(Uuid, bool)>> = const { Cell::new(None) };
+    static EVENTS: RefCell<Option<(Uuid, EventDrain)>> = const { RefCell::new(None) };
+    // A completed or skipped update can only hand off its original inputs.
+    static PENDING_LAUNCH: RefCell<Option<launch::Request>> = const { RefCell::new(None) };
     /// Coordinated between `on_relaunch_crashed` and `on_record_playtime` on exit.
     static RELAUNCH_SCHEDULED: Cell<bool> = const { Cell::new(false) };
     static PENDING_EXIT_NOTE: RefCell<String> = const { RefCell::new(String::new()) };
@@ -40,6 +42,27 @@ pub(crate) fn install(app: &AppWindow, st: &State) {
     {
         let app_weak = app.as_weak();
         let st = st.clone();
+        app.global::<Recap>().on_play_again(move || {
+            let Some(app) = app_weak.upgrade() else {
+                return;
+            };
+            app.global::<Recap>().set_shown(false);
+            let Some(pos) = recap_position(&app, &st) else {
+                toast(
+                    &app,
+                    ToastKind::Info,
+                    "This game is no longer in the library.",
+                );
+                return;
+            };
+            app.invoke_unfocus_search();
+            app.set_focused_index(pos);
+            app.invoke_launch();
+        });
+    }
+    {
+        let app_weak = app.as_weak();
+        let st = st.clone();
         app.on_game_config(move || {
             if let Some(app) = app_weak.upgrade() {
                 start_game(&app, &app_weak, &st, true);
@@ -53,28 +76,41 @@ pub(crate) fn install(app: &AppWindow, st: &State) {
             let Some(app) = app_weak.upgrade() else {
                 return;
             };
-            app.global::<Prefs>().set_spice_updating(false);
-            app.global::<Prefs>().set_spice_downloading(false);
-            app.global::<Prefs>().set_spice_progress(0.0);
-            let Some((id, config_mode)) = PENDING_LAUNCH.with(Cell::take) else {
+            if app.global::<Prefs>().get_spice_updating() {
                 return;
-            };
-            // Gone if it was deleted while the update ran.
-            let idx = index_of(&st.cfg.borrow().library.games, id);
-            if let Some(idx) = idx {
-                do_launch(&app, &app_weak, &st, config_mode, idx);
+            }
+            if let Some(request) = PENDING_LAUNCH.with(RefCell::take) {
+                preparation::begin(&app, &app_weak, &st, request);
             }
         });
+    }
+    {
+        let app_weak = app.as_weak();
+        app.global::<Prefs>()
+            .on_cancel_spice(move |launch_installed| {
+                let Some(app) = app_weak.upgrade() else {
+                    return;
+                };
+                if !cancel_spice_update(&app) {
+                    return;
+                }
+                if launch_installed && app.global::<Prefs>().get_spice_prelaunch() {
+                    app.invoke_launch_now();
+                } else {
+                    PENDING_LAUNCH.with(RefCell::take);
+                    toast(&app, ToastKind::Info, "spice2x update cancelled");
+                }
+            });
     }
 
     {
         let app_weak = app.as_weak();
         let cfg = cfg.clone();
         let view = view.clone();
-        app.on_record_playtime(move |id, secs| {
+        app.on_record_playtime(move |game_id, secs| {
             // By id: the game may have been removed or the library reordered
             // while it ran, so the index it launched from can name another game.
-            let Some(id) = parse_id(&id) else { return };
+            let Some(id) = parse_id(&game_id) else { return };
             let Some(i) = index_of(&cfg.borrow().library.games, id) else {
                 return;
             };
@@ -105,9 +141,9 @@ pub(crate) fn install(app: &AppWindow, st: &State) {
                     }
                     let skip_recap = RELAUNCH_SCHEDULED.with(Cell::take);
                     let exit_note = PENDING_EXIT_NOTE.with(|n| n.take());
-                    if !skip_recap && secs as u64 >= RECAP_MIN_SECS {
+                    if !skip_recap && secs >= RECAP_MIN_SECS as i32 {
                         let heat = cfg.borrow().heat(Some(id), super::stats::HEAT_WEEKS);
-                        show_recap(&app, &name, &before, &s, secs as u64, heat, &exit_note);
+                        show_recap(&app, game_id, &name, &before, &s, heat, &exit_note);
                     }
                 } else {
                     RELAUNCH_SCHEDULED.with(|f| f.set(false));
@@ -121,38 +157,44 @@ pub(crate) fn install(app: &AppWindow, st: &State) {
         let app_weak = app.as_weak();
         let pid_state = pid_state.clone();
         let relaunch = relaunch.clone();
+        let st = st.clone();
         app.on_stop(move || {
-            relaunch
+            let Some(app) = app_weak.upgrade() else {
+                return;
+            };
+            let mut session = pid_state
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .user_stopped = true;
-            let session = pid_state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            let Some(r) = session else { return };
-            r.cancel_watch.store(true, Ordering::Relaxed);
-            // taskkill /T blocks until the whole process tree dies — do it off the event loop
-            // so the UI doesn't freeze during stop, then report back on the loop.
-            let app_weak = app_weak.clone();
-            std::thread::spawn(move || {
-                let result = launch::stop(r.pid, r.image.as_deref());
-                let _ = slint::invoke_from_event_loop(move || {
-                    let Some(app) = app_weak.upgrade() else {
-                        return;
-                    };
-                    match result {
-                        Ok(()) => {
-                            // Stopped from the marquee or the hotkey while the
-                            // launcher was minimised: bring it back now rather
-                            // than when the watcher notices the exit.
-                            super::session::end(&app);
-                            app.set_running(false);
-                        }
-                        Err(e) => toast(&app, ToastKind::Error, format!("Couldn't stop game: {e}")),
-                    }
-                });
-            });
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(running) = session.as_mut() else {
+                drop(session);
+                let pending = PENDING_LAUNCH.with(RefCell::take).is_some();
+                if pending && !cancel_spice_update(&app) {
+                    toast(
+                        &app,
+                        ToastKind::Info,
+                        "Game launch cancelled. Installation will finish.",
+                    );
+                    return;
+                }
+                if pending || preparation::cancel() {
+                    toast(&app, ToastKind::Info, "Launch cancelled");
+                    return;
+                }
+                let mut retries = relaunch
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if retries.pending.is_some() {
+                    *retries = Default::default();
+                    drop(retries);
+                    toast(&app, ToastKind::Info, "Relaunch cancelled");
+                }
+                return;
+            };
+            let requested = request_stop(running);
+            drop(session);
+            if requested {
+                set_can_stop(&app, &st, false);
+            }
         });
     }
 
@@ -178,13 +220,12 @@ pub(crate) fn install(app: &AppWindow, st: &State) {
             let mut r = relaunch
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let user_stopped = r.user_stopped;
-            r.user_stopped = false;
+            r.pending = None;
             let same = r.game_id == Some(game_id);
             let attempts = if !same || secs > 300 { 0 } else { r.attempts };
-            let crash = enabled && !user_stopped && !via_image && code.is_some_and(|c| c != 0);
+            let crash = enabled && !via_image && code.is_some_and(|c| c != 0);
 
-            match should_relaunch(enabled, user_stopped, code, secs, via_image, attempts) {
+            match should_relaunch(enabled, code, secs, via_image, attempts) {
                 Some(delay) => {
                     // It's going straight back in: no recap for the crashed run.
                     RELAUNCH_SCHEDULED.with(|f| f.set(true));
@@ -192,52 +233,70 @@ pub(crate) fn install(app: &AppWindow, st: &State) {
                     app.global::<Recap>().set_shown(false);
                     r.game_id = Some(game_id);
                     r.attempts = attempts + 1;
+                    let ticket = Uuid::new_v4();
+                    r.pending = Some(ticket);
                     let attempt_no = attempts + 1;
                     drop(r);
                     let aw = app.as_weak();
                     let st = st.clone();
                     slint::Timer::single_shot(delay, move || {
                         let Some(app) = aw.upgrade() else { return };
-                        // Straight to do_launch, by id: launch_now only completes
-                        // a pending spice-update handoff (it does nothing without
-                        // one), and the library may have changed during the delay.
-                        // No update check either: the game was running seconds ago.
-                        if app.global::<Prefs>().get_spice_updating() {
+                        // A retry skips updating and still needs the original
+                        // game to be selected after the backoff.
+                        let mut retry = st
+                            .relaunch
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if !take_retry(&mut retry, ticket) {
+                            return;
+                        }
+                        drop(retry);
+                        if !st.cfg.borrow().settings.relaunch_on_crash
+                            || st
+                                .pid_state
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .is_some()
+                            || app.global::<Prefs>().get_spice_updating()
+                        {
                             return;
                         }
                         let Some(src) = index_of(&st.cfg.borrow().library.games, game_id) else {
                             return;
                         };
-                        // The now-playing card shows the focused game.
-                        if let Some(pos) = st.view.display_of(src) {
-                            app.set_focused_index(pos);
+                        if let Some(request) = preparation::retry_request(&app, &st, src) {
+                            preparation::begin(&app, &aw, &st, request);
                         }
-                        do_launch(&app, &aw, &st, false, src);
                     });
                     toast(
                         &app,
                         ToastKind::Info,
-                        format!("Game crashed — relaunching ({attempt_no}/3)…"),
+                        format!(
+                            "Game exited with code {}. Relaunching ({attempt_no}/3).",
+                            code.unwrap_or_default()
+                        ),
                     );
                 }
                 None => {
                     RELAUNCH_SCHEDULED.with(|f| f.set(false));
                     let note = code
-                        .filter(|&c| c != 0 && !user_stopped && !via_image)
+                        .filter(|&c| c != 0 && !via_image)
                         .map(|c| format!("Exited with code {c}"))
                         .unwrap_or_default();
-                    PENDING_EXIT_NOTE.with(|n| *n.borrow_mut() = note);
                     let gave_up = crash && attempts >= 3;
                     r.game_id = None;
                     r.attempts = 0;
                     drop(r);
-                    if gave_up {
+                    if let Some(message) = quick_failure(code, secs, via_image, gave_up) {
+                        toast(&app, ToastKind::Error, message);
+                    } else if gave_up {
                         toast(
                             &app,
                             ToastKind::Error,
-                            "Game crashed 3 times — auto-relaunch stopped",
+                            "Game crashed 3 times - auto-relaunch stopped",
                         );
                     }
+                    PENDING_EXIT_NOTE.with(|n| *n.borrow_mut() = note);
                 }
             }
         });
@@ -247,6 +306,17 @@ pub(crate) fn install(app: &AppWindow, st: &State) {
 /// Sessions shorter than this get no recap: they're usually a launch that
 /// failed or was backed out of, and a card about them is noise.
 const RECAP_MIN_SECS: u64 = 15;
+
+/// Only called for natural exits when no automatic retry is scheduled.
+fn quick_failure(code: Option<i32>, secs: u64, via_image: bool, gave_up: bool) -> Option<String> {
+    let code = code.filter(|&c| c != 0 && !via_image && secs < RECAP_MIN_SECS)?;
+    let retry = if gave_up {
+        " Auto-relaunch stopped."
+    } else {
+        ""
+    };
+    Some(format!("Game exited with code {code}.{retry} Check the game folder, arguments and server settings."))
+}
 
 /// Playtime milestones, in hours, and play-count milestones.
 const HOUR_MARKS: [u64; 9] = [1, 5, 10, 25, 50, 100, 250, 500, 1000];
@@ -314,18 +384,19 @@ fn short_duration(secs: u64) -> String {
 
 fn show_recap(
     app: &AppWindow,
+    game_id: slint::SharedString,
     name: &str,
     before: &GameStats,
     after: &GameStats,
-    secs: u64,
     heat: Vec<i32>,
     exit_note: &str,
 ) {
     let clamp = |v: u64| v.min(i32::MAX as u64) as i32;
-    let notes = recap_notes(before, after, secs);
+    let notes = recap_notes(before, after, after.last_session);
     let r = app.global::<Recap>();
+    r.set_game_id(game_id);
     r.set_game(name.into());
-    r.set_session_secs(clamp(secs));
+    r.set_session_secs(clamp(after.last_session));
     r.set_total_secs(clamp(after.play_seconds));
     r.set_plays(after.launch_count.min(i32::MAX as u32) as i32);
     r.set_longest_secs(clamp(after.longest_session));
@@ -342,6 +413,20 @@ fn show_recap(
     r.invoke_open();
 }
 
+/// Normal launch validation needs the completed game in focus throughout preparation.
+fn recap_position(app: &AppWindow, st: &State) -> Option<i32> {
+    let id = parse_id(&app.global::<Recap>().get_game_id())?;
+    let source = index_of(&st.cfg.borrow().library.games, id)?;
+    // The marquee can change the query before Slint delivers search-changed.
+    if st.view.search.borrow().as_str() != app.get_search_text().to_lowercase() {
+        app.invoke_search_changed();
+    }
+    if st.view.display_of(source).is_none() {
+        app.invoke_filter_chip("clear".into());
+    }
+    st.view.display_of(source)
+}
+
 /// The game's source index, if it is still in the library. Callbacks that
 /// outlive a launch carry the game's id rather than its index: the library can
 /// be reordered, or a game removed, while it runs.
@@ -354,18 +439,25 @@ fn parse_id(s: &str) -> Option<Uuid> {
     Uuid::parse_str(s).ok()
 }
 
+fn take_retry(retry: &mut crate::state::Relaunch, ticket: Uuid) -> bool {
+    if retry.pending != Some(ticket) {
+        return false;
+    }
+    retry.pending = None;
+    true
+}
+
 /// Decide whether a just-exited game should be relaunched, and after how long.
 /// Pure so the crash heuristic can be unit-tested. `attempts` is the count of
 /// consecutive auto-relaunches already made for this game (0 for the first).
 fn should_relaunch(
     enabled: bool,
-    user_stopped: bool,
     code: Option<i32>,
     secs: u64,
     via_image: bool,
     attempts: u32,
 ) -> Option<Duration> {
-    if !enabled || user_stopped || via_image {
+    if !enabled || via_image {
         return None;
     }
     // A codeless exit (image-watch / unknown) is never treated as a crash.
@@ -386,19 +478,27 @@ pub(crate) fn start_game(
     st: &State,
     config_mode: bool,
 ) {
+    if preparing() {
+        toast(
+            app,
+            ToastKind::Info,
+            "Finishing launch preparation. Please wait.",
+        );
+        return;
+    }
     let State {
         cfg,
         pid_state,
         view,
         ..
     } = st;
-    if pid_state
+    let phase = pid_state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .is_some()
-        || app.global::<Prefs>().get_spice_updating()
-    {
-        if !app.get_running() && !app.global::<Prefs>().get_spice_updating() {
+        .as_ref()
+        .map(|r| r.phase);
+    if phase.is_some() || app.global::<Prefs>().get_spice_updating() {
+        if phase == Some(LaunchPhase::Config) {
             toast(
                 app,
                 ToastKind::Info,
@@ -410,229 +510,97 @@ pub(crate) fn start_game(
     let Some(idx) = focused_game_index(app, view) else {
         return;
     };
-    if !crate::platform::HAS_ARCADE {
-        let c = cfg.borrow();
-        if let Some(g) = c.library.games.get(idx) {
-            if g.is_spice() || g.segatools {
-                toast(
-                    app,
-                    ToastKind::Error,
-                    "spice2x and segatools games require Windows",
-                );
-                return;
-            }
-        }
-    }
-    let (do_update, folder, include_pre) = {
-        let c = cfg.borrow();
-        match c.library.games.get(idx) {
-            Some(g)
-                if c.settings.update_before_launch
-                    && g.is_spice()
-                    && g.auto_update
-                    && !g.folder.trim().is_empty() =>
-            {
-                (true, g.folder.clone(), c.settings.include_pre_releases)
-            }
-            _ => (false, String::new(), false),
-        }
+    // A manual launch (including config or an update handoff) supersedes
+    // any delayed crash retry, even when the new game exits before it fires.
+    *st.relaunch
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Default::default();
+    let Some(request) = preparation::request(app, st, idx, config_mode) else {
+        return;
     };
-
+    let (do_update, include_pre) = {
+        let c = cfg.borrow();
+        (
+            c.settings.update_before_launch && request.game.is_spice() && request.game.auto_update,
+            c.settings.include_pre_releases,
+        )
+    };
     if !do_update {
-        do_launch(app, app_weak, st, config_mode, idx);
+        preparation::begin(app, app_weak, st, request);
         return;
     }
 
-    app.global::<Prefs>().set_spice_updating(true);
-    app.global::<Prefs>().set_spice_downloading(false);
-    app.global::<Prefs>().set_spice_progress(0.0);
-    toast(app, ToastKind::Info, "Checking for spice2x updates…");
-    let id = cfg.borrow().library.games[idx].id;
-    PENDING_LAUNCH.with(|c| c.set(Some((id, config_mode))));
+    let folder = request.game.folder.clone();
+    PENDING_LAUNCH.with(|c| c.replace(Some(request)));
+    let job = start_spice_update(app, true);
+    let worker = job.clone();
+    let progress = progress_reporter(app_weak.clone(), job.clone());
     let aw = app_weak.clone();
-    std::thread::spawn(move || {
-        let progress = progress_reporter(aw.clone());
-        let warn = updater::update_spice(include_pre, config::append_log, progress)
-            .and_then(|_| updater::sync_spice(std::path::Path::new(&folder)))
-            .err();
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some(a) = aw.upgrade() {
-                if let Some(e) = warn {
-                    toast(&a, ToastKind::Error, format!("Update skipped: {e}"));
-                }
-                a.invoke_launch_now();
+    super::spice_worker::spawn(
+        move || {
+            let update = worker.before_launch(include_pre, std::path::Path::new(&folder), progress);
+            Ok((update, config::cache_version().unwrap_or_default()))
+        },
+        move |result| {
+            let Some(app) = aw.upgrade() else { return };
+            if !finish_spice_update(&app, &job) {
+                return;
             }
-        });
-    });
+            match result {
+                Ok((update, version)) => {
+                    app.global::<Prefs>().set_spice_version(version.into());
+                    if let Err(e) = update {
+                        toast(&app, ToastKind::Error, format!("Update skipped: {e}"));
+                    }
+                    app.invoke_launch_now();
+                }
+                Err(e) => {
+                    PENDING_LAUNCH.with(RefCell::take);
+                    toast(&app, ToastKind::Error, e);
+                }
+            }
+        },
+    );
 }
 
-pub(crate) fn do_launch(
+fn launch_prepared(
     app: &AppWindow,
     app_weak: &slint::Weak<AppWindow>,
     st: &State,
-    config_mode: bool,
-    idx: usize,
+    request: &launch::Request,
+    prepared: launch::Preflight,
 ) {
-    let State {
-        cfg,
-        pid_state,
-        can_stop,
-        asio,
-        ..
-    } = st;
-    if pid_state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .is_some()
-    {
-        return;
-    }
-
-    // Force any pending debounced config writes to disk before handing the machine
-    // to the game — a crashing/misbehaving title (or a mid-session power-cut) must
-    // not lose committed edits. The ASIO settings debounce separately, and a fader
-    // moved just before launch has to be in the handoff written below.
-    config::flush_saves();
-    asio.flush();
-
-    let (game, server, restore_rotation) = {
-        let c = cfg.borrow();
-        let Some(game) = c.library.games.get(idx) else {
-            return;
-        };
-        if config_mode && !game.is_spice() {
-            return;
-        }
-        let server = c.server_of(game.server_id).cloned().unwrap_or_default();
-        if game.is_spice() && server.url.trim().is_empty() {
-            toast(
-                app,
-                ToastKind::Error,
-                "Select a server for this game (Edit → Server)",
-            );
-            return;
-        }
-
-        let restore_rotation: Option<i32> = if config_mode {
-            None
-        } else {
-            game.screen_rotation.and_then(|deg| {
-                let prev = crate::display::current_rotation();
-                crate::display::set_rotation(deg);
-                prev
-            })
-        };
-        if crate::platform::HAS_ASIO && game.is_spice() {
-            super::asio::auto_update_driver_now(app);
-            asio.flush();
-            let _ = asio.poll();
-            launch::write_asio_config(&asio.get(), game);
-        }
-        (game.clone(), server, restore_rotation)
+    let pid_state = &st.pid_state;
+    let game = &request.game;
+    let id = game.id;
+    let config_mode = request.config_mode;
+    let restore_rotation = if config_mode {
+        None
+    } else {
+        game.screen_rotation.and_then(|deg| {
+            let prev = crate::display::current_rotation()?;
+            crate::display::set_rotation(deg);
+            Some(prev)
+        })
     };
 
-    let exit_app = app_weak.clone();
-    let exit_id = game.id.to_string();
-    let exit_pid = pid_state.clone();
-    let exit_can_stop = can_stop.clone();
-    if !config_mode {
-        can_stop.store(true, Ordering::Relaxed);
-        app.set_can_stop(true);
-    }
-    let elevated_launcher = launch::is_elevated();
-    let elev_flag = can_stop.clone();
-    let elev_app = app_weak.clone();
-    let on_elevated = move || {
-        if elevated_launcher {
-            return;
-        }
-        elev_flag.store(false, Ordering::Relaxed);
-        let elev_app = elev_app.clone();
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some(app) = elev_app.upgrade() {
-                app.set_can_stop(false);
-            }
-        });
-    };
-
-    // Touch goes to the main screen before the game process exists, so its
-    // first frame already gets it; session::end sends it back. Not for
-    // spice2x's config window, which is no session.
+    // Touch goes to the main screen before the game process exists.
     if !config_mode {
         crate::touchroute::game_starting(game.touch_main);
     }
-
-    let started = std::time::Instant::now();
-    let cancel_watch = Arc::new(AtomicBool::new(false));
-    let result = launch::launch_game(
-        &game,
-        &server,
+    let ticket = Uuid::new_v4();
+    let result = launch::launch_notifying(
+        game,
+        &request.server,
         config_mode,
-        cancel_watch.clone(),
-        move |info: launch::ExitInfo| {
-            if let Some(prev) = restore_rotation {
-                crate::display::set_rotation(prev);
-            }
-            exit_can_stop.store(true, Ordering::Relaxed);
-            let played_secs = started.elapsed().as_secs().min(i32::MAX as u64) as i32;
-            let (code, has_code) = match info.code {
-                Some(c) => (c, true),
-                None => (0, false),
-            };
-            let via_image = info.via_image_watch;
-            let exit_app = exit_app.clone();
-            let exit_id = exit_id.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                // Cleared here, not on the watcher thread: a game that exits
-                // instantly could otherwise clear it before do_launch has stored
-                // it, leaving a stale session that blocks every later launch.
-                *exit_pid
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-                // Before the recap, whose chime may be the first sound back.
-                crate::sound::game_ended();
-                if let Some(app) = exit_app.upgrade() {
-                    // Back in front before the recap or a crash relaunch's
-                    // intro shows. Only display rotation is restored earlier,
-                    // above, so the window comes back to the screen it left.
-                    super::session::end(&app);
-                    app.set_can_stop(true);
-                    app.set_running(false);
-                    if !config_mode {
-                        app.invoke_relaunch_crashed(
-                            exit_id.as_str().into(),
-                            code,
-                            has_code,
-                            played_secs,
-                            via_image,
-                        );
-                        app.invoke_record_playtime(exit_id.as_str().into(), played_secs);
-                    }
-                }
-            });
+        &request.libraries,
+        prepared,
+        move || {
+            let _ = slint::invoke_from_event_loop(move || drain_session(ticket));
         },
-        on_elevated,
     );
-    match result {
-        Ok((pid, image)) => {
-            *pid_state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Running {
-                pid,
-                image,
-                cancel_watch,
-            });
-            // The launch sound, then the launcher lets go of the audio device
-            // (the game may want it exclusively) until the exit callback.
-            crate::sound::game_started(!config_mode);
-            if !config_mode {
-                finish_save(Some(app), "stats", cfg.borrow_mut().record_launch(game.id));
-                app.set_running(true);
-                super::session::begin(app, started);
-            } else {
-                toast(app, ToastKind::Success, "Opened spice2x config");
-            }
-        }
+    let launch = match result {
+        Ok(launch) => launch,
         Err(e) => {
             if let Some(prev) = restore_rotation {
                 crate::display::set_rotation(prev);
@@ -641,16 +609,341 @@ pub(crate) fn do_launch(
                 crate::touchroute::game_ended();
             }
             toast(app, ToastKind::Error, e);
+            return;
         }
+    };
+    let phase = if config_mode {
+        LaunchPhase::Config
+    } else if launch.waiting {
+        LaunchPhase::Waiting
+    } else {
+        LaunchPhase::Playing
+    };
+    *pid_state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Running {
+        game_id: id,
+        ticket,
+        phase,
+        stop: launch.stop,
+        can_stop: true,
+        restore_rotation,
+    });
+    crate::sound::game_started(!config_mode);
+    if config_mode {
+        toast(app, ToastKind::Success, "Opened spice2x config");
+    } else {
+        set_can_stop(app, st, true);
+        super::session::begin(app);
+        if launch.waiting {
+            app.set_waiting_label(
+                if game.steam_appid > 0 {
+                    "WAITING FOR STEAM"
+                } else {
+                    "WAITING FOR GAME"
+                }
+                .into(),
+            );
+        }
+        app.global::<Recap>().set_shown(false);
+        app.set_running(true);
+    }
+
+    // One receiver per launch. Draining in order on the UI thread guarantees
+    // even an immediate exit sees its own installed session and recorded start.
+    let app_weak = app_weak.clone();
+    let st = st.clone();
+    let drain: EventDrain = std::rc::Rc::new(move || {
+        let Some(app) = app_weak.upgrade() else {
+            return;
+        };
+        loop {
+            let event = match launch.events.try_recv() {
+                Ok(event) => event,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    launch::LaunchEvent::Exited(Err("Game watcher stopped unexpectedly".into()))
+                }
+            };
+            match event {
+                launch::LaunchEvent::Started(started) if !config_mode => {
+                    if let Some(r) = st
+                        .pid_state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .as_mut()
+                    {
+                        if r.phase == LaunchPhase::Waiting {
+                            r.phase = LaunchPhase::Playing;
+                        }
+                    }
+                    // A pending confirmation to cancel discovery must never
+                    // carry over to Stop once the actual game has started.
+                    app.set_waiting_label(Default::default());
+                    let mut cfg = st.cfg.borrow_mut();
+                    super::session::playing(started);
+                    if index_of(&cfg.library.games, id).is_some() {
+                        let result = cfg.record_launch(id);
+                        drop(cfg);
+                        finish_save(Some(&app), "stats", result);
+                    }
+                }
+                launch::LaunchEvent::Started(_) => {}
+                launch::LaunchEvent::Handoff(played) => super::session::pause(played),
+                launch::LaunchEvent::Resumed(started) => super::session::playing(started),
+                launch::LaunchEvent::CanStop(allowed) => {
+                    let enabled = {
+                        let mut current = st
+                            .pid_state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let Some(r) = current.as_mut() else { return };
+                        r.can_stop = allowed;
+                        allowed && r.phase != LaunchPhase::Stopping
+                    };
+                    set_can_stop(&app, &st, enabled);
+                }
+                launch::LaunchEvent::StopFailed(e) => {
+                    let enabled = {
+                        let mut current = st
+                            .pid_state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let Some(r) = current.as_mut() else { return };
+                        r.phase = LaunchPhase::Playing;
+                        r.can_stop
+                    };
+                    set_can_stop(&app, &st, enabled);
+                    toast(&app, ToastKind::Error, format!("Couldn't stop game: {e}"));
+                }
+                launch::LaunchEvent::Exited(result) => {
+                    finish_session(&app, &st, id, config_mode, result);
+                    return;
+                }
+            }
+        }
+    });
+    EVENTS.with(|slot| slot.replace(Some((ticket, drain))));
+    // Cover notifications delivered during native window setup.
+    drain_session(ticket);
+}
+
+fn drain_session(ticket: Uuid) {
+    let drain = EVENTS.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .filter(|(id, _)| *id == ticket)
+            .map(|(_, f)| f.clone())
+    });
+    if let Some(drain) = drain {
+        drain();
+    }
+}
+
+fn set_can_stop(app: &AppWindow, st: &State, allowed: bool) {
+    st.can_stop.store(allowed, Ordering::Relaxed);
+    app.set_can_stop(allowed);
+}
+
+fn request_stop(running: &mut Running) -> bool {
+    if !running.can_stop {
+        return false;
+    }
+    let command = match running.phase {
+        LaunchPhase::Config | LaunchPhase::Stopping => return false,
+        LaunchPhase::Waiting => launch::Stop::CancelWait,
+        LaunchPhase::Playing => launch::Stop::Terminate,
+    };
+    if running.stop.send(command).is_err() {
+        return false;
+    }
+    running.phase = LaunchPhase::Stopping;
+    true
+}
+
+fn clear_session(st: &State) -> bool {
+    EVENTS.with(|slot| slot.take());
+    let current = st
+        .pid_state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    // Stop can be in the command queue when the handle signals exit.
+    let stopping = current
+        .as_ref()
+        .is_some_and(|r| r.phase == LaunchPhase::Stopping);
+    if let Some(prev) = current.and_then(|r| r.restore_rotation) {
+        crate::display::set_rotation(prev);
+    }
+    stopping
+}
+
+pub(crate) fn shutdown(st: &State) {
+    super::session::shutdown();
+    preparation::cancel();
+    PENDING_LAUNCH.with(RefCell::take);
+    abandon_spice_update();
+    // Drop the command channel to detach the watcher without killing the
+    // game. Restore the original display even if the game outlives the UI.
+    clear_session(st);
+    *st.relaunch
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Default::default();
+}
+
+fn finish_session(
+    app: &AppWindow,
+    st: &State,
+    id: Uuid,
+    config_mode: bool,
+    result: Result<launch::ExitInfo, String>,
+) {
+    let stopping = clear_session(st);
+    crate::sound::game_ended();
+    if !config_mode {
+        super::session::end(app);
+        app.set_waiting_label(Default::default());
+        set_can_stop(app, st, true);
+        app.set_running(false);
+    }
+    match result {
+        Err(e) => {
+            toast(app, ToastKind::Error, e);
+        }
+        Ok(info) if info.cancelled => toast(
+            app,
+            ToastKind::Info,
+            "Tracking cancelled. The game may still start.",
+        ),
+        Ok(info) if !config_mode => {
+            let secs = info.played.as_secs().min(i32::MAX as u64) as i32;
+            let id = id.to_string();
+            if info.stopped || stopping {
+                *st.relaunch
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Default::default();
+                RELAUNCH_SCHEDULED.with(|f| f.set(false));
+                PENDING_EXIT_NOTE.with(|n| n.borrow_mut().clear());
+            } else {
+                app.invoke_relaunch_crashed(
+                    id.as_str().into(),
+                    info.code.unwrap_or_default(),
+                    info.code.is_some(),
+                    secs,
+                    info.via_image_watch,
+                );
+            }
+            app.invoke_record_playtime(id.as_str().into(), secs);
+        }
+        Ok(_) => {}
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{index_of, parse_id, recap_notes, short_duration, should_relaunch, RecapNotes};
-    use crate::config::{GameEntry, GameStats};
+    #[test]
+    fn late_wake_never_drains_a_new_session() {
+        let ticket = uuid::Uuid::new_v4();
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = calls.clone();
+        super::EVENTS.with(|slot| {
+            slot.replace(Some((
+                ticket,
+                std::rc::Rc::new(move || {
+                    seen.set(seen.get() + 1);
+                    super::EVENTS.with(|slot| slot.take());
+                }),
+            )));
+        });
+        super::drain_session(uuid::Uuid::new_v4());
+        assert_eq!(calls.get(), 0);
+        super::drain_session(ticket);
+        super::drain_session(ticket);
+        assert_eq!(calls.get(), 1);
+    }
+    use super::{
+        index_of, parse_id, quick_failure, recap_notes, request_stop, short_duration,
+        should_relaunch, take_retry, RecapNotes,
+    };
+    use crate::config::{Config, GameEntry, GameStats};
+    use crate::gamepad::{Action, Origin};
+    use crate::launch::Stop;
+    use crate::state::{LaunchPhase, Relaunch, Running, SortMode, State};
+    use crate::ui_model::{apply_action, focused_game_index, to_ui_game_no_art};
+    use crate::{AppWindow, Recap, Toast};
+    use slint::ComponentHandle;
+    use std::cell::Cell;
+    use std::rc::Rc;
     use std::time::Duration;
     use uuid::Uuid;
+
+    #[test]
+    fn short_failed_sessions_explain_the_exit_without_a_recap() {
+        let message = quick_failure(Some(-42), 0, false, false).unwrap();
+        assert!(message.contains("-42") && message.contains("Check"));
+        assert!(quick_failure(Some(1), 14, false, true)
+            .unwrap()
+            .contains("Auto-relaunch stopped"));
+        assert!(quick_failure(Some(1), 15, false, false).is_none());
+        assert!(quick_failure(Some(0), 0, false, false).is_none());
+        assert!(quick_failure(None, 0, false, false).is_none());
+        assert!(quick_failure(Some(1), 0, true, false).is_none());
+    }
+
+    #[test]
+    fn pending_stop_is_single_and_wait_cancellation_never_sends_terminate() {
+        let (stop, commands) = std::sync::mpsc::channel();
+        let mut running = Running {
+            game_id: Uuid::new_v4(),
+            ticket: Uuid::new_v4(),
+            phase: LaunchPhase::Waiting,
+            stop,
+            can_stop: true,
+            restore_rotation: Some(90),
+        };
+        assert!(request_stop(&mut running));
+        assert_eq!(commands.try_recv().unwrap(), Stop::CancelWait);
+        assert_eq!(running.phase, LaunchPhase::Stopping);
+        assert_eq!(running.restore_rotation, Some(90));
+        assert!(!request_stop(&mut running));
+        assert!(commands.try_recv().is_err());
+        running.phase = LaunchPhase::Playing;
+        running.can_stop = false;
+        assert!(!request_stop(&mut running));
+        running.can_stop = true;
+        assert!(request_stop(&mut running));
+        assert_eq!(commands.try_recv().unwrap(), Stop::Terminate);
+    }
+
+    #[test]
+    fn config_and_disconnected_watchers_do_not_enter_stopping() {
+        let (stop, commands) = std::sync::mpsc::channel();
+        let mut running = Running {
+            game_id: Uuid::new_v4(),
+            ticket: Uuid::new_v4(),
+            phase: LaunchPhase::Config,
+            stop,
+            can_stop: true,
+            restore_rotation: None,
+        };
+        assert!(!request_stop(&mut running));
+        assert_eq!(running.phase, LaunchPhase::Config);
+        drop(commands);
+        running.phase = LaunchPhase::Playing;
+        assert!(!request_stop(&mut running));
+        assert_eq!(running.phase, LaunchPhase::Playing);
+    }
+
+    #[test]
+    fn stale_retry_cannot_launch_or_consume_a_new_retry_for_the_same_game() {
+        let (old, new) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut retry = Relaunch::default();
+        assert!(!take_retry(&mut retry, old));
+        retry.pending = Some(new);
+        assert!(!take_retry(&mut retry, old));
+        assert!(take_retry(&mut retry, new));
+        assert!(!take_retry(&mut retry, new));
+    }
 
     fn game(id: Uuid) -> GameEntry {
         GameEntry {
@@ -681,6 +974,123 @@ mod tests {
             longest_session: longest,
             ..Default::default()
         }
+    }
+
+    fn recap_app(completed: Uuid) -> (AppWindow, State, Rc<Cell<Option<Uuid>>>) {
+        i_slint_backend_testing::init_no_event_loop();
+        let app = AppWindow::new().unwrap();
+        let mut cfg = Config::default();
+        cfg.library.games = vec![
+            GameEntry {
+                name: "Zulu".into(),
+                generic: true,
+                exe: String::new(),
+                ..game(completed)
+            },
+            GameEntry {
+                name: "Alpha".into(),
+                generic: true,
+                exe: String::new(),
+                favorite: true,
+                ..game(Uuid::new_v4())
+            },
+        ];
+        let rows: Vec<_> = cfg
+            .library
+            .games
+            .iter()
+            .map(|g| to_ui_game_no_art(&cfg, g))
+            .collect();
+        let st = State::with_volume(cfg, marquee_asio_shared::SharedSettings::inert(), None);
+        st.view.games.set_vec(rows);
+        st.view.rebuild();
+        app.set_games(slint::ModelRc::from(st.view.model.clone()));
+        crate::wiring::games::install(&app, &st);
+        super::install(&app, &st);
+
+        // Inspect the normal validated request without ever starting preparation.
+        let launched = Rc::new(Cell::new(None));
+        let seen = launched.clone();
+        let weak = app.as_weak();
+        let state = st.clone();
+        app.on_launch(move || {
+            let app = weak.upgrade().unwrap();
+            let source = focused_game_index(&app, &state.view).unwrap();
+            let request = super::preparation::request(&app, &state, source, false).unwrap();
+            seen.set(Some(request.game.id));
+        });
+        super::show_recap(
+            &app,
+            completed.to_string().into(),
+            "Zulu",
+            &GameStats::default(),
+            &GameStats {
+                last_session: 30,
+                ..Default::default()
+            },
+            vec![],
+            "",
+        );
+        (app, st, launched)
+    }
+
+    #[test]
+    fn controller_replay_reveals_the_completed_game_in_the_current_sort() {
+        let completed = Uuid::new_v4();
+        let (app, st, launched) = recap_app(completed);
+        st.view.sort_mode.set(SortMode::Recent);
+        app.invoke_filter_chip("fav".into());
+        app.set_search_text("Alpha".into());
+        app.invoke_search_changed();
+        assert_eq!(focused_game_index(&app, &st.view), Some(1));
+        let pad = Origin {
+            pad: Some("test".into()),
+            vertical: true,
+        };
+        apply_action(&app, Action::NavRight, &pad);
+        apply_action(&app, Action::Launch, &pad);
+        assert_eq!(launched.get(), Some(completed));
+        assert_eq!(app.get_focused_index(), 1);
+        assert!(!app.get_filter_active());
+        assert!(app.get_search_text().is_empty());
+        assert!(!app.global::<Recap>().get_shown());
+    }
+
+    #[test]
+    fn replay_restores_focus_and_keeps_a_matching_search() {
+        let completed = Uuid::new_v4();
+        let (app, _st, launched) = recap_app(completed);
+        app.set_search_text("L".into()); // Both games match.
+        app.invoke_search_changed();
+        app.set_focused_index(1);
+        app.global::<Recap>().invoke_play_again();
+        assert_eq!(launched.get(), Some(completed));
+        assert_eq!(app.get_search_text(), "L");
+    }
+
+    #[test]
+    fn replay_accounts_for_a_marquee_query_before_search_changed_runs() {
+        let completed = Uuid::new_v4();
+        let (app, st, launched) = recap_app(completed);
+        app.set_search_text("Alpha".into());
+        app.global::<Recap>().invoke_play_again();
+        app.invoke_search_changed();
+        assert_eq!(launched.get(), Some(completed));
+        assert_eq!(focused_game_index(&app, &st.view), Some(0));
+    }
+
+    #[test]
+    fn replay_never_launches_a_same_name_replacement_at_the_old_index() {
+        let completed = Uuid::new_v4();
+        let (app, st, launched) = recap_app(completed);
+        st.cfg.borrow_mut().library.games[0].id = Uuid::new_v4();
+        app.global::<Recap>().invoke_play_again();
+        assert_eq!(launched.get(), None);
+        assert!(!app.global::<Recap>().get_shown());
+        assert!(app
+            .global::<Toast>()
+            .get_msg()
+            .contains("no longer in the library"));
     }
 
     #[test]
@@ -732,45 +1142,40 @@ mod tests {
     #[test]
     fn crash_relaunches_with_backoff() {
         assert_eq!(
-            should_relaunch(true, false, Some(1), 10, false, 0),
+            should_relaunch(true, Some(1), 10, false, 0),
             Some(Duration::from_secs(2))
         );
         assert_eq!(
-            should_relaunch(true, false, Some(1), 10, false, 1),
+            should_relaunch(true, Some(1), 10, false, 1),
             Some(Duration::from_secs(4))
         );
     }
 
     #[test]
     fn clean_exit_does_not_relaunch() {
-        assert_eq!(should_relaunch(true, false, Some(0), 10, false, 0), None);
+        assert_eq!(should_relaunch(true, Some(0), 10, false, 0), None);
     }
 
     #[test]
     fn three_strike_gives_up() {
-        assert_eq!(should_relaunch(true, false, Some(1), 10, false, 3), None);
-    }
-
-    #[test]
-    fn stop_button_suppresses() {
-        assert_eq!(should_relaunch(true, true, Some(1), 10, false, 0), None);
+        assert_eq!(should_relaunch(true, Some(1), 10, false, 3), None);
     }
 
     #[test]
     fn disabled_never_relaunches() {
-        assert_eq!(should_relaunch(false, false, Some(1), 10, false, 0), None);
+        assert_eq!(should_relaunch(false, Some(1), 10, false, 0), None);
     }
 
     #[test]
     fn image_watch_exit_never_relaunches() {
-        assert_eq!(should_relaunch(true, false, None, 10, true, 0), None);
+        assert_eq!(should_relaunch(true, None, 10, true, 0), None);
     }
 
     #[test]
     fn long_session_resets_attempt_count() {
         // 3 prior attempts but a long session → treated as fresh, relaunches
         assert_eq!(
-            should_relaunch(true, false, Some(1), 400, false, 3),
+            should_relaunch(true, Some(1), 400, false, 3),
             Some(Duration::from_secs(2))
         );
     }

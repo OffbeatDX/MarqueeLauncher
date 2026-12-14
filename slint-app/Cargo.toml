@@ -11,6 +11,7 @@ description = "Controller-driven game launcher for desktop and arcade cabinets."
 build = "build.rs"
 
 [dependencies]
+marquee-build-version = { path = "../build-version" }
 marquee-core = { path = "../marquee-core" }
 slint = { version = "1", default-features = false, features = [
     "compat-1-2",

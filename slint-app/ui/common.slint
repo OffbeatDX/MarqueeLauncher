@@ -44,7 +44,7 @@ export component AccentHeader inherits VerticalLayout {
         Rectangle { }
         if show-close : VerticalLayout {
             alignment: center;
-            IconButton { icon: Icons.close; clicked => { root.close(); } }
+            IconButton { icon: Icons.close; tip: "Close"; clicked => { root.close(); } }
         }
     }
     Rectangle { height: 1px; background: Theme.border; }

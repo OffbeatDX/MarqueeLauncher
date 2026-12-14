@@ -74,6 +74,85 @@ export component TouchTile inherits Rectangle {
     }
 }
 
+// The marquee while a launch is being prepared: the grid is held behind it and
+// the launch can still be called off. Like MarqueeLive it dims and blocks what
+// is under it, and the controls declared after it in MarqueeWindow stay on top.
+component MarqueePreparing inherits Rectangle {
+    in property <string> game-name;
+    // Where the card is centred: the marquee less the fader rail and the
+    // bottom control band.
+    in property <length> area-x;
+    in property <length> area-w;
+    in property <length> area-h;
+    callback cancel();
+
+    // Flipped a frame after creation so the card fades in.
+    property <bool> up: false;
+    Timer {
+        interval: 16ms;
+        running: !root.up;
+        triggered => { root.up = true; }
+    }
+
+    Rectangle { background: Theme.bg.with-alpha(0.88); }
+    TouchArea {
+        scroll-event(ev) => { return accept; }
+    }
+
+    Rectangle {
+        x: root.area-x;
+        y: 0px;
+        width: root.area-w;
+        height: root.area-h;
+        opacity: root.up ? 1.0 : 0.0;
+        animate opacity { duration: Theme.dur-fast; }
+        VerticalLayout {
+            alignment: center;
+            spacing: 8px;
+            Text {
+                text: "PREPARING LAUNCH";
+                color: Theme.accent-a;
+                font-size: 15px;
+                font-weight: 700;
+                letter-spacing: 3px;
+                horizontal-alignment: center;
+            }
+            Text {
+                text: root.game-name;
+                color: Theme.text1;
+                font-size: 44px;
+                font-weight: 900;
+                horizontal-alignment: center;
+                overflow: elide;
+            }
+            Rectangle { height: 8px; }
+            HorizontalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 360px;
+                    height: 92px;
+                    border-radius: Theme.radius-lg;
+                    background: ca.pressed ? Theme.surface2 : Theme.surface;
+                    border-width: 1px;
+                    border-color: Theme.border;
+                    animate background { duration: Theme.dur-fast; easing: ease-out; }
+                    Text {
+                        text: "Cancel launch";
+                        color: Theme.text1;
+                        font-size: 26px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    ca := TouchArea {
+                        clicked => { root.cancel(); }
+                    }
+                }
+            }
+        }
+    }
+}
+
 export component MarqueeWindow inherits Window {
     title: "Marquee Launcher — Quick Launch";
     default-font-family: Theme.font-ui;
@@ -81,8 +160,27 @@ export component MarqueeWindow inherits Window {
     background: Theme.bg;
     in property <[Game]> games;
     in property <bool> warming: false;
+    // The launch as the launcher reports it, written only by
+    // wiring/second_screen.rs (`sync`). `running` wins if both are set: a game
+    // that exists is the thing to show, and to stop.
     in property <bool> running;
+    // A launch is being prepared: no game yet, and it can still be called off.
+    in property <bool> preparing;
+    // Goes up with every launch. A control armed for one launch confirms
+    // nothing about the next, even one of the same game.
+    in property <int> session-serial;
+    changed session-serial => { root.stop-armed = false; }
+    // Why tiles can't launch just now when the reason is on the main screen (a
+    // panel or dialog there, or the launcher closing). Empty when they can.
+    in property <string> hold-note;
+    callback cancel-launch();
+    // `running` or `preparing` was flipped, by whoever drives this window:
+    // Rust derives the card to go with it from the launcher itself.
+    callback resync();
+    changed preparing => { root.resync(); }
     in property <bool> can-stop: true;
+    in property <string> waiting-label;
+    changed waiting-label => { root.stop-armed = false; }
     in property <string> clock-text;
     // Launcher search: the query is owned by Rust (it drives the shared View);
     // the marquee only displays it and toggles the mode. On-screen keyboard keys
@@ -188,6 +286,15 @@ export component MarqueeWindow inherits Window {
     // doesn't leave a large empty band below. Zero once the grid has to scroll.
     property <length> content-h: root.rows > 0 ? root.rows * root.th + (root.rows - 1) * root.gap : 0px;
     property <length> grid-top: max(0px, (flick.height - root.content-h) / 2);
+    // Keep a row of overscan on each side, matching grid-tile-live.
+    callback cover-range(int, int);
+    in property <bool> covers-enabled: false;
+    property <int> cover-first: !root.covers-enabled ? 0 :
+        max(0, Math.floor((-flick.scroll-y - root.grid-top) / (root.th + root.gap)) - 1) * root.cols;
+    property <int> cover-end: !root.covers-enabled ? 0 : min(root.games.length,
+        max(0, Math.floor((flick.height - flick.scroll-y - root.grid-top) / (root.th + root.gap)) + 2) * root.cols);
+    changed cover-first => { root.cover-range(root.cover-first, root.cover-end); }
+    changed cover-end => { root.cover-range(root.cover-first, root.cover-end); }
 
     pure function grid-tile-live(i: int, scroll-y: length, view-h: length) -> bool {
         let row = Math.floor(i / root.cols);
@@ -201,16 +308,17 @@ export component MarqueeWindow inherits Window {
             && y >= flick.y && y < flick.y + flick.height;
     }
     // The touchbridge asks this before starting a pinch: only zoom the grid when
-    // it is the surface in focus — nothing open on top of it, no game running,
+    // it is the surface in focus — nothing open on top of it, no launch in hand,
     // and both contacts inside the grid rect. Otherwise the two fingers belong to
     // the keyboard, a keypad, or the faders. Coordinates are window-logical, the
     // same space the bridge dispatches in.
     public pure function pinch-allowed(ax: length, ay: length, bx: length, by: length) -> bool {
-        !root.running && !rpad.open && !lpad.open && !kbd.open
+        !root.running && !root.preparing && !rpad.open && !lpad.open && !kbd.open
             && root.in-grid(ax, ay) && root.in-grid(bx, by);
     }
 
     in property <Game> now-game;
+    in property <string> now-game-id;
     in-out property <int> elapsed;
     callback stop();
     in-out property <bool> stop-armed: false;
@@ -227,8 +335,12 @@ export component MarqueeWindow inherits Window {
     changed running => {
         root.stop-armed = false;
         if (root.running) { root.elapsed = 0; }
+        root.resync();
     }
+    // The live strip and the preparing card share the width left of the rail.
+    property <length> live-w: (root.show-volume ? root.rail-x - 24px : root.width - root.margin) - root.margin;
     public function request-stop() {
+        if (!root.can-stop) { return; }
         if (root.stop-armed) {
             root.stop-armed = false;
             root.stop();
@@ -251,6 +363,7 @@ export component MarqueeWindow inherits Window {
             Text {
                 text: root.search-open || root.search-text != ""
                     ? (root.search-text == "" ? "Type to filter games" : "“\{root.search-text}”")
+                    : root.hold-note != "" ? root.hold-note
                     : (root.games.length == 1 ? "1 game — tap to launch" : "\{root.games.length} games — tap to launch");
                 color: root.search-text != "" ? Theme.accent-ink : Theme.text2;
                 font-size: Theme.font-body;
@@ -266,6 +379,11 @@ export component MarqueeWindow inherits Window {
         content-width: self.width;
         content-height: max(self.height, root.rows * root.th + (root.rows - 1) * root.gap + root.gap);
         property <length> scroll-y: self.content-y;
+        function clamp-grid() {
+            self.content-y = Math.clamp(self.content-y, min(0px, self.height - self.content-height), 0px);
+        }
+        changed content-height => { self.clamp-grid(); }
+        changed height => { self.clamp-grid(); }
 
         for game[i] in root.games : TouchTile {
             visible: root.grid-tile-live(i, parent.scroll-y, parent.height);
@@ -304,6 +422,18 @@ export component MarqueeWindow inherits Window {
         }
     }
 
+    // The grid dims while a tap can't launch (hold-note says why). Only a
+    // veil: it takes no input, so the grid still scrolls and a tap is still
+    // answered, by Rust, from the launcher's state at that moment.
+    Rectangle {
+        x: flick.x;
+        y: flick.y;
+        width: flick.width;
+        height: flick.height;
+        background: Theme.bg.with-alpha(root.hold-note != "" ? 0.55 : 0.0);
+        animate background { duration: Theme.dur-fast; }
+    }
+
     if flick.content-height > flick.height + 1px : ScrollBar {
         // Pinned to the grid's right edge, not the window's — the fader rail
         // lives to the right of the flick when it is shown.
@@ -328,12 +458,26 @@ export component MarqueeWindow inherits Window {
         game: root.now-game;
         elapsed: root.elapsed;
         can-stop: root.can-stop;
+        waiting-label: root.waiting-label;
         stop-armed: root.stop-armed;
         strip-x: root.margin;
         strip-y: root.margin + root.head-h;
-        strip-w: (root.show-volume ? root.rail-x - 24px : root.width - root.margin) - root.margin;
+        strip-w: root.live-w;
         strip-h: min(root.height * 0.38, self.strip-w * 9 / 16);
         request-stop => { root.request-stop(); }
+    }
+
+    // A launch being prepared holds the grid the same way, with the way out.
+    // Cancel is its own callback, never `stop`: by the time a tap lands the
+    // game may have started, and Rust then refuses it rather than end the game.
+    if root.preparing && !root.running : MarqueePreparing {
+        width: 100%;
+        height: 100%;
+        game-name: root.now-game.name;
+        area-x: root.margin;
+        area-w: root.live-w;
+        area-h: root.height - root.bottom-reserve;
+        cancel => { root.cancel-launch(); }
     }
 
     // Declared after the now-playing overlay so it renders on top and stays
@@ -421,14 +565,14 @@ export component MarqueeWindow inherits Window {
     }
 
     // Search toggle + clock, right-anchored. Declared last so the clock stays
-    // lit above the now-playing overlay; the search toggle is hidden while a game
-    // runs (there is nothing to search then).
+    // lit above the now-playing overlay; the search toggle is hidden while a
+    // launch is in hand (there is nothing to search then).
     HorizontalLayout {
         x: root.width - self.preferred-width - root.margin;
         y: root.margin;
         height: 44px;
         spacing: 10px;
-        if !root.running : Rectangle {
+        if !root.running && !root.preparing : Rectangle {
             width: 44px;
             height: 44px;
             border-radius: Theme.radius-md;

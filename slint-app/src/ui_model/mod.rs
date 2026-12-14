@@ -36,6 +36,7 @@ pub(crate) fn overlay_open(app: &AppWindow) -> bool {
 
 pub(crate) fn attract_blocked(app: &AppWindow) -> bool {
     app.get_running()
+        || app.get_preparing()
         || app.global::<Prefs>().get_spice_updating()
         || overlay_open(app)
         || app.global::<Recap>().get_shown()
@@ -46,7 +47,34 @@ pub(crate) fn attract_blocked(app: &AppWindow) -> bool {
 /// Run one keyboard or controller action. `origin` says where it came from:
 /// whether it has ↑/↓ bound decides what ←/→ do in panels.
 pub(crate) fn apply_action(app: &AppWindow, action: gamepad::Action, origin: &gamepad::Origin) {
-    if app.get_running() || app.global::<Prefs>().get_spice_updating() {
+    if app.get_preparing() {
+        if matches!(action, gamepad::Action::Back | gamepad::Action::Launch) {
+            app.invoke_stop();
+        }
+        return;
+    }
+    if matches!(action, gamepad::Action::Back)
+        && !app.get_pin_open()
+        && !app.get_waiting_label().is_empty()
+    {
+        app.invoke_stop();
+        return;
+    }
+    if app.get_running() && !app.get_pin_open() {
+        return;
+    }
+    let spice = app.global::<Prefs>();
+    if spice.get_spice_updating() {
+        use gamepad::Action::*;
+        if !spice.get_spice_installing() {
+            match action {
+                Back => spice.invoke_cancel_spice(false),
+                NavLeft | NavUp => spice.set_spice_launch_focus(false),
+                NavRight | NavDown => spice.set_spice_launch_focus(spice.get_spice_prelaunch()),
+                Launch => spice.invoke_cancel_spice(spice.get_spice_launch_focus()),
+                _ => {}
+            }
+        }
         return;
     }
     // The press that ends attract mode only brings the library back.
@@ -54,6 +82,55 @@ pub(crate) fn apply_action(app: &AppWindow, action: gamepad::Action, origin: &ga
         return;
     }
     use gamepad::Action::*;
+    // A native popup may have its own window, so dispatch directly to its
+    // shared selection instead of sending synthetic keys to the parent.
+    let nav = app.global::<crate::Nav>();
+    let count = nav.get_popup_count();
+    if count > 0 {
+        if nav.get_popup_result() == 0 {
+            let delta = match action {
+                NavLeft | NavUp => -1,
+                NavRight | NavDown => 1,
+                PageLeft => -5,
+                PageRight => 5,
+                Launch => return nav.set_popup_result(1),
+                Back => return nav.set_popup_result(-1),
+                _ => return,
+            };
+            nav.set_popup_index((nav.get_popup_index() + delta).clamp(0, count - 1));
+        }
+        return;
+    }
+    // The legacy migration dialog sits above everything else: ←/→ (or ↑/↓)
+    // pick "Not now" or "Import", Launch activates the focused button, Back
+    // dismisses. Nothing reaches the library or panels behind it.
+    if app.get_migration_offer() {
+        match action {
+            Back => app.invoke_dismiss_migration(),
+            NavLeft | NavUp | NavRight | NavDown => {
+                let dir = if matches!(action, NavLeft | NavUp) {
+                    -1
+                } else {
+                    1
+                };
+                let cur = app.get_migration_focus();
+                let next = migration_focus_step(cur, dir);
+                if next != cur {
+                    app.set_migration_focus(next);
+                    crate::sound::tick();
+                }
+            }
+            Launch => {
+                if app.get_migration_focus() == 1 {
+                    app.invoke_migrate_legacy();
+                } else {
+                    app.invoke_dismiss_migration();
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
     // Quick-bind is capturing from its pad and drives itself. Another,
     // already bound pad (or the keyboard) can only back out of it; nothing
     // reaches the screens behind.
@@ -88,16 +165,38 @@ pub(crate) fn apply_action(app: &AppWindow, action: gamepad::Action, origin: &ga
     if panel_nav::controls_capture_takes(app, matches!(action, Back)) {
         return;
     }
-    // The session recap closes on the first press, which does nothing else,
-    // except Launch, which also plays the game again.
+    // Recap owns input. A stray accept closes it without launching a game.
     let recap = app.global::<Recap>();
-    if recap.get_shown() && !overlay_open(app) {
-        recap.set_shown(false);
-        if !matches!(action, Launch) {
-            return;
+    if app.get_recap_visible() {
+        match action {
+            NavLeft | NavUp | PageLeft => recap.invoke_choose(false),
+            NavRight | NavDown | PageRight => recap.invoke_choose(true),
+            Launch if recap.get_play_focused() => recap.invoke_play_again(),
+            Back | Launch => recap.set_shown(false),
+            _ => {}
         }
+        return;
     }
     let overlay = overlay_open(app);
+    let slots = app.get_filter_slots();
+    let focus = app.get_filter_focus();
+    if slots > 0 {
+        let edge = app.get_focused_index() == 0;
+        if let Some(next) = filter_step(action, focus, slots, edge, origin.vertical) {
+            if next != focus {
+                app.set_filter_focus(next);
+                crate::sound::tick();
+            }
+            return;
+        }
+        if focus >= 0 {
+            match action {
+                Launch => return app.invoke_activate_filter(),
+                Settings | Controls | Stats | Search | Fullscreen => {}
+                _ => return,
+            }
+        }
+    }
     let wizard = app.get_show_wizard() && !overlay;
     let welcome = app.get_welcome();
     let search_active = !app.get_search_text().is_empty();
@@ -160,6 +259,8 @@ pub(crate) fn apply_action(app: &AppWindow, action: gamepad::Action, origin: &ga
             if panel_nav::back_release(app) {
                 // Let go of a grabbed volume slider, or drop a select's
                 // pending value; Settings stays open.
+            } else if app.get_migration_offer() {
+                app.invoke_dismiss_migration();
             } else if app.get_pin_open() {
                 app.set_pin_open(false);
             } else if app.get_scan_open() {
@@ -178,6 +279,9 @@ pub(crate) fn apply_action(app: &AppWindow, action: gamepad::Action, origin: &ga
                 app.set_settings_open(false);
             } else if app.get_show_wizard() {
                 app.invoke_wizard_back();
+            } else if app.get_search_focused() {
+                app.set_search_text(Default::default());
+                app.invoke_unfocus_search();
             } else if selection.get_count() > 0 {
                 selection.invoke_clear();
             } else if search_active || app.get_filter_active() {
@@ -226,10 +330,43 @@ pub(crate) fn apply_action(app: &AppWindow, action: gamepad::Action, origin: &ga
             .global::<Kiosk>()
             .invoke_guarded(GuardedAction::Fullscreen),
         Search => {
-            if !overlay {
+            if !overlay && !wizard {
                 app.invoke_focus_search();
             }
         }
+    }
+}
+
+/// -1 is the carousel. A controller without vertical binds reaches Sort by
+/// stepping left from the first game, and returns by stepping right past it.
+fn filter_step(
+    action: gamepad::Action,
+    focus: i32,
+    slots: i32,
+    edge: bool,
+    vertical: bool,
+) -> Option<i32> {
+    use gamepad::Action::*;
+    if slots <= 0 {
+        return None;
+    }
+    let last = slots - 1;
+    if focus < 0 {
+        return match action {
+            NavUp => Some(0),
+            NavLeft if edge && !vertical => Some(last),
+            _ => None,
+        };
+    }
+    match action {
+        NavDown | Back => Some(-1),
+        NavUp => Some(focus),
+        PageLeft => Some(0),
+        PageRight => Some(last),
+        NavLeft => Some((focus - 1).max(0)),
+        NavRight if !vertical && focus >= last => Some(-1),
+        NavRight => Some((focus + 1).min(last)),
+        _ => None,
     }
 }
 
@@ -269,6 +406,17 @@ fn step_hub(app: &AppWindow, delta: i32) -> bool {
     true
 }
 
+/// Move focus between the two migration dialog buttons (0 = Not now, 1 = Import).
+pub(crate) fn migration_focus_step(cur: i32, delta: i32) -> i32 {
+    if delta < 0 {
+        0
+    } else if delta > 0 {
+        1
+    } else {
+        cur.clamp(0, 1)
+    }
+}
+
 /// Where controller focus is inside the open panel or dialog. A step that
 /// changes it ticks, like a step along the library rail; one that runs into
 /// the end of a list stays quiet.
@@ -282,7 +430,12 @@ fn panel_focus(app: &AppWindow) -> impl PartialEq {
             nav.get_game_editor(),
             nav.get_server_editor(),
         ),
-        (nav.get_scan(), nav.get_steam(), nav.get_pin()),
+        (
+            nav.get_scan(),
+            nav.get_steam(),
+            nav.get_pin(),
+            app.get_migration_focus(),
+        ),
         (
             nav.get_controls(),
             nav.get_controls_pad(),
@@ -301,7 +454,7 @@ fn panel_step_with_tick(app: &AppWindow, step: impl FnOnce()) {
 }
 
 /// ↑/↓: between controls in a panel or dialog, and through the wizard and
-/// the welcome hub. The carousel is a single row, so it ignores them.
+/// the welcome hub. Library filter navigation is handled in apply_action.
 fn step_vertical(app: &AppWindow, delta: i32) {
     if step_hub(app, delta) {
         return;
@@ -423,6 +576,7 @@ pub(crate) fn apply_config(
         crate::autostart::LAUNCHER_VALUE,
     ));
     prefs.set_relaunch_crash(s.relaunch_on_crash);
+    prefs.set_launcher_updates(s.launcher_updates);
 
     let kiosk = app.global::<Kiosk>();
     kiosk.set_has_pin(!s.kiosk_pin.is_empty());
@@ -442,7 +596,8 @@ pub(crate) fn apply_config(
     apply_platform(app);
     app.global::<Controls>()
         .set_elevated(crate::launch::is_elevated());
-    set_force_stop_display(app, &s.force_stop_hotkey);
+    // The hotkey row reflects registration. Refreshing library data here
+    // must not turn a rejected startup binding back into a working one.
 
     refresh_kb_models_only(app, cfg);
     refresh_pad_models_only(app, cfg);
@@ -452,79 +607,8 @@ pub(crate) fn apply_config(
     crate::wiring::sounds::apply(app, s);
 }
 
-/// Project the Marquee ASIO settings + registration state into the settings
-/// panel. Re-enumerates audio endpoints each call (startup, reload, after
-/// audio-setting changes, and when the tray app changes something) — cheap, and
-/// keeps the pickers current.
-pub(crate) fn apply_audio(app: &AppWindow, asio: &marquee_asio_shared::AsioSettings) {
-    let audio = app.global::<Audio>();
-    let devs = crate::audiodev::snapshot();
-    // The loopback renders to a virtual input (render endpoint), so it lists the
-    // same render devices — the user picks CABLE Input / Voicemeeter Input.
-    audio.set_mirror_options(string_model(crate::audiodev::mirror_options(&devs)));
-    audio.set_mirror_index(if asio.mirror_enabled {
-        crate::audiodev::index_of(&devs, &asio.mirror_device_id)
-    } else {
-        0
-    });
-
-    // The downstream ASIO driver the game's audio is passed through to.
-    let drivers = crate::asio_reg::list_downstream_drivers();
-    audio.set_driver_index(
-        drivers
-            .iter()
-            .position(|d| *d == asio.output_asio_driver)
-            .map_or(-1, |p| p as i32),
-    );
-    audio.set_driver_options(string_model(drivers));
-
-    let buffers = marquee_asio_shared::BUFFER_CHOICES;
-    audio.set_buffer_options(string_model(buffers.iter().map(|&frames| {
-        if frames == 0 {
-            "Auto".to_string()
-        } else {
-            frames.to_string()
-        }
-    })));
-    audio.set_buffer_index(
-        buffers
-            .iter()
-            .position(|&f| f == asio.buffer_frames)
-            .unwrap_or(0) as i32,
-    );
-
-    let cap = marquee_asio_shared::volume::MAX_PERCENT;
-    audio.set_output_volume(asio.output_volume.min(cap) as i32);
-    audio.set_loopback_volume(asio.loopback_volume.min(cap) as i32);
-
-    refresh_asio_reg_status(app);
-}
-
-/// Registration status + last-session line only — needs no `Config`, so the
-/// post-register worker thread can request it from the event loop directly.
-pub(crate) fn refresh_asio_reg_status(app: &AppWindow) {
-    use crate::asio_reg::RegStatus;
-    let audio = app.global::<Audio>();
-    let status = crate::asio_reg::status();
-    audio.set_available(status != RegStatus::Unavailable);
-    audio.set_reg_status(status.label_with_owner().into());
-    audio.set_reg_action(
-        match &status {
-            RegStatus::NotRegistered => "Install",
-            RegStatus::Stale(_) => "Update",
-            _ => "",
-        }
-        .into(),
-    );
-    audio.set_registered(status.is_registered());
-
-    let last = std::fs::read_to_string(marquee_asio_shared::status_path())
-        .ok()
-        .and_then(|s| serde_json::from_str::<marquee_asio_shared::AsioStatus>(&s).ok())
-        .and_then(|s| s.summary())
-        .unwrap_or_default();
-    audio.set_last_session(last.into());
-}
+pub(crate) mod audio;
+use audio::apply_audio;
 
 /// What this build can do, and the copy that differs by OS (`Platform` in
 /// stores.slint, whose defaults are the Windows values).
@@ -628,13 +712,84 @@ pub(crate) fn rebuild_chips(app: &AppWindow, view: &View, cfg: &Config) {
     app.set_filter_active(view.is_filtered());
 }
 
-pub(crate) fn progress_reporter(app: slint::Weak<AppWindow>) -> impl Fn(f64) + Send + 'static {
-    move |p: f64| {
+type SpiceJob = std::sync::Arc<crate::updater::SpiceUpdate>;
+
+thread_local! {
+    static ACTIVE_SPICE: std::cell::RefCell<Option<SpiceJob>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn start_spice_update(app: &AppWindow, prelaunch: bool) -> SpiceJob {
+    let job = SpiceJob::default();
+    ACTIVE_SPICE.with(|active| active.replace(Some(job.clone())));
+    let prefs = app.global::<Prefs>();
+    prefs.set_spice_prelaunch(prelaunch);
+    prefs.set_spice_launch_focus(false);
+    prefs.set_spice_installing(false);
+    prefs.set_spice_downloading(false);
+    prefs.set_spice_progress(0.0);
+    prefs.set_spice_updating(true);
+    job
+}
+
+fn current_spice_job(job: &SpiceJob) -> bool {
+    ACTIVE_SPICE.with(|active| {
+        active
+            .borrow()
+            .as_ref()
+            .is_some_and(|j| SpiceJob::ptr_eq(j, job))
+    })
+}
+
+pub(crate) fn finish_spice_update(app: &AppWindow, job: &SpiceJob) -> bool {
+    if !current_spice_job(job) {
+        return false;
+    }
+    ACTIVE_SPICE.with(|active| active.take());
+    let prefs = app.global::<Prefs>();
+    prefs.set_spice_updating(false);
+    prefs.set_spice_downloading(false);
+    prefs.set_spice_progress(0.0);
+    true
+}
+
+pub(crate) fn abandon_spice_update() {
+    if let Some(job) = ACTIVE_SPICE.with(|active| active.take()) {
+        job.cancel();
+    }
+}
+
+pub(crate) fn cancel_spice_update(app: &AppWindow) -> bool {
+    let job = ACTIVE_SPICE.with(|active| active.borrow().clone());
+    job.is_some_and(|job| job.cancel() && finish_spice_update(app, &job))
+}
+
+pub(crate) fn progress_reporter(
+    app: slint::Weak<AppWindow>,
+    job: SpiceJob,
+) -> impl Fn(crate::updater::SpiceProgress) + Send + 'static {
+    use crate::updater::SpiceProgress;
+    let last = std::cell::Cell::new(None);
+    move |event| {
+        if let SpiceProgress::Downloading(p) = event {
+            let percent = Some(p as u32);
+            if last.replace(percent) == percent {
+                return;
+            }
+        }
         let app = app.clone();
+        let job = job.clone();
         let _ = slint::invoke_from_event_loop(move || {
-            if let Some(a) = app.upgrade() {
-                a.global::<Prefs>().set_spice_downloading(true);
-                a.global::<Prefs>().set_spice_progress(p as f32);
+            if !current_spice_job(&job) {
+                return;
+            }
+            let Some(app) = app.upgrade() else { return };
+            let prefs = app.global::<Prefs>();
+            match event {
+                SpiceProgress::Downloading(p) => {
+                    prefs.set_spice_downloading(true);
+                    prefs.set_spice_progress(p as f32);
+                }
+                SpiceProgress::Installing => prefs.set_spice_installing(true),
             }
         });
     }
@@ -654,6 +809,10 @@ const TOAST_GAP: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Show a toast in the bottom-right corner, or queue it behind the one
 /// showing. A repeat of the one showing or already waiting is dropped.
+pub(crate) fn toast_idle(app: &AppWindow) -> bool {
+    !app.global::<Toast>().get_shown() && TOASTS.with(|q| q.borrow().is_empty())
+}
+
 pub(crate) fn toast(app: &AppWindow, kind: ToastKind, msg: impl Into<SharedString>) {
     let msg = msg.into();
     let t = app.global::<Toast>();
@@ -739,6 +898,102 @@ mod tests {
     use super::*;
 
     #[test]
+    fn popup_owns_pad_navigation_accept_and_back() {
+        use gamepad::Action::*;
+        i_slint_backend_testing::init_no_event_loop();
+        let app = AppWindow::new().unwrap();
+        let nav = app.global::<crate::Nav>();
+        let pad = gamepad::Origin {
+            pad: Some("test".into()),
+            vertical: true,
+        };
+        app.set_settings_open(true);
+        nav.set_popup_count(4);
+        apply_action(&app, NavDown, &pad);
+        assert_eq!(nav.get_popup_index(), 1);
+        apply_action(&app, PageRight, &pad);
+        assert_eq!(nav.get_popup_index(), 3);
+        apply_action(&app, NavLeft, &pad);
+        assert_eq!(nav.get_popup_index(), 2);
+        apply_action(&app, Settings, &pad);
+        apply_action(&app, Back, &pad);
+        assert!(app.get_settings_open());
+        assert_eq!(nav.get_popup_result(), -1);
+        nav.set_popup_result(0);
+        apply_action(&app, Launch, &pad);
+        assert_eq!(nav.get_popup_result(), 1);
+    }
+
+    #[test]
+    fn wizard_keeps_tab_and_search_and_back_blurs_library_search() {
+        use slint::platform::{Key, WindowEvent};
+        i_slint_backend_testing::init_no_event_loop();
+        let app = AppWindow::new().unwrap();
+        let pad = gamepad::Origin {
+            pad: Some("test".into()),
+            vertical: true,
+        };
+        app.set_first_run(true);
+        app.set_warming(false);
+        let leaked = Rc::new(std::cell::Cell::new(false));
+        let seen = leaked.clone();
+        app.on_key_combo(move |_, _, _, _| {
+            seen.set(true);
+            false
+        });
+        let press = |text: SharedString| {
+            app.window()
+                .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+            app.window()
+                .dispatch_event(WindowEvent::KeyReleased { text });
+        };
+        press(Key::Backtab.into());
+        assert_eq!(app.get_wizard_focus(), app.get_wizard_slots() - 1);
+        press(Key::Tab.into());
+        assert_eq!(app.get_wizard_focus(), 0);
+        press("/".into());
+        assert!(!leaked.get());
+        apply_action(&app, gamepad::Action::Search, &pad);
+        app.invoke_focus_search();
+        assert!(!app.get_search_focused());
+        app.set_onboarding_done(true);
+        apply_action(&app, gamepad::Action::Search, &pad);
+        assert!(app.get_search_focused());
+        app.set_search_text("test".into());
+        apply_action(&app, gamepad::Action::Back, &pad);
+        assert!(!app.get_search_focused());
+        assert!(app.get_search_text().is_empty());
+    }
+
+    #[test]
+    fn cancelled_spice_worker_cannot_finish_a_new_job() {
+        i_slint_backend_testing::init_no_event_loop();
+        let app = AppWindow::new().unwrap();
+        let prefs = app.global::<Prefs>();
+        let old = start_spice_update(&app, true);
+        let choice = Rc::new(std::cell::Cell::new(None));
+        let result = choice.clone();
+        prefs.on_cancel_spice(move |launch| result.set(Some(launch)));
+        let origin = gamepad::Origin::keyboard(true);
+        apply_action(&app, gamepad::Action::NavRight, &origin);
+        apply_action(&app, gamepad::Action::Launch, &origin);
+        assert_eq!(choice.take(), Some(true));
+        assert!(cancel_spice_update(&app));
+        let manual = start_spice_update(&app, false);
+        assert!(!current_spice_job(&old));
+        assert!(!finish_spice_update(&app, &old));
+        assert!(prefs.get_spice_updating());
+        apply_action(&app, gamepad::Action::NavRight, &origin);
+        apply_action(&app, gamepad::Action::Launch, &origin);
+        assert_eq!(choice.take(), Some(false));
+        prefs.set_spice_installing(true);
+        apply_action(&app, gamepad::Action::Back, &origin);
+        assert_eq!(choice.take(), None);
+        assert!(finish_spice_update(&app, &manual));
+        assert!(!prefs.get_spice_updating());
+    }
+
+    #[test]
     fn toast_time_grows_with_length_and_errors_stay_longer() {
         // Short notes keep the old 2.6 s.
         assert_eq!(toast_ticks(12, ToastKind::Success), 26);
@@ -750,5 +1005,30 @@ mod tests {
         assert_eq!(toast_ticks(12, ToastKind::Error), 50);
         assert!(toast_ticks(150, ToastKind::Error) > toast_ticks(150, ToastKind::Info));
         assert_eq!(toast_ticks(1000, ToastKind::Error), 150);
+    }
+
+    #[test]
+    fn filter_navigation_keeps_sort_reachable_with_or_without_vertical_binds() {
+        use gamepad::Action::*;
+        assert_eq!(filter_step(NavUp, -1, 0, true, true), None);
+        assert_eq!(filter_step(NavUp, -1, 1, false, true), Some(0));
+        assert_eq!(filter_step(PageRight, 0, 40, false, true), Some(39));
+        assert_eq!(filter_step(NavRight, 39, 40, false, true), Some(39));
+        assert_eq!(filter_step(NavDown, 39, 40, false, true), Some(-1));
+        assert_eq!(filter_step(Back, 0, 40, false, true), Some(-1));
+        assert_eq!(filter_step(NavLeft, -1, 3, false, false), None);
+        assert_eq!(filter_step(NavLeft, -1, 3, true, false), Some(2));
+        assert_eq!(filter_step(NavLeft, 2, 3, true, false), Some(1));
+        assert_eq!(filter_step(NavRight, 2, 3, true, false), Some(-1));
+    }
+
+    #[test]
+    fn migration_focus_steps_between_dismiss_and_import() {
+        assert_eq!(migration_focus_step(1, -1), 0);
+        assert_eq!(migration_focus_step(0, -1), 0);
+        assert_eq!(migration_focus_step(0, 1), 1);
+        assert_eq!(migration_focus_step(1, 1), 1);
+        assert_eq!(migration_focus_step(-1, 0), 0);
+        assert_eq!(migration_focus_step(5, 0), 1);
     }
 }

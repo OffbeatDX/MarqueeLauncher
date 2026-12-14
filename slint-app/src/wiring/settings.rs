@@ -2,9 +2,7 @@ use super::persist::persist_settings;
 use crate::config::{self, is_dark_theme, Config, Settings, THEME_DARK, THEME_LIGHT};
 use crate::state::{SortMode, State};
 use crate::ui_model::*;
-use crate::{
-    gamepad, updater, AppWindow, Nav, PrefToggle, Prefs, Servers, Theme, Toast, ToastKind,
-};
+use crate::{gamepad, AppWindow, Nav, PrefToggle, Prefs, Servers, Theme, Toast, ToastKind};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -158,6 +156,7 @@ pub(crate) fn install(app: &AppWindow, st: &State) {
                     app.set_focused_index(pos);
                 }
                 crate::wiring::hero::invalidate_and_refresh(&app);
+                app.set_migration_offer(config::needs_migration());
             }
         });
     }
@@ -242,25 +241,58 @@ pub(crate) fn install(app: &AppWindow, st: &State) {
         let asio = asio.clone();
         let volume = volume.clone();
         app.global::<Prefs>().on_reload(move || {
-            *cfg.borrow_mut() = config::load();
+            let Some(window) = app_weak.upgrade() else {
+                return;
+            };
+            let prefs = window.global::<Prefs>();
+            if window.get_running() || window.get_preparing() || prefs.get_spice_updating() {
+                toast(
+                    &window,
+                    ToastKind::Info,
+                    "Wait for the game or update to finish before reloading.",
+                );
+                return;
+            }
+            if let Err(e) = asio.flush_checked() {
+                toast(&window, ToastKind::Error, format!("Reload cancelled. {e}"));
+                return;
+            }
+            let mut loaded = match config::reload() {
+                Ok(loaded) => loaded,
+                Err(e) => {
+                    log::error!("reload: {e}");
+                    toast(&window, ToastKind::Error, e);
+                    return;
+                }
+            };
+            // Files that couldn't be loaded are shown below, as at startup.
+            let problems = std::mem::take(&mut loaded.load_problems);
+            crate::logging::set_level(&loaded.settings.log_level);
+            let plan = sync_loaded_hotkey(&window, &mut loaded.settings, &cfg.borrow().settings);
+            *cfg.borrow_mut() = loaded;
             // Reload means "re-read everything from disk", so take the ASIO
             // file too rather than waiting for the watch timer to notice, and
             // push the levels it holds to any running driver.
             asio.reload();
             crate::state::publish_volume(&asio, &volume);
-            if let Some(app) = app_weak.upgrade() {
-                view.sort_mode
-                    .set(SortMode::from_str(&cfg.borrow().settings.sort_mode));
-                view.search.borrow_mut().clear();
-                app.set_search_text(Default::default());
-                apply_config(&app, &view, &cfg.borrow(), &asio);
-                crate::ui_model::warm_covers(&app, &view, &cfg);
-                crate::wiring::hero::invalidate_and_refresh(&app);
+            view.sort_mode
+                .set(SortMode::from_str(&cfg.borrow().settings.sort_mode));
+            view.search.borrow_mut().clear();
+            window.set_search_text(Default::default());
+            apply_config(&window, &view, &cfg.borrow(), &asio);
+            reconcile_runtime(&window, plan);
+            crate::ui_model::warm_covers(&window, &view, &cfg);
+            crate::wiring::hero::invalidate_and_refresh(&window);
+            window.set_migration_offer(config::needs_migration());
+            {
                 let mut s = gp_shared
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 s.profiles = gamepad::parse_profiles(&cfg.borrow().settings.bindings.controllers);
                 s.reprime = true;
+            }
+            for problem in problems {
+                toast(&window, ToastKind::Error, problem);
             }
         });
     }
@@ -268,56 +300,203 @@ pub(crate) fn install(app: &AppWindow, st: &State) {
     {
         let app_weak = app.as_weak();
         let cfg = cfg.clone();
+        let session = st.pid_state.clone();
         app.global::<Prefs>().on_update_spice(move || {
-            let Some(app) = app_weak.upgrade() else { return };
+            let Some(app) = app_weak.upgrade() else {
+                return;
+            };
+            if super::launch::preparing()
+                || session
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_some()
+            {
+                toast(
+                    &app,
+                    ToastKind::Info,
+                    "Close the game or configuration window before updating.",
+                );
+                return;
+            }
             if app.global::<Prefs>().get_spice_updating() {
                 return;
             }
-            app.global::<Prefs>().set_spice_updating(true);
-            app.global::<Prefs>().set_spice_downloading(false);
-            app.global::<Prefs>().set_spice_progress(0.0);
+            // The headless harness stays offline: no release check, no sync
+            // into game folders.
+            if crate::ui_model::audio::is_headless(&app) {
+                return;
+            }
+            let job = start_spice_update(&app, false);
             let include_pre = cfg.borrow().settings.include_pre_releases;
             let games = cfg.borrow().library.games.clone();
             let aw = app.as_weak();
-            std::thread::spawn(move || {
-                let progress = progress_reporter(aw.clone());
-                let result = updater::update_spice(include_pre, config::append_log, progress);
-                let (synced, sync_errors) = updater::sync_all_spice(&games);
-                let _ = slint::invoke_from_event_loop(move || {
-                    let Some(app) = aw.upgrade() else { return };
-                    app.global::<Prefs>().set_spice_updating(false);
-                    app.global::<Prefs>().set_spice_downloading(false);
-                    app.global::<Prefs>().set_spice_progress(0.0);
-                    app.global::<Prefs>()
-                        .set_spice_version(config::cache_version().unwrap_or_default().into());
-                    match result {
-                        Ok(changed) => {
-                            let folders = if synced == 1 { "folder" } else { "folders" };
-                            let (kind, msg) = if !sync_errors.is_empty() {
-                                let detail = sync_errors.join("; ");
-                                let msg = if changed {
-                                    format!("spice2x updated · synced {synced} {folders} · errors: {detail}")
-                                } else if synced > 0 {
-                                    format!("spice2x synced to {synced} {folders} · errors: {detail}")
-                                } else {
-                                    format!("spice2x sync failed: {detail}")
-                                };
-                                (ToastKind::Error, msg)
-                            } else if changed {
-                                (ToastKind::Success, format!("spice2x updated · synced {synced} {folders}"))
-                            } else if synced > 0 {
-                                (ToastKind::Success, format!("spice2x synced to {synced} {folders}"))
-                            } else {
-                                (ToastKind::Info, "spice2x is up to date".to_string())
-                            };
-                            toast(&app, kind, msg);
-                        }
-                        Err(e) => toast(&app, ToastKind::Error, format!("Update failed: {e}")),
+            let progress = progress_reporter(aw.clone(), job.clone());
+            let worker = job.clone();
+            // `done` runs on the UI thread however the worker ended, including
+            // a panic or a thread that never started, so the card always
+            // leaves its busy state.
+            super::spice_worker::spawn(
+                move || worker.manual(include_pre, &games, progress),
+                move |result| {
+                    if let Some(app) = aw.upgrade() {
+                        finish_manual_update(&app, &job, result);
                     }
-                });
-            });
+                },
+            );
         });
     }
+}
+
+/// A manual spice2x update ended. `result` is the worker's own, or the error
+/// reported for a worker that panicked or could not be started. A job that was
+/// cancelled or replaced meanwhile has already been finished and says nothing.
+fn finish_manual_update(
+    app: &AppWindow,
+    job: &std::sync::Arc<crate::updater::SpiceUpdate>,
+    result: Result<crate::updater::ManualUpdate, String>,
+) {
+    if !finish_spice_update(app, job) {
+        return;
+    }
+    app.global::<Prefs>()
+        .set_spice_version(config::cache_version().unwrap_or_default().into());
+    let (kind, msg) = manual_update_toast(result);
+    toast(app, kind, msg);
+}
+
+/// The toast for a finished manual update.
+fn manual_update_toast(
+    result: Result<crate::updater::ManualUpdate, String>,
+) -> (ToastKind, String) {
+    let crate::updater::ManualUpdate {
+        changed,
+        synced,
+        errors,
+    } = match result {
+        Ok(update) => update,
+        Err(e) => return (ToastKind::Error, format!("Update failed: {e}")),
+    };
+    let folders = if synced == 1 { "folder" } else { "folders" };
+    if !errors.is_empty() {
+        let detail = errors.join("; ");
+        let msg = if changed {
+            format!("spice2x updated · synced {synced} {folders} · errors: {detail}")
+        } else if synced > 0 {
+            format!("spice2x synced to {synced} {folders} · errors: {detail}")
+        } else {
+            format!("spice2x sync failed: {detail}")
+        };
+        (ToastKind::Error, msg)
+    } else if changed {
+        (
+            ToastKind::Success,
+            format!("spice2x updated · synced {synced} {folders}"),
+        )
+    } else if synced > 0 {
+        (
+            ToastKind::Success,
+            format!("spice2x synced to {synced} {folders}"),
+        )
+    } else {
+        (ToastKind::Info, "spice2x is up to date".to_string())
+    }
+}
+
+/// What the running app is doing when a Reload lands.
+#[derive(Clone, Copy, Debug)]
+struct Live {
+    /// There is a native window to act on. Not so in the headless harness,
+    /// which never applies a window mode or registers a hotkey.
+    native: bool,
+    fullscreen: bool,
+    /// A game is up and the launcher is minimised behind it.
+    running: bool,
+    elevated: bool,
+}
+
+impl Live {
+    fn of(app: &AppWindow) -> Self {
+        let native = !crate::ui_model::audio::is_headless(app);
+        Self {
+            native,
+            fullscreen: app.window().is_fullscreen(),
+            running: app.get_running(),
+            elevated: native && crate::launch::is_elevated(),
+        }
+    }
+}
+
+/// What a Reload pushes into the running app beyond `apply_config`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Reconcile {
+    /// The mode to switch the window to, when it is in the other one.
+    window_mode: Option<bool>,
+    /// The force-stop combo to register in place of the current one.
+    hotkey: Option<String>,
+    zoom: u32,
+    clock_12h: bool,
+}
+
+fn reconcile_plan(s: &Settings, live: Live) -> Reconcile {
+    Reconcile {
+        // Compared with the window, not the previous setting, and only on a
+        // difference: re-applying windowed mode would undo the user's resize.
+        // Not while a game is up, where it would restore the launcher over it.
+        window_mode: (live.native && !live.running && live.fullscreen != s.fullscreen)
+            .then_some(s.fullscreen),
+        // Registered only when elevated, as at startup. Only an empty
+        // combo clears the binding. A malformed edit is rejected.
+        hotkey: (live.native && live.elevated).then(|| s.force_stop_hotkey.clone()),
+        zoom: s.ui_zoom,
+        clock_12h: s.clock_12h,
+    }
+}
+
+/// A full reload or legacy migration can replace the shortcut. Preserve both
+/// the working registration and its displayed status when Windows rejects it.
+pub(crate) fn sync_loaded_hotkey(
+    app: &AppWindow,
+    loaded: &mut Settings,
+    previous: &Settings,
+) -> Reconcile {
+    let plan = reconcile_plan(loaded, Live::of(app));
+    match reload_hotkey(&plan, loaded, previous, |combo| {
+        crate::hotkey::apply(app, combo)
+    }) {
+        Ok(()) => set_force_stop_display(app, &loaded.force_stop_hotkey),
+        Err(error) => crate::hotkey::report_error(app, error),
+    }
+    plan
+}
+
+fn reload_hotkey(
+    plan: &Reconcile,
+    loaded: &mut Settings,
+    previous: &Settings,
+    apply: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<(), String> {
+    if let Some(combo) = &plan.hotkey {
+        apply(combo).inspect_err(|_| {
+            loaded
+                .force_stop_hotkey
+                .clone_from(&previous.force_stop_hotkey);
+        })?;
+    }
+    Ok(())
+}
+
+fn reconcile_runtime(app: &AppWindow, plan: Reconcile) {
+    if let Some(on) = plan.window_mode {
+        crate::window_mode::apply(app, on);
+        crate::window_mode::defer_viewport_sync(app);
+    }
+    // Changes the scale only when the factor differs, so safe to repeat.
+    crate::zoom::apply(app, plan.zoom);
+    // The clock otherwise waits for the minute to turn over.
+    app.set_clock_text(crate::clock::now_string(plan.clock_12h).into());
+    // The second-screen poll owns the marquee, its monitor and the touch
+    // assignment: run it now rather than at its next tick.
+    app.invoke_mirror_changed();
 }
 
 /// The settings.json flag behind a Settings toggle. `None` for autostart,
@@ -333,6 +512,7 @@ fn pref_flag(s: &mut Settings, key: PrefToggle) -> Option<&mut bool> {
         PrefToggle::SecondScreenNoTouch => &mut s.second_screen_no_touch,
         PrefToggle::TouchRouting => &mut s.touch_routing,
         PrefToggle::RelaunchCrash => &mut s.relaunch_on_crash,
+        PrefToggle::LauncherUpdates => &mut s.launcher_updates,
         PrefToggle::Autostart => return None,
     })
 }
@@ -350,6 +530,7 @@ fn show_pref(app: &AppWindow, key: PrefToggle, val: bool) {
         PrefToggle::SecondScreenNoTouch => prefs.set_second_screen_no_touch(val),
         PrefToggle::TouchRouting => prefs.set_touch_routing(val),
         PrefToggle::RelaunchCrash => prefs.set_relaunch_crash(val),
+        PrefToggle::LauncherUpdates => prefs.set_launcher_updates(val),
         PrefToggle::Autostart => prefs.set_autostart(val),
     }
 }
@@ -369,7 +550,8 @@ use marquee_core::server::probe_server;
 mod tests {
     use super::*;
 
-    const ALL: [PrefToggle; 10] = [
+    const ALL: [PrefToggle; 11] = [
+        PrefToggle::LauncherUpdates,
         PrefToggle::UpdateBefore,
         PrefToggle::IncludePre,
         PrefToggle::Fullscreen,
@@ -409,5 +591,204 @@ mod tests {
         *pref_flag(&mut s, PrefToggle::Fullscreen).unwrap() = true;
         *pref_flag(&mut s, PrefToggle::RelaunchCrash).unwrap() = true;
         assert!(s.fullscreen && s.relaunch_on_crash);
+    }
+
+    const IDLE: Live = Live {
+        native: true,
+        fullscreen: false,
+        running: false,
+        elevated: false,
+    };
+
+    #[test]
+    fn reload_switches_window_mode_only_when_the_window_differs() {
+        let windowed = Settings {
+            fullscreen: false,
+            ..Settings::default()
+        };
+        let full = Settings {
+            fullscreen: true,
+            ..Settings::default()
+        };
+        let in_fullscreen = Live {
+            fullscreen: true,
+            ..IDLE
+        };
+        assert_eq!(reconcile_plan(&full, IDLE).window_mode, Some(true));
+        assert_eq!(
+            reconcile_plan(&windowed, in_fullscreen).window_mode,
+            Some(false)
+        );
+        // Already there: a resized window keeps its size and place.
+        assert_eq!(reconcile_plan(&windowed, IDLE).window_mode, None);
+        assert_eq!(reconcile_plan(&full, in_fullscreen).window_mode, None);
+        // Never over a running game, and never without a native window.
+        let running = Live {
+            running: true,
+            ..IDLE
+        };
+        let headless = Live {
+            native: false,
+            ..IDLE
+        };
+        assert_eq!(reconcile_plan(&full, running).window_mode, None);
+        assert_eq!(reconcile_plan(&full, headless).window_mode, None);
+    }
+
+    #[test]
+    fn reload_re_registers_the_hotkey_only_when_elevated() {
+        let mut s = Settings {
+            force_stop_hotkey: "Ctrl+F12".into(),
+            ui_zoom: 150,
+            clock_12h: true,
+            ..Settings::default()
+        };
+        let elevated = Live {
+            elevated: true,
+            ..IDLE
+        };
+        assert_eq!(reconcile_plan(&s, IDLE).hotkey, None);
+        let plan = reconcile_plan(&s, elevated);
+        assert_eq!(plan.hotkey.as_deref(), Some("Ctrl+F12"));
+        assert_eq!((plan.zoom, plan.clock_12h), (150, true));
+        // A game running doesn't hold the hotkey back: it is what stops it.
+        let running = Live {
+            running: true,
+            ..elevated
+        };
+        assert_eq!(
+            reconcile_plan(&s, running).hotkey.as_deref(),
+            Some("Ctrl+F12")
+        );
+        // Cleared in the file: passed on, so the old combo is unregistered.
+        s.force_stop_hotkey.clear();
+        assert_eq!(reconcile_plan(&s, elevated).hotkey.as_deref(), Some(""));
+        let headless = Live {
+            native: false,
+            ..elevated
+        };
+        assert_eq!(reconcile_plan(&s, headless).hotkey, None);
+    }
+
+    #[test]
+    fn rejected_hotkey_reload_keeps_only_the_previous_binding() {
+        let previous = Settings {
+            force_stop_hotkey: "Ctrl+F9".into(),
+            ..Settings::default()
+        };
+        let mut loaded = Settings {
+            force_stop_hotkey: "F7".into(),
+            ui_zoom: 150,
+            ..Settings::default()
+        };
+        let plan = reconcile_plan(
+            &loaded,
+            Live {
+                elevated: true,
+                ..IDLE
+            },
+        );
+        let result = reload_hotkey(&plan, &mut loaded, &previous, |combo| {
+            assert_eq!(combo, "F7");
+            Err("busy".into())
+        });
+        assert_eq!(result, Err("busy".into()));
+        assert_eq!(loaded.force_stop_hotkey, "Ctrl+F9");
+        assert_eq!(loaded.ui_zoom, 150);
+    }
+
+    #[test]
+    fn headless_reload_reconciles_without_a_native_window() {
+        i_slint_backend_testing::init_no_event_loop();
+        let app = AppWindow::new().unwrap();
+        crate::ui_model::audio::set_headless(&app);
+        let mirrored = Rc::new(Cell::new(0));
+        let count = mirrored.clone();
+        app.on_mirror_changed(move || count.set(count.get() + 1));
+        let s = Settings {
+            fullscreen: true,
+            clock_12h: true,
+            force_stop_hotkey: "Ctrl+F12".into(),
+            ..Settings::default()
+        };
+        let live = Live::of(&app);
+        assert!(!live.native && !live.elevated);
+        let plan = reconcile_plan(&s, live);
+        assert_eq!((plan.window_mode, plan.hotkey.as_deref()), (None, None));
+        // Either side of a minute turning over mid-test.
+        let before = crate::clock::now_string(true);
+        reconcile_runtime(&app, plan);
+        let after = crate::clock::now_string(true);
+        let shown = app.get_clock_text();
+        assert!(shown == before.as_str() || shown == after.as_str());
+        assert!(!app.window().is_fullscreen());
+        assert_eq!(mirrored.get(), 1);
+    }
+
+    fn manual(changed: bool, synced: usize, errors: &[&str]) -> (ToastKind, String) {
+        manual_update_toast(Ok(crate::updater::ManualUpdate {
+            changed,
+            synced,
+            errors: errors.iter().map(|e| e.to_string()).collect(),
+        }))
+    }
+
+    #[test]
+    fn manual_update_toast_names_every_outcome() {
+        assert_eq!(
+            manual(false, 0, &[]),
+            (ToastKind::Info, "spice2x is up to date".into())
+        );
+        assert_eq!(
+            manual(true, 1, &[]),
+            (
+                ToastKind::Success,
+                "spice2x updated · synced 1 folder".into()
+            )
+        );
+        assert_eq!(
+            manual(false, 2, &[]),
+            (ToastKind::Success, "spice2x synced to 2 folders".into())
+        );
+        let (kind, msg) = manual(true, 2, &["a", "b"]);
+        assert_eq!(kind, ToastKind::Error);
+        assert!(msg.starts_with("spice2x updated") && msg.ends_with("errors: a; b"));
+        let (kind, msg) = manual(false, 1, &["a"]);
+        assert_eq!(kind, ToastKind::Error);
+        assert!(msg.starts_with("spice2x synced to 1 folder ·"));
+        assert_eq!(
+            manual(false, 0, &["a"]),
+            (ToastKind::Error, "spice2x sync failed: a".into())
+        );
+        assert_eq!(
+            manual_update_toast(Err("offline".into())),
+            (ToastKind::Error, "Update failed: offline".into())
+        );
+    }
+
+    #[test]
+    fn failed_manual_update_releases_the_card_and_a_stale_one_says_nothing() {
+        i_slint_backend_testing::init_no_event_loop();
+        let app = AppWindow::new().unwrap();
+        let prefs = app.global::<Prefs>();
+        let note = app.global::<Toast>();
+
+        // What the worker reports for a panic or a thread that never started.
+        let job = start_spice_update(&app, false);
+        prefs.set_spice_downloading(true);
+        finish_manual_update(&app, &job, Err("worker panicked".into()));
+        assert!(!prefs.get_spice_updating() && !prefs.get_spice_downloading());
+        assert_eq!(note.get_kind(), ToastKind::Error);
+        assert_eq!(note.get_msg(), "Update failed: worker panicked");
+
+        // Cancelled, then replaced: the old worker's late result is dropped
+        // and the new job stays busy.
+        let old = start_spice_update(&app, false);
+        assert!(cancel_spice_update(&app));
+        let current = start_spice_update(&app, false);
+        finish_manual_update(&app, &old, Err("late".into()));
+        assert!(prefs.get_spice_updating());
+        assert_eq!(note.get_msg(), "Update failed: worker panicked");
+        assert!(finish_spice_update(&app, &current));
     }
 }

@@ -45,6 +45,7 @@ const VOLUME_STEP: i32 = 5;
 /// chain: the top-most overlay.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Top {
+    Migration,
     Pin,
     Scan,
     Steam,
@@ -56,7 +57,9 @@ enum Top {
 }
 
 fn top(app: &AppWindow) -> Option<Top> {
-    Some(if app.get_pin_open() {
+    Some(if app.get_migration_offer() {
+        Top::Migration
+    } else if app.get_pin_open() {
         Top::Pin
     } else if app.get_scan_open() {
         Top::Scan
@@ -82,6 +85,12 @@ pub(crate) fn nav(app: &AppWindow, delta: i32) {
     let nav = app.global::<Nav>();
     match top(app) {
         None => {}
+        Some(Top::Migration) => {
+            app.set_migration_focus(super::migration_focus_step(
+                app.get_migration_focus(),
+                delta,
+            ));
+        }
         Some(Top::Pin) => nav.set_pin(move_slot(nav.get_pin(), delta, PIN_SLOTS, |_| true)),
         Some(Top::Scan) => {
             let rows = app.global::<ScanState>().get_rows();
@@ -179,6 +188,7 @@ pub(crate) fn left_right(app: &AppWindow, delta: i32, vertical: bool) {
     let dir = delta.signum();
     match top(app) {
         None => {}
+        Some(Top::Migration) => self::nav(app, dir),
         // The keypad's rows read left to right.
         Some(Top::Pin) => nav.set_pin(move_slot(nav.get_pin(), dir, PIN_SLOTS, |_| true)),
         // Plain lists: nothing to change, so ←/→ still move.
@@ -199,6 +209,13 @@ pub(crate) fn left_right(app: &AppWindow, delta: i32, vertical: bool) {
 pub(crate) fn accept(app: &AppWindow, origin: &crate::gamepad::Origin) {
     let nav = app.global::<Nav>();
     match top(app) {
+        Some(Top::Migration) => {
+            if app.get_migration_focus() == 1 {
+                app.invoke_migrate_legacy();
+            } else {
+                app.invoke_dismiss_migration();
+            }
+        }
         Some(Top::Pin) => nav.set_pin_accept(nav.get_pin_accept() + 1),
         Some(Top::Scan) => nav.set_scan_accept(nav.get_scan_accept() + 1),
         Some(Top::Steam) => nav.set_steam_accept(nav.get_steam_accept() + 1),
@@ -330,3 +347,36 @@ use settings::{
     survivor_or, SettingsLayout,
 };
 pub(crate) use settings::{page, settings_layout_changed};
+
+#[cfg(test)]
+mod migration_and_pin_tests {
+    use super::*;
+
+    #[test]
+    fn move_slot_clamps_two_button_dialog_and_pin_pad() {
+        assert_eq!(move_slot(-1, 1, 2, |_| true), 0);
+        assert_eq!(move_slot(-1, -1, 2, |_| true), 1);
+        assert_eq!(move_slot(0, 1, 2, |_| true), 1);
+        assert_eq!(move_slot(1, 1, 2, |_| true), 1);
+        assert_eq!(move_slot(1, -1, 2, |_| true), 0);
+        assert_eq!(move_slot(0, -1, 2, |_| true), 0);
+
+        // PIN pad horizontal stepping enters at ends and clamps across 0..12.
+        assert_eq!(move_slot(-1, 1, PIN_SLOTS, |_| true), 0);
+        assert_eq!(move_slot(-1, -1, PIN_SLOTS, |_| true), 12);
+        assert_eq!(move_slot(11, 1, PIN_SLOTS, |_| true), 12);
+        assert_eq!(move_slot(12, 1, PIN_SLOTS, |_| true), 12);
+        assert_eq!(move_slot(0, -1, PIN_SLOTS, |_| true), 0);
+    }
+
+    #[test]
+    fn pin_row_step_handles_out_of_range_and_middle_rows() {
+        assert_eq!(pin_row_step(99, 1), 0);
+        assert_eq!(pin_row_step(99, -1), 12);
+        assert_eq!(pin_row_step(0, 1), 3);
+        assert_eq!(pin_row_step(3, 1), 6);
+        assert_eq!(pin_row_step(6, 1), 9);
+        assert_eq!(pin_row_step(10, -1), 7);
+        assert_eq!(pin_row_step(11, -1), 8);
+    }
+}

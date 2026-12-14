@@ -1,4 +1,5 @@
 import { Theme } from "theme.slint";
+import { Nav } from "stores.slint";
 import { Icons } from "icons.slint";
 import { ButtonKind } from "types.slint";
 import { TextLimits } from "format.slint";
@@ -18,7 +19,7 @@ export component FieldLabel {
             Text { text: root.text; color: Theme.text3; font-size: Theme.font-caption; font-weight: 700; letter-spacing: 1.2px; vertical-alignment: center; }
             if root.hint != "" : Text {
                 text: root.hint;
-                color: Theme.text3.with-alpha(0.75);
+                color: Theme.text3;
                 font-size: Theme.font-caption;
                 overflow: elide;
                 horizontal-stretch: 1;
@@ -31,7 +32,12 @@ export component FieldLabel {
 
 export component ErrorText {
     in property <string> text;
-    Text { text: root.text; color: Theme.error-text; font-size: Theme.font-body; wrap: word-wrap; }
+    Text {
+        text: root.text;
+        color: Theme.error-text;
+        font-size: Theme.font-body;
+        wrap: word-wrap;
+    }
 }
 
 // A checkbox and its label (plus an optional wrapping hint under it). The box
@@ -108,14 +114,24 @@ export component CSelect inherits Rectangle {
     // in the accent with a dot, until accept applies it.
     in property <bool> pending: false;
     callback selected(int);
+    property <string> current-text: root.current >= 0 && root.current < root.options.length ? root.options[root.current] : "";
+    property <bool> popup-open: popup.is-open;
+    // Also runs when Slint dismisses the popup on an outside click.
+    changed popup-open => { Nav.popup-count = root.popup-open ? root.options.length : 0; }
+    public function open-popup() {
+        if (root.options.length == 0 || popup.is-open) { return; }
+        Nav.popup-index = Math.clamp(root.current, 0, root.options.length - 1);
+        Nav.popup-result = 0;
+        popup.show();
+    }
     height: Theme.control-h;
     border-radius: Theme.radius-md;
     border-width: 1px;
-    border-color: ta.has-hover || root.pending ? Theme.accent-a : Theme.border;
+    border-color: ta.has-hover || root.pending || popup.is-open ? Theme.accent-a : Theme.border;
     background: Theme.field;
     animate border-color { duration: Theme.dur-fast; easing: ease-out; }
 
-    ta := TouchArea { clicked => { popup.show(); } }
+    ta := TouchArea { clicked => { root.open-popup(); } }
 
     HorizontalLayout {
         padding-left: 12px;
@@ -125,7 +141,7 @@ export component CSelect inherits Rectangle {
             horizontal-stretch: 1;
             alignment: center;
             Text {
-                text: root.current >= 0 && root.current < root.options.length ? root.options[root.current] : "";
+                text: root.current-text;
                 color: root.pending ? Theme.accent-ink : Theme.text1;
                 font-size: Theme.font-body;
                 overflow: elide;
@@ -149,43 +165,118 @@ export component CSelect inherits Rectangle {
         y: root.height + 6px;
         width: root.width;
         height: min(root.options.length * 38px + 10px, 320px);
-        close-policy: close-on-click;
-        Rectangle {
-            background: Theme.surface2;
-            border-radius: Theme.radius-md;
-            border-width: 1px;
-            border-color: Theme.border;
-            drop-shadow-blur: 26px;
-            drop-shadow-color: Theme.shadow-soft;
-            Flickable {
-                content-height: root.options.length * 38px + 10px;
-                VerticalLayout {
-                    padding: 5px;
-                    spacing: 0px;
-                    for opt[i] in root.options: Rectangle {
-                        height: 38px;
-                        border-radius: Theme.radius-sm;
-                        background: oa.has-hover ? Theme.accent-a.with-alpha(0.14) : transparent;
-                        oa := TouchArea { clicked => { root.selected(i); } }
-                        HorizontalLayout {
-                            padding-left: 11px;
-                            padding-right: 11px;
-                            spacing: Theme.spacing-xs;
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                alignment: center;
-                                Text {
-                                    text: opt;
-                                    color: i == root.current ? Theme.accent-ink : (oa.has-hover ? Theme.text1 : Theme.text2);
-                                    font-size: Theme.font-body;
-                                    font-weight: i == root.current ? 600 : 400;
-                                    overflow: elide;
-                                }
+        close-policy: close-on-click-outside;
+        forward-focus: popup-fs;
+        popup-fs := FocusScope {
+            width: 100%;
+            height: 100%;
+            property <int> highlight: Nav.popup-index;
+            changed highlight => { self.reveal(self.highlight); }
+            property <int> result: Nav.popup-result;
+            changed result => {
+                if (self.result != 0) { self.finish(self.result > 0); }
+            }
+            function finish(commit: bool) {
+                if (commit && Nav.popup-index >= 0 && Nav.popup-index < root.options.length) {
+                    root.selected(Nav.popup-index);
+                }
+                popup.close();
+            }
+            function reveal(idx: int) {
+                let item-top = 5px + idx * 38px;
+                let item-bot = item-top + 38px;
+                let lowest = min(0px, pf.height - pf.content-height);
+                if (item-top + pf.content-y < 5px) {
+                    pf.content-y = min(0px, -(item-top - 5px));
+                } else if (item-bot + pf.content-y > pf.height - 5px) {
+                    pf.content-y = max(lowest, pf.height - 5px - item-bot);
+                }
+            }
+            init => {
+                self.reveal(Nav.popup-index);
+            }
+            key-pressed(event) => {
+                let last = max(0, root.options.length - 1);
+                if (event.text == Key.UpArrow) {
+                    Nav.popup-index = max(0, Nav.popup-index - 1);
+                    return accept;
+                }
+                if (event.text == Key.DownArrow) {
+                    Nav.popup-index = min(last, Nav.popup-index + 1);
+                    return accept;
+                }
+                if (event.text == Key.Home) {
+                    Nav.popup-index = 0;
+                    return accept;
+                }
+                if (event.text == Key.End) {
+                    Nav.popup-index = last;
+                    return accept;
+                }
+                if (event.text == Key.PageUp) {
+                    Nav.popup-index = max(0, Nav.popup-index - 5);
+                    return accept;
+                }
+                if (event.text == Key.PageDown) {
+                    Nav.popup-index = min(last, Nav.popup-index + 5);
+                    return accept;
+                }
+                if (event.text == Key.Return || event.text == " ") {
+                    self.finish(true);
+                    return accept;
+                }
+                if (event.text == Key.Escape || event.text == Key.Tab || event.text == Key.Backtab) {
+                    popup.close();
+                    return accept;
+                }
+                return reject;
+            }
+            Rectangle {
+                width: 100%;
+                height: 100%;
+                background: Theme.surface2;
+                border-radius: Theme.radius-md;
+                border-width: 1px;
+                border-color: Theme.border;
+                drop-shadow-blur: 26px;
+                drop-shadow-color: Theme.shadow-soft;
+                pf := Flickable {
+                    width: 100%;
+                    height: 100%;
+                    content-height: root.options.length * 38px + 10px;
+                    VerticalLayout {
+                        padding: 5px;
+                        spacing: 0px;
+                        for opt[i] in root.options: Rectangle {
+                            height: 38px;
+                            border-radius: Theme.radius-sm;
+                            border-width: i == Nav.popup-index ? 1px : 0px;
+                            border-color: Theme.accent-a;
+                            background: i == Nav.popup-index ? Theme.accent-a.with-alpha(0.18)
+                                : (oa.has-hover ? Theme.accent-a.with-alpha(0.12) : transparent);
+                            oa := TouchArea {
+                                clicked => { root.selected(i); popup.close(); }
                             }
-                            if i == root.current : VerticalLayout {
-                                horizontal-stretch: 0;
-                                alignment: center;
-                                Icon { size: 12px; data: Icons.check; tint: Theme.accent-ink; }
+                            HorizontalLayout {
+                                padding-left: 11px;
+                                padding-right: 11px;
+                                spacing: Theme.spacing-xs;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: center;
+                                    Text {
+                                        text: opt;
+                                        color: i == root.current ? Theme.accent-ink : (oa.has-hover || i == Nav.popup-index ? Theme.text1 : Theme.text2);
+                                        font-size: Theme.font-body;
+                                        font-weight: i == root.current ? 600 : 400;
+                                        overflow: elide;
+                                    }
+                                }
+                                if i == root.current : VerticalLayout {
+                                    horizontal-stretch: 0;
+                                    alignment: center;
+                                    Icon { size: 12px; data: Icons.check; tint: Theme.accent-ink; }
+                                }
                             }
                         }
                     }
@@ -202,11 +293,17 @@ export component TextEntry inherits Rectangle {
     in property <bool> mono: false;
     in property <bool> password: false;
     in property <int> max-length: 70;
+    // When true (editors), Up/Down/Tab/Shift+Tab leave the field and step
+    // form navigation instead of trapping keyboard focus inside the input.
+    in property <bool> nav-escape: false;
+    in property <bool> escape-to-panel: false;
     in-out property <string> text <=> ti.text;
     out property <bool> focused: ti.has-focus;
     callback accepted();
     callback edited();
+    callback focus-gained();
     callback focus-lost();
+    callback nav-step(int);
     public function focus-input() { ti.focus(); }
     min-width: 0;
     clip: true;
@@ -240,12 +337,38 @@ export component TextEntry inherits Rectangle {
             self.last-ok = self.text;
         }
         changed has-focus => {
-            if (self.has-focus && (root.max-length <= 0 || self.text.character-count <= root.max-length)) {
-                self.last-ok = self.text;
+            if (self.has-focus) {
+                if (root.max-length <= 0 || self.text.character-count <= root.max-length) {
+                    self.last-ok = self.text;
+                }
+                root.focus-gained();
+            } else {
+                root.focus-lost();
             }
-            if (!self.has-focus) { root.focus-lost(); }
         }
         key-pressed(event) => {
+            if (root.nav-escape && !event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta) {
+                if (root.escape-to-panel && event.text == Key.Escape) {
+                    root.nav-step(0);
+                    return EventResult.accept;
+                }
+                if (event.text == Key.Backtab || (event.text == Key.Tab && event.modifiers.shift)) {
+                    root.nav-step(-1);
+                    return EventResult.accept;
+                }
+                if (event.text == Key.Tab && !event.modifiers.shift) {
+                    root.nav-step(1);
+                    return EventResult.accept;
+                }
+                if (event.text == Key.UpArrow && !event.modifiers.shift) {
+                    root.nav-step(-1);
+                    return EventResult.accept;
+                }
+                if (event.text == Key.DownArrow && !event.modifiers.shift) {
+                    root.nav-step(1);
+                    return EventResult.accept;
+                }
+            }
             if (TextLimits.over-limit(event, self.text.character-count, root.max-length,
                     self.cursor-position-byte-offset != self.anchor-position-byte-offset)) {
                 return EventResult.accept;
@@ -291,6 +414,8 @@ export component InputField inherits Rectangle {
     // Accept on a nav-focused field calls focus-input(), so the user can type
     // (subscreen keypad or a physical keyboard).
     in property <bool> nav-focused: false;
+    in property <bool> nav-escape: false;
+    in property <bool> escape-to-panel: false;
     // Optional leading icon, and a clear (×) button once there is text.
     in property <string> icon;
     in property <bool> clearable: false;
@@ -299,9 +424,15 @@ export component InputField inherits Rectangle {
     out property <bool> focused: entry.focused;
     callback accepted();
     callback edited();
+    callback focus-gained();
     callback focus-lost();
+    callback nav-step(int);
+    callback blur-requested();
     callback cleared();
     public function focus-input() { entry.focus-input(); }
+    changed nav-focused => {
+        if (!root.nav-focused && entry.focused) { root.blur-requested(); }
+    }
     height: Theme.control-h;
     min-width: 0;
     border-radius: Theme.radius-md;
@@ -329,9 +460,13 @@ export component InputField inherits Rectangle {
             mono: root.mono;
             password: root.password;
             max-length: root.max-length;
+            nav-escape: root.nav-escape;
+            escape-to-panel: root.escape-to-panel;
             accepted => { root.accepted(); }
             edited => { root.edited(); }
+            focus-gained => { root.focus-gained(); }
             focus-lost => { root.focus-lost(); }
+            nav-step(d) => { root.nav-step(d); }
         }
         if root.clearable && root.text != "" : VerticalLayout {
             alignment: center;
@@ -370,7 +505,7 @@ export component Btn inherits Rectangle {
     property <bool> accent: root.kind == ButtonKind.accent;
     property <bool> danger: root.kind == ButtonKind.danger;
     property <bool> ghost: root.kind == ButtonKind.ghost;
-    property <bool> hover: root.enabled && ta.has-hover;
+    out property <bool> hover: root.enabled && ta.has-hover;
     height: Theme.control-h;
     horizontal-stretch: 0;
     opacity: root.enabled ? 1.0 : 0.4;
@@ -409,12 +544,27 @@ export component InputWithBrowse {
     in property <string> placeholder;
     in property <bool> nav-focused-field: false;
     in property <bool> nav-focused-browse: false;
+    in property <bool> nav-escape: false;
     in-out property <string> text;
     callback browse();
+    callback focus-gained();
+    callback nav-step(int);
+    callback blur-requested();
     public function focus-input() { field.focus-input(); }
     HorizontalLayout {
         spacing: Theme.spacing-xs;
-        field := InputField { horizontal-stretch: 1; placeholder: root.placeholder; mono: true; max-length: 512; text <=> root.text; nav-focused: root.nav-focused-field; }
+        field := InputField {
+            horizontal-stretch: 1;
+            placeholder: root.placeholder;
+            mono: true;
+            max-length: 512;
+            text <=> root.text;
+            nav-focused: root.nav-focused-field;
+            nav-escape: root.nav-escape;
+            focus-gained => { root.focus-gained(); }
+            nav-step(d) => { root.nav-step(d); }
+            blur-requested => { root.blur-requested(); }
+        }
         Btn { label: "Browse"; nav-focused: root.nav-focused-browse; clicked => { root.browse(); } }
     }
 }
@@ -436,7 +586,12 @@ export component ArtPreview {
             border-color: Theme.border;
             background: Theme.surface2;
             clip: true;
-            if root.path != "" : Image { width: 100%; height: 100%; source: root.img; image-fit: cover; }
+            if root.path != "" : Image {
+                width: 100%;
+                height: 100%;
+                source: root.img;
+                image-fit: cover;
+            }
             if root.path == "" : Text { width: 100%; height: 100%; text: "—"; horizontal-alignment: center; vertical-alignment: center; color: Theme.text3; font-size: Theme.font-section; }
         }
         VerticalLayout {

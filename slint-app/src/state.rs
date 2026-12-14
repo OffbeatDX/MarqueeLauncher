@@ -241,6 +241,8 @@ impl View {
         self.model.set_vec(rows);
         self.anchor.set(-1);
         self.set_selected_count(picked);
+        // Filtering or sorting can change every visible tile without moving focus.
+        crate::ui_model::refresh_covers();
     }
 
     /// Rebuild, keeping the focus on the same game: `focused` is its source
@@ -318,18 +320,28 @@ impl View {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LaunchPhase {
+    Config,
+    Waiting,
+    Playing,
+    Stopping,
+}
+
 pub struct Running {
-    pub pid: u32,
-    pub image: Option<String>,
-    pub cancel_watch: Arc<AtomicBool>,
+    pub game_id: uuid::Uuid,
+    pub ticket: uuid::Uuid,
+    pub phase: LaunchPhase,
+    pub stop: std::sync::mpsc::Sender<crate::launch::Stop>,
+    pub can_stop: bool,
+    pub restore_rotation: Option<i32>,
 }
 
 #[derive(Default)]
 pub struct Relaunch {
     pub game_id: Option<uuid::Uuid>,
     pub attempts: u32,
-    pub user_stopped: bool,
+    pub pending: Option<uuid::Uuid>,
 }
 
 #[derive(Clone)]
@@ -353,20 +365,25 @@ pub struct State {
     /// launcher's portable config dir, so these have to live somewhere both
     /// can compute. Changes made by the tray arrive through
     /// `SharedSettings::poll` on the timer in `wiring::asio`.
-    pub asio: Rc<SharedSettings>,
+    pub asio: Arc<SharedSettings>,
 }
 
 impl State {
     pub fn new(cfg: Config, asio: SharedSettings) -> Self {
+        let volume = asio.open_volume();
+        Self::with_volume(cfg, asio, volume)
+    }
+
+    pub(crate) fn with_volume(
+        cfg: Config,
+        asio: SharedSettings,
+        volume: Option<VolumeShare>,
+    ) -> Self {
         let gp_shared = Arc::new(Mutex::new(gamepad::Shared {
             profiles: gamepad::parse_profiles(&cfg.settings.bindings.controllers),
             ..Default::default()
         }));
         let view = Rc::new(View::new(SortMode::from_str(&cfg.settings.sort_mode)));
-        // Publish the saved levels now, so a game launched later starts at the
-        // volume the user last chose rather than at unity (unless the tray app
-        // already owns the live levels; see open_volume).
-        let volume = asio.open_volume();
         let cfg = Rc::new(RefCell::new(cfg));
 
         Self {
@@ -379,7 +396,7 @@ impl State {
             can_stop: Arc::new(AtomicBool::new(true)),
             relaunch: Arc::new(Mutex::new(Relaunch::default())),
             volume: Rc::new(volume),
-            asio: Rc::new(asio),
+            asio: Arc::new(asio),
         }
     }
 }

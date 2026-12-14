@@ -185,7 +185,7 @@ export component ControllerCard inherits Rectangle {
     callback set-relative(bool);
     callback remove();
     callback rename(string);
-    callback rename-done();
+    callback rename-done(int);
     in property <bool> expanded: true;
     callback toggle();
     in property <int> rename-dismiss: 0;
@@ -196,13 +196,29 @@ export component ControllerCard inherits Rectangle {
     property <string> nav-bind: root.nav-slot == ControlsSlot.pad-bind ? Nav.controls-action : "";
     property <string> nav-clear: root.nav-slot == ControlsSlot.pad-clear ? Nav.controls-action : "";
     property <bool> editing: false;
+    property <string> draft;
+    // Saving a name does not rebuild the profiles model. Keep the saved label
+    // locally until the next refresh and isolate any uncommitted draft.
     property <string> display-name: root.profile.name;
+    changed profile => { root.display-name = root.profile.name; }
+    function finish-rename(save: bool, direction: int) {
+        if (!root.editing) { return; }
+        root.editing = false;
+        if (save && root.draft != root.display-name) {
+            root.display-name = root.draft;
+            root.rename(root.display-name);
+        }
+        root.rename-done(direction);
+    }
     function toggle-rename() {
         if (root.editing) {
-            root.rename(root.display-name);
-            root.rename-done();
-            root.editing = false;
+            root.finish-rename(true, 0);
         } else {
+            Nav.controls-armed = false;
+            Nav.controls-action = "";
+            Nav.controls-pad = root.index;
+            Nav.controls = ControlsSlot.pad-rename;
+            root.draft = root.display-name;
             root.editing = true;
         }
     }
@@ -211,20 +227,13 @@ export component ControllerCard inherits Rectangle {
     changed nav-accept => {
         if (root.nav-slot == ControlsSlot.pad-rename) { root.toggle-rename(); }
     }
-    changed rename-dismiss => {
-        if (root.editing) {
-            root.rename(root.display-name);
-            root.rename-done();
-            root.editing = false;
-        }
+    changed rename-dismiss => { root.finish-rename(true, 0); }
+    changed nav-slot => {
+        if (root.nav-slot != ControlsSlot.pad-rename) { root.finish-rename(true, 0); }
     }
     // Flat, like the collapsible section headers — no card frame.
     changed expanded => {
-        if (!self.expanded && root.editing) {
-            root.rename(root.display-name);
-            root.rename-done();
-            root.editing = false;
-        }
+        if (!self.expanded) { root.finish-rename(true, 0); }
     }
 
     VerticalLayout {
@@ -232,7 +241,9 @@ export component ControllerCard inherits Rectangle {
             height: 34px;
             border-radius: Theme.radius-md;
             background: hta.has-hover ? Theme.surface2.with-alpha(0.35) : transparent;
-            hta := TouchArea { clicked => { root.toggle(); } }
+            hta := TouchArea {
+                clicked => { root.toggle(); }
+            }
             HorizontalLayout {
                 spacing: 9px;
                 // The accent bar doubles as the connection light: lit while the
@@ -263,20 +274,13 @@ export component ControllerCard inherits Rectangle {
                     alignment: center;
                     name-field := InputField {
                         placeholder: "Controller name";
-                        init => { self.text = root.display-name; self.focus-input(); }
-                        edited => { root.display-name = self.text; }
-                        accepted => {
-                            root.rename(root.display-name);
-                            root.rename-done();
-                            root.editing = false;
-                        }
-                        focus-lost => {
-                            if (root.editing) {
-                                root.rename(root.display-name);
-                                root.rename-done();
-                                root.editing = false;
-                            }
-                        }
+                        text <=> root.draft;
+                        init => { self.focus-input(); }
+                        nav-escape: true;
+                        escape-to-panel: true;
+                        nav-step(d) => { root.finish-rename(d != 0, d); }
+                        accepted => { root.finish-rename(true, 0); }
+                        focus-lost => { root.finish-rename(true, 0); }
                     }
                 }
                 VerticalLayout {
@@ -370,7 +374,7 @@ export component ControlsPanel inherits Rectangle {
     callback start-capture(string);
     callback pad-capture(string, string);
     callback cancel-capture();
-    callback pad-rename-done();
+    callback pad-rename-done(int);
     property <int> rename-dismiss: 0;
     // Controller/keyboard focus moves through the slots ui_model/panel_nav.rs
     // lists (Nav.controls*); the rings scroll themselves into view. Accept on a
@@ -468,7 +472,7 @@ export component ControlsPanel inherits Rectangle {
             set-relative(v) => { root.rename-dismiss += 1; Controls.pad-set-relative(prof.id, v); }
             remove => { root.rename-dismiss += 1; Controls.pad-remove(prof.id, ""); }
             rename(n) => { Controls.pad-rename(prof.id, n); }
-            rename-done => { root.pad-rename-done(); }
+            rename-done(d) => { root.pad-rename-done(d); }
             toggle => {
                 root.rename-dismiss += 1;
                 if (Controls.expanded-pad-id == prof.id) {

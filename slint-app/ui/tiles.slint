@@ -38,20 +38,22 @@ export component TileFace inherits Rectangle {
         height: gradient-h;
         background: @linear-gradient(0deg, Theme.accent-a.with-alpha(0.28), transparent);
     }
+    if dim-unfocused : Rectangle {
+        background: Theme.media-bg;
+        opacity: highlighted ? 0.0 : (selected ? 0.15 : 0.34);
+    }
     Text {
         x: 10px;
         width: parent.width - 20px;
         y: parent.height - self.height - 9px;
         text: root.game.name;
         color: Theme.media-ink;
-        font-size: Theme.font-body;
+        font-size: root.dim-unfocused ? Math.clamp(root.width * 0.085, 13px, 17px) : Theme.font-body;
+        wrap: root.dim-unfocused ? word-wrap : no-wrap;
+        max-height: self.font-size * 2.6;
         font-weight: 600;
         horizontal-alignment: center;
         overflow: elide;
-    }
-    if dim-unfocused : Rectangle {
-        background: Theme.media-bg;
-        opacity: highlighted ? 0.0 : (selected ? 0.2 : 0.48);
     }
     if selected : Rectangle {
         background: Theme.accent-a.with-alpha(0.1);

@@ -148,6 +148,8 @@ fn settings_minimal_layout() {
             Attract,
             Autostart,
             RelaunchCrash,
+            LauncherUpdates,
+            CheckLauncher,
             SecondScreen,
             UiSounds,
             AddServer,
@@ -315,6 +317,29 @@ fn settings_audio_controls_are_reachable() {
 }
 
 #[test]
+fn launcher_release_is_a_separate_conditional_action_in_general() {
+    use SettingsSlot::*;
+    let before = settings_slots(&SettingsLayout::default());
+    assert!(!before.contains(&(ViewLauncherRelease, -1)));
+    let after = settings_slots(&SettingsLayout {
+        launcher_newer: true,
+        ..Default::default()
+    });
+    assert_eq!(
+        step(&after, Some((CheckLauncher, -1)), 1),
+        Some((ViewLauncherRelease, -1))
+    );
+    assert_eq!(
+        settings_section(ViewLauncherRelease),
+        settings_section(CheckLauncher)
+    );
+    assert_eq!(
+        survivor(&after, &before, (ViewLauncherRelease, -1), -1),
+        Some((CheckLauncher, -1))
+    );
+}
+
+#[test]
 fn every_checkbox_slot_has_its_toggle() {
     use SettingsSlot::*;
     for slot in [
@@ -328,6 +353,7 @@ fn every_checkbox_slot_has_its_toggle() {
         TouchRouting,
         Autostart,
         RelaunchCrash,
+        LauncherUpdates,
     ] {
         assert!(pref_toggle(slot).is_some(), "{slot:?}");
     }
@@ -390,7 +416,7 @@ fn game_editor_slots_per_kind() {
         generic.contains(&Workdir)
             && generic.contains(&Args)
             && !generic.contains(&Server)
-            && !generic.contains(&Track)
+            && generic.contains(&Track)
     );
     let sega = game_editor_slots(GameKind::Segatools, true);
     assert!(sega.contains(&Server) && sega.contains(&Target) && sega.contains(&Track));
@@ -436,6 +462,8 @@ fn settings_without_windows_cards() {
             Attract,
             Autostart,
             RelaunchCrash,
+            LauncherUpdates,
+            CheckLauncher,
             PinField,
             PinSet,
             OpenLog,
@@ -450,7 +478,7 @@ fn settings_without_windows_cards() {
         ..bare()
     }));
     assert_eq!(
-        &pinned[..11],
+        &pinned[..13],
         &[
             Theme,
             Sort,
@@ -460,12 +488,14 @@ fn settings_without_windows_cards() {
             AttractShuffle,
             Autostart,
             RelaunchCrash,
+            LauncherUpdates,
+            CheckLauncher,
             PinCurrent,
             PinField,
             PinSet,
         ]
     );
-    assert_eq!(&pinned[11..13], &[PinRemove, Unlock]);
+    assert_eq!(&pinned[13..15], &[PinRemove, Unlock]);
     let secs: Vec<u8> = pinned.iter().map(|&s| settings_section(s)).collect();
     assert!(secs.windows(2).all(|w| w[0] <= w[1]), "{secs:?}");
 }
@@ -529,6 +559,7 @@ fn game_editor_without_rotation_or_subscreen() {
             Workdir,
             WorkdirBrowse,
             Args,
+            Track,
             CoverChoose,
             CoverClear,
             BannerChoose,

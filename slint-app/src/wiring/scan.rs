@@ -1,4 +1,4 @@
-use crate::config::GameEntry;
+use crate::config::{GameEntry, ServerProfile};
 use crate::scan::{FoundGame, FoundKind};
 use crate::state::{mutate_library, State};
 use crate::ui_model::*;
@@ -23,7 +23,63 @@ thread_local! {
 /// trailing separators.
 use marquee_core::library::norm_path;
 
-fn push_rows(app: &AppWindow) {
+fn selected_games(items: &[ScanItem]) -> impl Iterator<Item = &FoundGame> {
+    items
+        .iter()
+        .filter(|it| it.checked && !it.already)
+        .map(|it| &it.game)
+}
+
+#[derive(Clone, Copy)]
+struct ImportServers {
+    spice: Option<Uuid>,
+    sega: Option<Uuid>,
+}
+
+impl ImportServers {
+    fn new(profiles: &[ServerProfile]) -> Self {
+        let first = |sega| {
+            profiles
+                .iter()
+                .find(|s| s.segatools == sega && !s.id.is_nil() && s.validate_connection().is_ok())
+                .map(|s| s.id)
+        };
+        Self {
+            spice: first(false),
+            sega: first(true),
+        }
+    }
+
+    fn guidance(self, items: &[ScanItem]) -> String {
+        let mut lines = Vec::new();
+        if self.spice.is_none() && selected_games(items).any(|g| g.kind == FoundKind::Spice2x) {
+            lines.push("spice2x games will import without a server. Add or fix one in Settings → Servers, then select it in Edit → Server for each game.");
+        }
+        if selected_games(items).any(|g| g.kind == FoundKind::Segatools) {
+            if self.sega.is_none() {
+                lines.push("segatools games will use their existing segatools.ini.");
+            }
+            lines.push("Tracking ends when the segatools script exits. If the game keeps running, find its .exe name in Task Manager → Details and enter it in Edit → Game process.");
+        }
+        lines.join("\n")
+    }
+
+    fn entry(self, game: &FoundGame) -> GameEntry {
+        let segatools = game.kind == FoundKind::Segatools;
+        GameEntry {
+            id: Uuid::new_v4(),
+            name: game.name.clone(),
+            server_id: if segatools { self.sega } else { self.spice },
+            folder: game.folder.to_string_lossy().into_owned(),
+            exe: game.exe.clone(),
+            segatools,
+            // The scan identifies a start script, never the process to track or stop.
+            ..GameEntry::default()
+        }
+    }
+}
+
+fn push_rows(app: &AppWindow, servers: ImportServers) {
     SCAN.with(|s| {
         let s = s.borrow();
         let rows: Vec<ScanRow> = s
@@ -40,7 +96,9 @@ fn push_rows(app: &AppWindow) {
                 already: it.already,
             })
             .collect();
-        let selected = s.iter().filter(|it| it.checked && !it.already).count() as i32;
+        let selected = selected_games(&s).count() as i32;
+        app.global::<ScanState>()
+            .set_guidance(servers.guidance(&s).into());
         app.global::<ScanState>()
             .set_rows(ModelRc::from(Rc::new(VecModel::from(rows))));
         app.global::<ScanState>().set_selected(selected);
@@ -72,6 +130,8 @@ pub(crate) fn install(app: &AppWindow, st: &State) {
             app.global::<ScanState>()
                 .set_rows(ModelRc::from(Rc::new(VecModel::<ScanRow>::default())));
             app.global::<ScanState>().set_selected(0);
+            app.global::<ScanState>().set_guidance("".into());
+            let servers = ImportServers::new(&cfg.borrow().library.servers);
             let existing: Vec<String> = cfg
                 .borrow()
                 .library
@@ -102,7 +162,7 @@ pub(crate) fn install(app: &AppWindow, st: &State) {
                         .collect();
                     SCAN.with(|s| *s.borrow_mut() = items);
                     app.global::<ScanState>().set_busy(false);
-                    push_rows(&app);
+                    push_rows(&app, servers);
                 });
             });
         });
@@ -110,6 +170,7 @@ pub(crate) fn install(app: &AppWindow, st: &State) {
 
     {
         let app_weak = app.as_weak();
+        let cfg = cfg.clone();
         app.global::<ScanState>().on_toggle(move |i| {
             let Some(app) = app_weak.upgrade() else {
                 return;
@@ -124,7 +185,7 @@ pub(crate) fn install(app: &AppWindow, st: &State) {
                     }
                 }
             });
-            push_rows(&app);
+            push_rows(&app, ImportServers::new(&cfg.borrow().library.servers));
         });
     }
 
@@ -137,18 +198,10 @@ pub(crate) fn install(app: &AppWindow, st: &State) {
             let Some(app) = app_weak.upgrade() else {
                 return;
             };
-            let picks: Vec<(bool, String, String, String)> = SCAN.with(|s| {
-                s.borrow()
-                    .iter()
-                    .filter(|it| it.checked && !it.already)
-                    .map(|it| {
-                        (
-                            matches!(it.game.kind, FoundKind::Segatools),
-                            it.game.exe.clone(),
-                            it.game.folder.to_string_lossy().into_owned(),
-                            it.game.name.clone(),
-                        )
-                    })
+            let servers = ImportServers::new(&cfg.borrow().library.servers);
+            let picks: Vec<_> = SCAN.with(|s| {
+                selected_games(&s.borrow())
+                    .map(|g| servers.entry(g))
                     .collect()
             });
             if picks.is_empty() {
@@ -156,38 +209,7 @@ pub(crate) fn install(app: &AppWindow, st: &State) {
                 return;
             }
             let count = picks.len();
-            let r = mutate_library(&cfg, |c| {
-                let spice_server = c
-                    .library
-                    .servers
-                    .iter()
-                    .find(|s| !s.segatools)
-                    .map(|s| s.id);
-                let sega_server = c.library.servers.iter().find(|s| s.segatools).map(|s| s.id);
-                for (sega, exe, folder, name) in &picks {
-                    let entry = if *sega {
-                        GameEntry {
-                            id: Uuid::new_v4(),
-                            name: name.clone(),
-                            server_id: sega_server,
-                            folder: folder.clone(),
-                            exe: exe.clone(),
-                            segatools: true,
-                            ..GameEntry::default()
-                        }
-                    } else {
-                        GameEntry {
-                            id: Uuid::new_v4(),
-                            name: name.clone(),
-                            server_id: spice_server,
-                            folder: folder.clone(),
-                            exe: exe.clone(),
-                            ..GameEntry::default()
-                        }
-                    };
-                    c.library.games.push(entry);
-                }
-            });
+            let r = mutate_library(&cfg, |c| c.library.games.extend(picks));
             finish_save(Some(&app), "library", r);
 
             let last_src = cfg.borrow().library.games.len().saturating_sub(1);
@@ -213,7 +235,71 @@ pub(crate) fn install(app: &AppWindow, st: &State) {
 
 #[cfg(test)]
 mod tests {
-    use super::norm_path;
+    use super::*;
+
+    fn item(kind: FoundKind) -> ScanItem {
+        ScanItem {
+            game: FoundGame {
+                kind,
+                name: "Game".into(),
+                folder: "games/test".into(),
+                exe: match kind {
+                    FoundKind::Segatools => "start.bat",
+                    FoundKind::Spice2x => "spice64.exe",
+                }
+                .into(),
+            },
+            checked: true,
+            already: false,
+        }
+    }
+
+    #[test]
+    fn guidance_follows_only_selected_new_games() {
+        let mut items = [item(FoundKind::Segatools), item(FoundKind::Spice2x)];
+        let servers = ImportServers::new(&[]);
+        let guidance = servers.guidance(&items);
+        assert!(guidance.contains("Edit → Game process"));
+        assert!(guidance.contains("segatools.ini"));
+        assert!(guidance.contains("Edit → Server"));
+        items[0].checked = false;
+        assert!(!servers.guidance(&items).contains("Game process"));
+        items[1].already = true;
+        assert!(servers.guidance(&items).is_empty());
+    }
+
+    #[test]
+    fn import_skips_unusable_profiles_and_never_guesses_a_tracking_target() {
+        let sega = ServerProfile {
+            id: Uuid::new_v4(),
+            segatools: true,
+            url: "example.com".into(),
+            ..Default::default()
+        };
+        let spice = ServerProfile {
+            id: Uuid::new_v4(),
+            url: "http://localhost/".into(),
+            pcbid: "1234".into(),
+            ..Default::default()
+        };
+        let invalid = ServerProfile {
+            id: Uuid::new_v4(),
+            url: "http://localhost/".into(),
+            ..Default::default()
+        };
+        let game = item(FoundKind::Spice2x);
+        let servers = ImportServers::new(&[invalid.clone(), sega.clone()]);
+        assert_eq!(servers.entry(&game.game).server_id, None);
+        let servers = ImportServers::new(&[invalid, sega.clone(), spice.clone()]);
+        let script = item(FoundKind::Segatools);
+        let entry = servers.entry(&script.game);
+        assert_eq!(entry.server_id, Some(sega.id));
+        assert_eq!(entry.exe, "start.bat");
+        assert!(entry.track_image.is_empty());
+        assert!(servers.guidance(&[script]).contains("Game process"));
+        assert_eq!(servers.entry(&game.game).server_id, Some(spice.id));
+        assert!(servers.guidance(&[game]).is_empty());
+    }
 
     #[test]
     fn norm_path_unifies_slashes_case_and_trailing() {

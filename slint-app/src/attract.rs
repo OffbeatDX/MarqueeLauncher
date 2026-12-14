@@ -70,11 +70,12 @@ pub(crate) fn install(app: &AppWindow, st: &State) -> Rc<Timer> {
             && !attract_blocked(&app)
             && !app.get_show_wizard()
             && !app.get_welcome();
-        let due = attract_due(
-            system_idle(),
-            crate::gamepad::since_last_activity(),
-            idle_after,
-        );
+        let due = can_show
+            && attract_due(
+                system_idle(),
+                crate::gamepad::since_last_activity(),
+                idle_after,
+            );
         let was = phase();
         let now = Instant::now();
         let next = advance(was, can_show, due, now);

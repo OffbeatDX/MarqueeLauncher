@@ -11,6 +11,7 @@ use slint::{ComponentHandle, Model};
 pub(crate) struct SettingsLayout {
     pub servers: i32,
     pub attract: bool,
+    pub launcher_newer: bool,
     pub second_screen: bool,
     pub monitors: usize,
     /// This Windows has what "Launcher manages touch" needs (touchroute.rs);
@@ -43,6 +44,7 @@ impl Default for SettingsLayout {
         Self {
             servers: 0,
             attract: false,
+            launcher_newer: false,
             second_screen: false,
             monitors: 0,
             touch_routing: false,
@@ -68,6 +70,7 @@ impl SettingsLayout {
         Self {
             servers: app.global::<Servers>().get_names().row_count() as i32,
             attract: prefs.get_attract(),
+            launcher_newer: prefs.get_launcher_newer(),
             second_screen: prefs.get_second_screen(),
             monitors: prefs.get_monitor_options().row_count(),
             touch_routing: prefs.get_touch_routing_available(),
@@ -101,6 +104,11 @@ pub(crate) fn settings_slots(l: &SettingsLayout) -> Vec<(SettingsSlot, i32)> {
     }
     push(&mut out, Autostart);
     push(&mut out, RelaunchCrash);
+    push(&mut out, LauncherUpdates);
+    push(&mut out, CheckLauncher);
+    if l.launcher_newer {
+        push(&mut out, ViewLauncherRelease);
+    }
 
     // SECOND SCREEN
     if l.has_subscreen {
@@ -330,6 +338,12 @@ pub(super) fn settings_accept(app: &AppWindow, vertical: bool) {
             nav.set_settings_accept(nav.get_settings_accept() + 1)
         }
         OpenLog => prefs.invoke_open_log(),
+        CheckLauncher if !prefs.get_launcher_checking() && !prefs.get_launcher_opening() => {
+            prefs.invoke_check_launcher()
+        }
+        ViewLauncherRelease if prefs.get_launcher_newer() && !prefs.get_launcher_opening() => {
+            prefs.invoke_view_launcher_release()
+        }
         OpenConfig => prefs.invoke_open_config(),
         Reload => prefs.invoke_reload(),
         _ => {}
@@ -392,7 +406,7 @@ pub(super) fn settings_section(slot: SettingsSlot) -> u8 {
     use SettingsSlot::*;
     match slot {
         None | Theme | Sort | Zoom | Fullscreen | Attract | AttractShuffle | Autostart
-        | RelaunchCrash => 0,
+        | RelaunchCrash | LauncherUpdates | CheckLauncher | ViewLauncherRelease => 0,
         SecondScreen | SecondScreenNoTouch | Monitor | TouchRouting => 1,
         UiSounds | UiSoundLevel | AudioInstall | AudioUninstall | AudioDriver | AudioBuffer
         | AudioMirror | OutputVolume | LoopbackVolume => 2,
@@ -553,6 +567,7 @@ pub(super) fn pref_toggle(slot: SettingsSlot) -> Option<PrefToggle> {
         SettingsSlot::TouchRouting => PrefToggle::TouchRouting,
         SettingsSlot::Autostart => PrefToggle::Autostart,
         SettingsSlot::RelaunchCrash => PrefToggle::RelaunchCrash,
+        SettingsSlot::LauncherUpdates => PrefToggle::LauncherUpdates,
         _ => return None,
     })
 }
@@ -570,6 +585,7 @@ fn pref_value(app: &AppWindow, key: PrefToggle) -> bool {
         PrefToggle::TouchRouting => prefs.get_touch_routing(),
         PrefToggle::Autostart => prefs.get_autostart(),
         PrefToggle::RelaunchCrash => prefs.get_relaunch_crash(),
+        PrefToggle::LauncherUpdates => prefs.get_launcher_updates(),
     }
 }
 
