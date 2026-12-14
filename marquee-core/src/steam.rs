@@ -7,14 +7,13 @@ const MAX_ART_BYTES: u64 = 10 * 1024 * 1024;
 
 /// Ask Steam to start `appid`. Hands back the `cmd /c start` child, which exits
 /// as soon as Steam has the URL.
-pub fn launch(appid: u32) -> Result<Option<Child>, String> {
+pub(crate) fn launch(appid: u32) -> Result<Child, String> {
     let uri = format!("steam://rungameid/{appid}");
     // Only a hand-off to Steam (which starts the game), so no console for it.
     let mut cmd = Command::new(crate::launch::system32_exe("cmd.exe"));
     cmd.args(["/d", "/c", "start", "", &uri]);
     crate::launch::no_console(&mut cmd);
     cmd.spawn()
-        .map(Some)
         .map_err(|e| format!("Couldn't hand off to Steam: {e}"))
 }
 
@@ -397,7 +396,7 @@ fn library_key(p: &Path) -> PathBuf {
     PathBuf::from(k.trim_end_matches('\\'))
 }
 
-pub fn installed_games(extra_libraries: &[String]) -> Vec<InstalledGame> {
+fn libraries(extra_libraries: &[String]) -> Vec<PathBuf> {
     let mut libs: Vec<PathBuf> = Vec::new();
     if let Some(root) = steam_root() {
         if let Ok(text) = std::fs::read_to_string(root.join("steamapps").join("libraryfolders.vdf"))
@@ -418,8 +417,26 @@ pub fn installed_games(extra_libraries: &[String]) -> Vec<InstalledGame> {
         }
     });
 
+    libs
+}
+
+/// Resolve the installation again at launch. Imports can be years old and Steam
+/// can move a game to another library without changing its app ID.
+pub(crate) fn game_dir(appid: u32, extra_libraries: &[String]) -> Option<PathBuf> {
+    libraries(extra_libraries).into_iter().find_map(|lib| {
+        let apps = lib.join("steamapps");
+        let text = std::fs::read_to_string(apps.join(format!("appmanifest_{appid}.acf"))).ok()?;
+        let (id, _, dir) = parse_acf_fields(&text);
+        let dir = dir.filter(|d| id == Some(appid) && is_safe_installdir(d))?;
+        let common = apps.join("common").canonicalize().ok()?;
+        let root = common.join(dir).canonicalize().ok()?;
+        (root != common && root.starts_with(&common) && root.is_dir()).then_some(root)
+    })
+}
+
+pub fn installed_games(extra_libraries: &[String]) -> Vec<InstalledGame> {
     let mut games: Vec<InstalledGame> = Vec::new();
-    for lib in libs {
+    for lib in libraries(extra_libraries) {
         let steamapps = lib.join("steamapps");
         let Ok(rd) = std::fs::read_dir(&steamapps) else {
             continue;
@@ -445,7 +462,12 @@ pub fn installed_games(extra_libraries: &[String]) -> Vec<InstalledGame> {
             }
             let exe = installdir
                 .filter(|d| is_safe_installdir(d))
-                .map(|d| guess_exe(&steamapps.join("common").join(d)))
+                .map(|d| {
+                    guess_exe(
+                        &steamapps.join("common").join(d),
+                        &crate::appinfo::launch_paths(appid),
+                    )
+                })
                 .unwrap_or_default();
             games.push(InstalledGame {
                 appid,
@@ -538,39 +560,186 @@ fn vdf_values(text: &str, key: &str) -> Vec<String> {
     out
 }
 
-#[cfg(windows)]
-fn guess_exe(dir: &Path) -> String {
-    let mut best: Option<(u64, String)> = None;
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return String::new();
-    };
-    for entry in rd.flatten() {
-        let p = entry.path();
-        let is_exe = p
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
-        if !is_exe {
-            continue;
-        }
-        let Some(name) = p.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
-            continue;
-        };
-        let lower = name.to_lowercase();
-        if lower.starts_with("unins")
-            || lower.contains("crashhandler")
-            || lower.contains("crashreport")
-            || lower.contains("redist")
-            || lower.contains("dxsetup")
-        {
-            continue;
-        }
-        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-        if best.as_ref().is_none_or(|(s, _)| size > *s) {
-            best = Some((size, name));
+/// A launcher or redistributable can outlive the actual game. Never use it
+/// as evidence of gameplay, even if Steam lists it as a launch option.
+fn game_image(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".exe")
+        && !lower.starts_with("unins")
+        && ![
+            "launcher",
+            "bootstrapper",
+            "crashhandler",
+            "crashreport",
+            "crashpad",
+            "redist",
+            "dxsetup",
+            "setup.exe",
+            "easyanticheat",
+            "start_protected_game",
+            "unitycrash",
+            "steamservice",
+            "steamwebhelper",
+            "vc_redist",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+        && lower != "steam.exe"
+}
+
+fn guess_exe(dir: &Path, launch_paths: &[PathBuf]) -> String {
+    for rel in launch_paths {
+        if let Some(name) = rel.file_name().and_then(|n| n.to_str()) {
+            if game_image(name) && dir.join(rel).is_file() {
+                return name.into();
+            }
         }
     }
-    best.map(|(_, n)| n).unwrap_or_default()
+
+    binaries(dir)
+        .into_iter()
+        .next()
+        .and_then(|path| path.file_name()?.to_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// Size is a last resort when neither Steam nor the configured image
+/// identifies a game. These paths support tracking only, never ownership.
+pub(crate) fn tracking_paths(
+    appid: u32,
+    libraries: &[String],
+    image: Option<&str>,
+) -> Result<(PathBuf, Vec<PathBuf>), String> {
+    let root = game_dir(appid, libraries)
+        .ok_or("Steam game folder not found. Check the installation and Steam libraries.")?;
+    let paths = select_game_paths(&root, &crate::appinfo::launch_paths(appid), image);
+    if paths.is_empty() {
+        return Err(
+            "No Steam game executable found. Check the installation and game process.".into(),
+        );
+    }
+    Ok((root, paths))
+}
+
+fn installed_binary(root: &Path, candidate: &Path) -> Option<PathBuf> {
+    let path = candidate.canonicalize().ok()?;
+    (path.starts_with(root) && path.is_file() && game_image(path.file_name()?.to_str()?))
+        .then_some(path)
+}
+
+fn shipping_stub(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?.to_ascii_lowercase();
+    let base = name
+        .strip_suffix("-win64-shipping.exe")
+        .or_else(|| name.strip_suffix("-win32-shipping.exe"))?;
+    Some(format!("{base}.exe"))
+}
+
+fn select_game_paths(root: &Path, known: &[PathBuf], image: Option<&str>) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for rel in known {
+        if let Some(path) = installed_binary(root, &root.join(rel)) {
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+    }
+
+    let binaries = binaries(root);
+    let named = |p: &Path, name: &str| {
+        p.file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case(std::ffi::OsStr::new(name)))
+    };
+    // Imported images are often just the basename of a Steam launch path.
+    // In that case don't widen the search to other copies with the same name.
+    if let Some(image) = image.filter(|name| !paths.iter().any(|p| named(p, name))) {
+        paths.extend(
+            binaries
+                .iter()
+                .filter(|p| named(p, image))
+                .filter_map(|p| installed_binary(root, p)),
+        );
+    }
+    if paths.is_empty() {
+        return binaries
+            .iter()
+            .find_map(|p| installed_binary(root, p))
+            .into_iter()
+            .collect();
+    }
+
+    // Unreal's root stub can outlive the playable process. Only substitute
+    // a Shipping executable paired with a selected stub, regardless of size.
+    let mut shipping = Vec::new();
+    for binary in &binaries {
+        let Some(stub) = shipping_stub(binary) else {
+            continue;
+        };
+        if paths.iter().any(|p| named(p, &stub)) {
+            if let Some(path) = installed_binary(root, binary) {
+                shipping.push((stub, path));
+            }
+        }
+    }
+    paths.retain(|p| !shipping.iter().any(|(stub, _)| named(p, stub)));
+    for (_, path) in shipping {
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    paths
+}
+
+fn binaries(dir: &Path) -> Vec<PathBuf> {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    // Search breadth-first, preferring actual packaged
+    // binaries over root stubs. Bound work even for a broken manifest.
+    let mut dirs = std::collections::VecDeque::from([(dir.to_owned(), 0)]);
+    let mut found = Vec::new();
+    let mut remaining = 20_000usize;
+    while let Some((path, depth)) = dirs.pop_front() {
+        let Ok(entries) = std::fs::read_dir(path) else {
+            continue;
+        };
+        for entry in entries.take(remaining).flatten() {
+            remaining -= 1;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !game_image(&name) && !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                continue;
+            }
+            if meta.is_dir() {
+                if depth < 6
+                    && ![
+                        "engine",
+                        "_commonredist",
+                        "redist",
+                        "support",
+                        "content",
+                        "data",
+                    ]
+                    .contains(&name.to_ascii_lowercase().as_str())
+                {
+                    dirs.push_back((entry.path(), depth + 1));
+                }
+            } else if meta.is_file() {
+                found.push((
+                    name.to_ascii_lowercase().contains("-shipping"),
+                    meta.len(),
+                    entry.path(),
+                ));
+            }
+        }
+        if remaining == 0 {
+            break;
+        }
+    }
+    found.sort_unstable_by(|a, b| b.cmp(a));
+    found.into_iter().map(|(_, _, path)| path).collect()
 }
 
 fn download(url: &str, dest: &Path) -> Result<(), String> {
@@ -631,6 +800,71 @@ fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn game_paths_only_use_size_when_metadata_and_config_are_unusable() {
+        let dir = std::env::temp_dir().join(format!("marquee-steam-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        let root = dir.canonicalize().unwrap();
+        let official = root.join("bin").join("Game.exe");
+        let manual = root.join("Custom.exe");
+        let helper = root.join("LargeTool.exe");
+        std::fs::write(&official, [0; 8]).unwrap();
+        std::fs::write(root.join("Game.exe"), [0; 16]).unwrap();
+        std::fs::write(&manual, [0; 32]).unwrap();
+        std::fs::write(&helper, [0; 512]).unwrap();
+        std::fs::create_dir(root.join("Directory.exe")).unwrap();
+        let known = ["bin/Game.exe".into(), "Directory.exe".into()];
+        assert_eq!(
+            select_game_paths(&root, &known, Some("game.exe")),
+            std::slice::from_ref(&official)
+        );
+        assert_eq!(
+            select_game_paths(&root, &known, Some("custom.exe")),
+            [official, manual.clone()]
+        );
+        assert_eq!(select_game_paths(&root, &[], Some("Custom.exe")), [manual]);
+        assert_eq!(
+            select_game_paths(&root, &["Missing.exe".into()], Some("Stale.exe")),
+            [helper]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unreal_only_replaces_the_matching_stub_with_its_shipping_binary() {
+        let dir = std::env::temp_dir().join(format!("marquee-steam-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("Binaries/Win64")).unwrap();
+        let root = dir.canonicalize().unwrap();
+        let bin = root.join("Binaries").join("Win64");
+        let shipping = bin.join("Game-Win64-Shipping.exe");
+        std::fs::write(root.join("Game.exe"), [0; 16]).unwrap();
+        std::fs::write(bin.join("Other-Win64-Shipping.exe"), [0; 512]).unwrap();
+        std::fs::write(&shipping, [0; 32]).unwrap();
+        assert_eq!(
+            select_game_paths(&root, &["Game.exe".into()], Some("Game.exe")),
+            std::slice::from_ref(&shipping)
+        );
+        assert_eq!(select_game_paths(&root, &[], Some("game.exe")), [shipping]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn nested_game_beats_launcher_and_metadata_beats_size() {
+        let dir = std::env::temp_dir().join(format!("marquee-steam-{}", uuid::Uuid::new_v4()));
+        let bin = dir.join("Game/Binaries/Win64");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(dir.join("Launcher.exe"), [0; 512]).unwrap();
+        std::fs::write(bin.join("CrashReportClient.exe"), [0; 256]).unwrap();
+        std::fs::write(bin.join("Game-Win64-Shipping.exe"), [0; 64]).unwrap();
+        std::fs::write(dir.join("Real.exe"), [0; 32]).unwrap();
+        assert_eq!(guess_exe(&dir, &[]), "Game-Win64-Shipping.exe");
+        assert_eq!(
+            guess_exe(&dir, &["Launcher.exe".into(), "Real.exe".into()]),
+            "Real.exe"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn steam_tools_are_not_games() {

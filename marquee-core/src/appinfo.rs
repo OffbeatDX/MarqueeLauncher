@@ -1,4 +1,4 @@
-//! Reads per-game library-art metadata out of Steam's local `appcache/appinfo.vdf`:
+//! Reads Windows launch paths and per-game library-art metadata out of Steam's local `appcache/appinfo.vdf`:
 //! logo placement plus the hashed CDN paths (`<sha1>/<file>`) that newer titles
 //! publish their art under instead of the classic fixed URLs.
 //!
@@ -114,15 +114,59 @@ impl AppInfoCache {
         })
     }
 
-    fn get(&self, appid: u32) -> Option<LibraryAssets> {
+    fn get(&self, appid: u32) -> Option<Vec<(String, V)>> {
         let &(start, end) = self.offsets.get(&appid)?;
         let vdf = self.data.get(start..end)?;
-        let root = parse_map(&mut Cur::new(vdf), self.strings.as_deref(), 0)?;
-        assets_from_root(&root)
+        parse_map(&mut Cur::new(vdf), self.strings.as_deref(), 0)
     }
 }
 
 pub fn library_assets(appid: u32) -> Option<LibraryAssets> {
+    assets_from_root(&app_root(appid)?)
+}
+
+pub(crate) fn launch_paths(appid: u32) -> Vec<PathBuf> {
+    app_root(appid)
+        .as_deref()
+        .map(windows_launch_paths)
+        .unwrap_or_default()
+}
+
+fn windows_launch_paths(root: &[(String, V)]) -> Vec<PathBuf> {
+    use std::path::Component;
+    let Some(entries) = get(root, "appinfo")
+        .and_then(as_map)
+        .and_then(|m| get(m, "config"))
+        .and_then(as_map)
+        .and_then(|m| get(m, "launch"))
+        .and_then(as_map)
+    else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter_map(|(_, value)| {
+            let entry = as_map(value)?;
+            let os = get(entry, "config")
+                .and_then(as_map)
+                .and_then(|m| str_of(m, "oslist"));
+            if os.is_some_and(|s| {
+                !s.split(',')
+                    .any(|v| v.trim().eq_ignore_ascii_case("windows"))
+            }) {
+                return None;
+            }
+            let path = PathBuf::from(str_of(entry, "executable")?.trim().trim_matches('"'));
+            (path
+                .components()
+                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+                && path.extension()?.eq_ignore_ascii_case("exe"))
+            .then_some(path)
+        })
+        .collect()
+}
+
+fn app_root(appid: u32) -> Option<Vec<(String, V)>> {
     let root = crate::steam::steam_root()?;
     let path = root.join("appcache").join("appinfo.vdf");
     let meta = std::fs::metadata(&path).ok()?;
@@ -413,6 +457,33 @@ mod tests {
         f.extend_from_slice(vdf);
         f.extend_from_slice(&0u32.to_le_bytes()); // sentinel
         f
+    }
+
+    #[test]
+    fn only_relative_windows_launch_paths_are_candidates() {
+        let mut v = Vec::new();
+        for key in ["appinfo", "config", "launch"] {
+            map_open(&mut v, key);
+        }
+        for (i, exe, os) in [
+            ("0", "linux.exe", "linux"),
+            ("1", "../escape.exe", "windows"),
+            ("2", "Game/Binaries/Game.exe", "windows,macos"),
+            ("3", "setup.bat", "windows"),
+        ] {
+            map_open(&mut v, i);
+            node_str(&mut v, "executable", exe);
+            map_open(&mut v, "config");
+            node_str(&mut v, "oslist", os);
+            v.extend([8, 8]);
+        }
+        v.extend([8; 4]);
+        let file = v28_file(620, &v);
+        let cache = AppInfoCache::build(PathBuf::new(), file.len() as u64, None, file).unwrap();
+        assert_eq!(
+            windows_launch_paths(&cache.get(620).unwrap()),
+            [PathBuf::from("Game/Binaries/Game.exe")]
+        );
     }
 
     #[test]
