@@ -1,3 +1,4 @@
+use marquee_core::palette::readable_accent;
 use slint::{Color, Timer, TimerMode};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -18,6 +19,11 @@ pub(crate) fn register(apply: impl Fn(Color, Color) -> bool + 'static) {
     BUS.with(|bus| bus.register(apply));
 }
 
+fn readable(color: Color) -> Color {
+    let (r, g, b) = readable_accent((color.red(), color.green(), color.blue()));
+    Color::from_rgb_u8(r, g, b)
+}
+
 struct Bus {
     cur: Cell<(Color, Color)>,
     sinks: RefCell<Vec<Animator>>,
@@ -27,7 +33,7 @@ impl Bus {
     fn new() -> Self {
         let seed = (
             Color::from_rgb_u8(0x2e, 0xe6, 0xc8),
-            Color::from_rgb_u8(0x7b, 0x5c, 0xff),
+            Color::from_rgb_u8(0xa0, 0x89, 0xff),
         );
         Self {
             cur: Cell::new(seed),
@@ -36,6 +42,9 @@ impl Bus {
     }
 
     fn set(&self, a: Color, b: Color) {
+        // Older art caches store the original stops and bypass extraction.
+        // Correct them before starting a fade on either screen.
+        let (a, b) = (readable(a), readable(b));
         if (a, b) == self.cur.get() {
             return;
         }
@@ -157,6 +166,82 @@ fn lerp(a: Color, b: Color, t: f32) -> Color {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use slint::ComponentHandle;
+
+    fn assert_readable(a: Color, b: Color) {
+        let linear = |v: u8| {
+            let v = v as f32 / 255.0;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let luminance = |c: Color| {
+            0.2126 * linear(c.red()) + 0.7152 * linear(c.green()) + 0.0722 * linear(c.blue())
+        };
+        let (x, y) = (luminance(a), luminance(b));
+        let ratio = (x.max(y) + 0.05) / (x.min(y) + 0.05);
+        assert!(ratio >= 4.5, "{a:?} and {b:?} have contrast {ratio}");
+    }
+
+    #[test]
+    fn theme_labels_and_gradient_text_keep_contrast() {
+        i_slint_backend_testing::init_no_event_loop();
+        let app = crate::AppWindow::new().unwrap();
+        let theme = app.global::<crate::Theme>();
+        for dark in [false, true] {
+            theme.set_dark(dark);
+            let panel = if dark {
+                theme.get_surface2()
+            } else {
+                theme.get_bg_tint()
+            };
+            for label in [
+                theme.get_text3(),
+                theme.get_warning(),
+                theme.get_ok(),
+                theme.get_bad(),
+                theme.get_error_text(),
+                theme.get_favorite(),
+            ] {
+                assert_readable(label, panel);
+            }
+            let stops = [
+                theme.get_accent_a_base(),
+                theme.get_accent_b_base(),
+                readable(Color::from_rgb_u8(0, 0, 255)),
+                readable(Color::from_rgb_u8(255, 0, 0)),
+                readable(Color::from_rgb_u8(0, 255, 0)),
+                readable(Color::from_rgb_u8(0, 0, 0)),
+                Color::from_rgb_u8(255, 255, 255),
+            ];
+            // Check both gradient stops and intermediate colors in art fades.
+            for a in stops {
+                for b in stops {
+                    for step in 0..=16 {
+                        let color = lerp(a, b, step as f32 / 16.0);
+                        assert_readable(color, theme.get_text_on_accent());
+                        theme.set_accent_a(color);
+                        assert_readable(theme.get_accent_ink(), panel);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cached_stops_are_corrected_before_broadcast() {
+        let bus = Bus::new();
+        let blue = Color::from_rgb_u8(0, 0, 255);
+        let red = Color::from_rgb_u8(255, 0, 0);
+        bus.set(blue, red);
+        let (a, b) = bus.cur.get();
+        assert_eq!((a, b), (readable(blue), readable(red)));
+        assert!(a.red() > 0 && b.green() > 0);
+        bus.set(a, b);
+        assert_eq!(bus.cur.get(), (a, b));
+    }
 
     #[test]
     fn smooth_and_lerp_respect_endpoints_and_bounds() {

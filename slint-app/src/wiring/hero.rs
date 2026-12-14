@@ -5,13 +5,16 @@ use crate::{artcache, AppWindow, Theme};
 use slint::{Color, ComponentHandle, Image};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 // Decodes are full-window now (the banner is the backdrop), so fewer fit.
-const CACHE_CAP: usize = 8;
+const CACHE_CAP: usize = if cfg!(target_pointer_width = "32") {
+    4
+} else {
+    8
+};
 
 /// How long focus has to rest before the worker starts reading a banner. Longer than
 /// the fastest held-direction repeat (80 ms on a pad, 50 ms on a key), so the games
@@ -113,9 +116,6 @@ struct Job {
     epoch: u64,
     source: String,
     key: String,
-    /// Precomputed for the focused game (the UI thread already stat'd the source to
-    /// decide whether to blank the banner); computed on the worker for prefetches.
-    cache_key: Option<PathBuf>,
     target: u32,
 }
 
@@ -206,26 +206,22 @@ impl Worker {
                 epoch,
                 source,
                 key,
-                cache_key,
                 target,
             } = job;
             // Don't let a decode panic kill the worker — catch it and still post a
             // result so the banner doesn't stay blank.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let cache_key = cache_key.or_else(|| artcache::cache_key(&source, target));
-                let art = cache_key
-                    .as_deref()
-                    .and_then(|k| artcache::ensure_at(k, &source, target));
-                let accents = art.as_ref().and_then(|a| {
-                    a.accents.map(|(x, y)| {
-                        (
-                            Color::from_rgb_u8(x.0, x.1, x.2),
-                            Color::from_rgb_u8(y.0, y.1, y.2),
-                        )
-                    })
+                let Some((decoded, accents)) = crate::ui_model::cached_pixels(&source, target)
+                else {
+                    return (None, None);
+                };
+                let accents = accents.map(|(x, y)| {
+                    (
+                        Color::from_rgb_u8(x.0, x.1, x.2),
+                        Color::from_rgb_u8(y.0, y.1, y.2),
+                    )
                 });
-                let decoded = art.map(|a| Pixels::clone_from_slice(&a.rgba, a.width, a.height));
-                (decoded, accents)
+                (Some(decoded), accents)
             }));
             let (decoded, accents) = result.unwrap_or_else(|_| {
                 log::warn!("hero: banner decode panicked for {source}");
@@ -321,20 +317,20 @@ fn start_reveal(app: &AppWindow) {
     });
 }
 
-fn set_accent(_app: &AppWindow, a: Color, b: Color) {
+fn set_accent(a: Color, b: Color) {
     crate::accent::set(a, b);
 }
 
 fn reset_accent(app: &AppWindow) {
     let t = app.global::<Theme>();
-    crate::accent::set(t.get_accent_a_base(), t.get_accent_b_base());
+    set_accent(t.get_accent_a_base(), t.get_accent_b_base());
 }
 
 /// Show the accent extracted from `source`'s banner, or the theme's own until it
 /// has been read.
 fn apply_accent(app: &AppWindow, source: &str) {
     match ACCENTS.with(|m| m.borrow().get(source).copied()).flatten() {
-        Some((a, b)) => set_accent(app, a, b),
+        Some((a, b)) => set_accent(a, b),
         None => reset_accent(app),
     }
 }
@@ -359,29 +355,71 @@ pub(crate) fn install(app: &AppWindow, st: &State) {
     let cfg = st.cfg.clone();
     app.on_focus_changed(move || {
         if let Some(app) = app_weak.upgrade() {
+            crate::ui_model::refresh_covers();
             load_focused(&app, &view, &cfg);
         }
     });
 }
 
+/// Banners either side of focus that the boot prewarm decodes into the disk
+/// cache when missing. The rest of the library is decoded on demand as focus
+/// reaches it: a cold cache doesn't spend minutes of disk and CPU on art that
+/// may never be shown.
+const PREWARM_BANNERS: usize = 24;
+
 pub(crate) fn prewarm(app: &AppWindow, st: &State) {
-    let target = target_edge(app);
-    let c = st.cfg.borrow();
-    let banners: Vec<String> = c
-        .library
-        .games
+    let focused = app.get_focused_index().max(0) as usize;
+    let groups = prewarm_groups(
+        &st.cfg.borrow(),
+        &st.view.map.borrow(),
+        focused,
+        target_edge(app),
+    );
+    artcache::prewarm(groups);
+}
+
+/// What the boot prewarm decodes and what its sweep keeps. Every group names
+/// the whole library, so the sweep keeps entries for games not decoded now.
+fn prewarm_groups(
+    cfg: &Config,
+    map: &[usize],
+    focused: usize,
+    target: u32,
+) -> Vec<artcache::ArtGroup> {
+    let games = &cfg.library.games;
+    let (order, _) = marquee_core::library::warm_order(map, games.len(), focused);
+    let banners: Vec<String> = order
         .iter()
+        .filter_map(|&i| games.get(i))
         .map(|g| banner_path(g).to_string())
         .collect();
-    let covers: Vec<String> = c
-        .library
-        .games
+    let covers: Vec<String> = order
         .iter()
+        .filter_map(|&i| games.get(i))
         .map(|g| g.icon_path.clone())
         .collect();
-    // Covers must be in the eviction set too, or every prewarm would wipe the
-    // cover entries warm_covers just wrote.
-    artcache::prewarm(vec![(banners, target), (covers, COVER_MAX_EDGE)]);
+    vec![
+        artcache::ArtGroup {
+            sources: banners.clone(),
+            target,
+            decode_limit: PREWARM_BANNERS,
+            pinned: false,
+        },
+        // The second screen's now-playing banner reads its own 1600px entries.
+        artcache::ArtGroup {
+            sources: banners,
+            target: BANNER_MAX_EDGE,
+            decode_limit: 0,
+            pinned: false,
+        },
+        // Keep disk entries even for covers outside the resident window.
+        artcache::ArtGroup {
+            sources: covers,
+            target: COVER_MAX_EDGE,
+            decode_limit: 0,
+            pinned: true,
+        },
+    ]
 }
 
 pub(crate) fn invalidate_and_refresh(app: &AppWindow) {
@@ -394,6 +432,10 @@ pub(crate) fn invalidate_and_refresh(app: &AppWindow) {
     ACCENTS.with(|m| m.borrow_mut().clear());
     REVEAL.with(|r| r.borrow_mut().shown = STALE.to_string());
     app.invoke_focus_changed();
+}
+
+pub(super) fn cached_banner(app: &AppWindow, source: &str) -> Option<Image> {
+    lru_get(&format!("{source}|{}", target_edge(app))).and_then(|(img, has)| has.then_some(img))
 }
 
 fn target_edge(app: &AppWindow) -> u32 {
@@ -441,7 +483,6 @@ fn neighbour_jobs(app: &AppWindow, view: &View, cfg: &Config, target: u32, epoch
                 epoch,
                 source,
                 key,
-                cache_key: None,
                 target,
             })
         })
@@ -482,18 +523,13 @@ fn load_focused(app: &AppWindow, view: &Rc<View>, cfg: &Rc<RefCell<Config>>) {
         app.set_hero_banner(img);
         app.set_hero_has_banner(has);
         apply_accent(app, &source);
-        set_backdrop(app, &source, has.then(|| app.get_hero_banner()), SETTLE);
+        set_backdrop(app, &key, has.then(|| app.get_hero_banner()), SETTLE);
         return;
     }
 
     apply_accent(app, &source);
-    // Compute the cache key once and hand it to the worker — key_path stats the
-    // source's mtime, and doing it here and again in ensure() doubled the stats
-    // per focus change.
-    let cache_key = artcache::cache_key(&source, target);
-    if !cache_key.as_deref().is_some_and(|k| k.is_file()) {
-        app.set_hero_has_banner(false);
-    }
+    // Only the worker stats the source and probes the disk cache.
+    app.set_hero_has_banner(false);
     // The backdrop keeps the art it has until this game's is read (or turns
     // out to be missing); a reveal still waiting for another game is dropped.
     REVEAL.with(|r| {
@@ -507,7 +543,6 @@ fn load_focused(app: &AppWindow, view: &Rc<View>, cfg: &Rc<RefCell<Config>>) {
         epoch,
         source,
         key,
-        cache_key,
         target,
     });
     jobs.extend(neighbours);
@@ -535,7 +570,7 @@ fn finish(done: Done, app_weak: slint::Weak<AppWindow>) {
     }
     let img = decoded.map(Image::from_rgba8);
     // Superseded focus results still fill the cache: going back is then instant.
-    lru_put(key, img.clone().unwrap_or_default(), img.is_some());
+    lru_put(key.clone(), img.clone().unwrap_or_default(), img.is_some());
     if show != Some(cur_gen) {
         return;
     }
@@ -545,7 +580,7 @@ fn finish(done: Done, app_weak: slint::Weak<AppWindow>) {
     apply_accent(&app, &source);
     match img {
         Some(img) => {
-            set_backdrop(&app, &source, Some(img.clone()), Duration::ZERO);
+            set_backdrop(&app, &key, Some(img.clone()), Duration::ZERO);
             app.set_hero_banner(img);
             app.set_hero_has_banner(true);
         }
@@ -594,7 +629,6 @@ mod tests {
             epoch: 0,
             source: source.into(),
             key: source.into(),
-            cache_key: None,
             target: 0,
         }
     }
@@ -687,5 +721,46 @@ mod tests {
         let t0 = Instant::now();
         assert_eq!(w.next().source, "b-next");
         assert!(t0.elapsed() < SETTLE);
+    }
+
+    #[test]
+    fn prewarm_decodes_banners_near_focus_and_keeps_the_rest() {
+        let mut cfg = Config::default();
+        cfg.library.games = (0..40)
+            .map(|i| crate::config::GameEntry {
+                icon_path: format!("cover{i}.png"),
+                banner: (i % 2 == 0).then(|| format!("banner{i}.png")),
+                ..crate::config::GameEntry::default()
+            })
+            .collect();
+        let map: Vec<usize> = (0..40).collect();
+        let groups = prewarm_groups(&cfg, &map, 30, 1024);
+        assert_eq!(groups.len(), 3);
+
+        let near = &groups[0];
+        assert_eq!(near.target, 1024);
+        assert_eq!(near.decode_limit, PREWARM_BANNERS);
+        assert!(near.decode_limit < cfg.library.games.len());
+        // Focus first, then fanning out; a game without a banner falls back to
+        // its cover, as the hero does.
+        assert_eq!(
+            near.sources[..3],
+            ["banner30.png", "cover31.png", "cover29.png"]
+        );
+        assert_eq!(near.sources.len(), 40);
+
+        // The second screen's 1600px entries survive the sweep without a
+        // full-library decode.
+        let second = &groups[1];
+        assert_eq!(second.target, BANNER_MAX_EDGE);
+        assert_eq!(second.decode_limit, 0);
+        assert_eq!(second.sources, near.sources);
+
+        let covers = &groups[2];
+        assert_eq!(covers.target, COVER_MAX_EDGE);
+        assert_eq!(covers.decode_limit, 0);
+        assert!(covers.pinned && !near.pinned && !second.pinned);
+        assert_eq!(covers.sources.len(), 40);
+        assert_eq!(covers.sources[0], "cover30.png");
     }
 }

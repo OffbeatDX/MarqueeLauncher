@@ -3,6 +3,22 @@ pub type Rgb = (u8, u8, u8);
 const MAX_SAMPLES: usize = 6000;
 const BINS: usize = 36;
 
+/// Keep both gradient stops bright enough for the theme's dark button text.
+/// A floor on weighted sRGB survives interpolation across gradients and fades.
+/// The sRGB decoder is convex, so 150/255 guarantees relative luminance >= 0.30
+/// even for the darkest mix, leaving headroom for 8-bit rounding.
+pub fn readable_accent(rgb @ (r, g, b): Rgb) -> Rgb {
+    let luma = 0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32;
+    if luma >= 150.0 {
+        return rgb;
+    }
+    // Mix just enough white into the original hue. Round up so normalizing
+    // an already corrected cache entry leaves its bytes unchanged.
+    let white = (150.0 - luma) / (255.0 - luma);
+    let lift = |v: u8| (v as f32 + (255 - v) as f32 * white).ceil() as u8;
+    (lift(r), lift(g), lift(b))
+}
+
 /// Extracts a primary and secondary saturated accent pair from raw RGBA8 pixels.
 pub fn accents(raw_rgba: &[u8], w: u32, h: u32) -> Option<(Rgb, Rgb)> {
     accents_order(raw_rgba, w, h, false)
@@ -71,7 +87,7 @@ fn accents_order(raw: &[u8], w: u32, h: u32, bgra: bool) -> Option<(Rgb, Rgb)> {
 
     let a = hsl_to_rgb(hue, 0.72, 0.56);
     let b = hsl_to_rgb((hue + 38.0) % 360.0, 0.66, 0.62);
-    Some((a, b))
+    Some((readable_accent(a), readable_accent(b)))
 }
 
 fn rgb_to_hsl(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
@@ -114,6 +130,18 @@ fn hsl_to_rgb(h: f32, s: f32, l: f32) -> Rgb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_extracted_stops_are_ready_for_the_cache() {
+        for hue in (0..360).step_by(10) {
+            let (r, g, b) = hsl_to_rgb(hue as f32, 1.0, 0.5);
+            let (a, b) = accents(&[r, g, b, 255], 1, 1).unwrap();
+            assert_eq!(a, readable_accent(a));
+            assert_eq!(b, readable_accent(b));
+        }
+        let bright = (0x2e, 0xe6, 0xc8);
+        assert_eq!(readable_accent(bright), bright);
+    }
 
     #[test]
     fn solid_red_yields_warm_accent() {

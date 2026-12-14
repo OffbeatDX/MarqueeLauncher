@@ -1,274 +1,399 @@
-use crate::config::Config;
+use crate::artcache::{AccentPair, GRID_EDGES};
+pub(crate) use crate::artcache::{BANNER_MAX_EDGE, COVER_MAX_EDGE};
+use crate::config::{Config, GameEntry};
 use crate::state::View;
 use crate::AppWindow;
 use slint::{ComponentHandle, Image, Model, Rgba8Pixel, SharedPixelBuffer};
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-/// Decoded RGBA pixels. `Send`, so workers build it and the UI thread only wraps it
-/// in an `Image` (no copy).
 pub(crate) type Pixels = SharedPixelBuffer<Rgba8Pixel>;
 
-type Decoded = Option<Pixels>;
-type Results = Arc<Mutex<VecDeque<(Uuid, bool, Decoded)>>>;
+pub(crate) fn cached_pixels(path: &str, edge: u32) -> Option<(Pixels, Option<AccentPair>)> {
+    crate::artcache::ensure_into(path, edge, |w, h, reader| {
+        let mut pixels = Pixels::new(w, h);
+        reader.read_exact(pixels.make_mut_bytes()).ok()?;
+        Some(pixels)
+    })
+}
 
-/// How long one drain tick may spend turning decoded pixels into `Image`s.
+const SMALL: bool = cfg!(target_pointer_width = "32");
+const MAIN_LIMIT: usize = if SMALL { 31 } else { 63 };
+const FIRST: usize = marquee_core::library::FIRST_SCREEN_EACH_SIDE * 2 + 1;
+const GRID_LIMIT: usize = if SMALL { 512 } else { 1024 };
+const RESULTS: usize = if SMALL { 4 } else { 8 };
+const WORKERS: usize = if SMALL { 2 } else { 4 };
 const DRAIN_BUDGET: Duration = Duration::from_millis(4);
 const DRAIN_TICK: Duration = Duration::from_millis(16);
-/// The splash lifts after this even if the first screenful is still decoding.
 const SPLASH_MAX: Duration = Duration::from_secs(8);
 
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+struct Job {
+    epoch: u64,
+    id: Uuid,
+    path: String,
+    edge: u32,
+}
+
+#[derive(Default)]
+struct Queue {
+    jobs: VecDeque<Job>,
+    active: HashSet<Job>,
+    ready: VecDeque<(Job, Option<Pixels>)>,
+}
+
+impl Queue {
+    fn replace(&mut self, jobs: VecDeque<Job>, pending: &HashSet<Job>) {
+        self.ready.retain(|(j, _)| pending.contains(j));
+        self.jobs = jobs;
+        self.jobs
+            .retain(|j| !self.active.contains(j) && !self.ready.iter().any(|(r, _)| r == j));
+    }
+
+    fn take(&mut self) -> Option<Job> {
+        // Reserve a result slot before decoding so even simultaneous completions fit.
+        if self.ready.len() + self.active.len() >= RESULTS {
+            return None;
+        }
+        let job = self.jobs.pop_front()?;
+        self.active.insert(job.clone());
+        Some(job)
+    }
+}
+
+#[derive(Default)]
+struct Pool {
+    queue: Mutex<Queue>,
+    wake: Condvar,
+}
+
+impl Pool {
+    fn start() -> Arc<Self> {
+        let pool = Arc::new(Self::default());
+        let n = std::thread::available_parallelism()
+            .map_or(2, |n| n.get())
+            .min(WORKERS);
+        for _ in 0..n {
+            let worker = pool.clone();
+            std::thread::spawn(move || worker.run());
+        }
+        pool
+    }
+
+    fn run(&self) {
+        loop {
+            let job = {
+                let mut q = self.queue.lock().unwrap();
+                loop {
+                    if let Some(job) = q.take() {
+                        break job;
+                    }
+                    q = self.wake.wait(q).unwrap();
+                }
+            };
+            let pixels = std::panic::catch_unwind(|| cached_pixels(&job.path, job.edge))
+                .ok()
+                .flatten()
+                .map(|(px, _)| px);
+            let mut q = self.queue.lock().unwrap();
+            q.active.remove(&job);
+            q.ready.push_back((job, pixels));
+        }
+    }
+}
+
+struct Resident {
+    hint: usize,
+    job: Job,
+    failed: bool,
+}
+
 struct WarmState {
-    gen: u64,
-    done: usize,
-    total: usize,
-    /// Covers of the first screenful still to arrive; the splash lifts at zero.
-    first_left: usize,
-    pending: VecDeque<(Uuid, bool, Decoded)>,
-    cfg: Option<Rc<RefCell<Config>>>,
-    view: Option<Rc<View>>,
-    drain: Option<slint::Timer>,
-    cancel: Option<Arc<AtomicBool>>,
+    app: slint::Weak<AppWindow>,
+    view: std::rc::Weak<View>,
+    cfg: std::rc::Weak<RefCell<Config>>,
+    epoch: u64,
+    grid: (usize, usize),
+    // Source hints are validated against UUID after a move or deletion.
+    resident: HashMap<Uuid, Resident>,
+    pending: HashSet<Job>,
+    first: HashSet<Uuid>,
+    drain: slint::Timer,
+    refresh: slint::Timer,
 }
 
 thread_local! {
-    static WARM: RefCell<WarmState> = const {
-        RefCell::new(WarmState {
-            gen: 0,
-            done: 0,
-            total: 0,
-            first_left: 0,
-            pending: VecDeque::new(),
-            cfg: None,
-            view: None,
-            drain: None,
-            cancel: None,
-        })
-    };
-}
-
-/// True while a warm run is still patching covers into the library. The marquee
-/// window keeps requesting redraws while this holds, so covers that arrive after
-/// the splash has lifted still paint there.
-pub(crate) fn covers_streaming() -> bool {
-    WARM.with(|w| w.borrow().view.is_some())
-}
-
-thread_local! {
+    static WARM: RefCell<Option<WarmState>> = const { RefCell::new(None) };
+    static POOL: std::cell::OnceCell<Arc<Pool>> = const { std::cell::OnceCell::new() };
     static ON_WARM_START: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
 }
 
-/// Run `f` each time a warm run starts streaming covers, so the marquee can
-/// start its redraw tick then rather than at its next slow poll.
+pub(crate) fn covers_streaming() -> bool {
+    WARM.with(|w| w.borrow().as_ref().is_some_and(|s| !s.pending.is_empty()))
+}
+
 pub(crate) fn on_warm_start(f: impl Fn() + 'static) {
     ON_WARM_START.with(|h| *h.borrow_mut() = Some(Rc::new(f)));
 }
 
-fn warm_order(map: &[usize], total: usize, focused: i32) -> (Vec<usize>, usize) {
-    marquee_core::library::warm_order(map, total, focused.max(0) as usize)
+/// The carousel gets full-size covers. The grid uses smaller thumbnails,
+/// capping its own RGBA at 32 MiB on x86 or 64 MiB on larger targets.
+/// Walk only the visible neighbourhood, even with a huge filtered library.
+fn window(map: &[usize], focused: usize, grid: (usize, usize)) -> Vec<(usize, u32)> {
+    if map.is_empty() {
+        return Vec::new();
+    }
+    let focus = focused.min(map.len() - 1);
+    let mut main = vec![map[focus]];
+    for distance in 1..MAIN_LIMIT.min(map.len()) {
+        if let Some(&s) = map.get(focus + distance) {
+            main.push(s);
+        }
+        if let Some(i) = focus.checked_sub(distance) {
+            main.push(map[i]);
+        }
+        if main.len() >= MAIN_LIMIT {
+            main.truncate(MAIN_LIMIT);
+            break;
+        }
+    }
+    let first = FIRST.min(main.len());
+    let mut out: Vec<_> = main[..first].iter().map(|&s| (s, COVER_MAX_EDGE)).collect();
+    let end = grid.1.min(map.len());
+    let start = grid.0.min(end);
+    let edge = if end - start > GRID_LIMIT / 4 {
+        GRID_EDGES[0]
+    } else {
+        GRID_EDGES[1]
+    };
+    let start = start + (end - start).saturating_sub(GRID_LIMIT) / 2;
+    for &s in map[start..end].iter().take(GRID_LIMIT) {
+        if !main.contains(&s) {
+            out.push((s, edge));
+        }
+    }
+    out.extend(main[first..].iter().map(|&s| (s, COVER_MAX_EDGE)));
+    out
 }
 
 pub(crate) fn warm_covers(app: &AppWindow, view: &Rc<View>, cfg: &Rc<RefCell<Config>>) {
-    let (total, first_n, jobs): (usize, usize, VecDeque<(Uuid, bool, String)>) = {
-        let c = cfg.borrow();
-        let total = c.library.games.len();
-        let (order, first_n) = warm_order(&view.map.borrow(), total, app.get_focused_index());
-        let jobs = order
-            .into_iter()
-            .enumerate()
-            .map(|(k, i)| {
-                let g = &c.library.games[i];
-                (g.id, k < first_n, g.icon_path.clone())
-            })
-            .collect();
-        (total, first_n, jobs)
-    };
-
-    let cancel = Arc::new(AtomicBool::new(false));
-    let my_gen = WARM.with(|w| {
-        let mut w = w.borrow_mut();
-        // A superseded run's workers would keep decoding into an orphaned buffer the
-        // drain timer never reads — tell them to stop.
-        if let Some(prev) = w.cancel.replace(cancel.clone()) {
-            prev.store(true, Ordering::Relaxed);
-        }
-        w.gen = w.gen.wrapping_add(1);
-        w.done = 0;
-        w.total = total;
-        w.first_left = first_n;
-        w.pending.clear();
-        w.cfg = Some(cfg.clone());
-        w.view = Some(view.clone());
-        w.drain = None;
-        w.gen
+    WARM.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let epoch = slot.as_ref().map_or(1, |s| s.epoch.wrapping_add(1));
+        let grid = slot.as_ref().map_or((0, 0), |s| s.grid);
+        *slot = Some(WarmState {
+            app: app.as_weak(),
+            view: Rc::downgrade(view),
+            cfg: Rc::downgrade(cfg),
+            epoch,
+            grid,
+            resident: HashMap::new(),
+            pending: HashSet::new(),
+            first: HashSet::new(),
+            drain: slint::Timer::default(),
+            refresh: slint::Timer::default(),
+        });
     });
-
-    if total == 0 {
-        app.set_warming(false);
-        WARM.with(|w| {
-            let mut w = w.borrow_mut();
-            w.view = None;
-            w.cfg = None;
-        });
-        return;
-    }
-    if first_n == 0 {
-        // Everything is filtered out: nothing on screen to wait for.
-        app.set_warming(false);
-    }
-
-    let results: Results = Arc::new(Mutex::new(VecDeque::with_capacity(total)));
-    // Workers pop from the front, so covers nearest the focused tile decode first.
-    let queue = Arc::new(Mutex::new(jobs));
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(total)
-        .min(8);
-    for _ in 0..workers {
-        let queue = queue.clone();
-        let results = results.clone();
-        let cancel = cancel.clone();
-        std::thread::spawn(move || loop {
-            if cancel.load(Ordering::Relaxed) {
-                break;
-            }
-            let job = queue
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .pop_front();
-            let Some((id, is_first, path)) = job else {
-                break;
-            };
-            // Covers go through the disk art cache (keyed source+mtime+edge) so a
-            // reboot re-reads raw RGBA instead of re-decoding every source image.
-            let decoded =
-                std::panic::catch_unwind(|| crate::artcache::ensure(&path, COVER_MAX_EDGE))
-                    .unwrap_or(None)
-                    .map(|art| Pixels::clone_from_slice(&art.rgba, art.width, art.height));
-            results
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push_back((id, is_first, decoded));
-        });
-    }
-
-    let timer = slint::Timer::default();
-    {
-        let app_weak = app.as_weak();
-        let results = results.clone();
-        timer.start(slint::TimerMode::Repeated, DRAIN_TICK, move || {
-            drain_covers(my_gen, &results, &app_weak);
-        });
-    }
-    WARM.with(|w| w.borrow_mut().drain = Some(timer));
-
-    let app_weak = app.as_weak();
-    slint::Timer::single_shot(SPLASH_MAX, move || {
-        if WARM.with(|w| w.borrow().gen == my_gen) {
-            if let Some(app) = app_weak.upgrade() {
+    if app.get_warming() {
+        let weak = app.as_weak();
+        slint::Timer::single_shot(SPLASH_MAX, move || {
+            if let Some(app) = weak.upgrade() {
                 app.set_warming(false);
             }
-        }
-    });
-
-    if let Some(f) = ON_WARM_START.with(|h| h.borrow().clone()) {
-        f();
+        });
     }
+    refresh_covers();
 }
 
-fn drain_covers(my_gen: u64, results: &Results, app_weak: &slint::Weak<AppWindow>) {
-    let pair = WARM.with(|w| {
-        let w = w.borrow();
-        if w.gen == my_gen {
-            w.view.clone().zip(w.cfg.clone())
-        } else {
-            None
-        }
-    });
-    let Some((view, cfg)) = pair else { return };
-
-    let mut ready = {
-        let mut q = results
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        q.drain(..).collect::<VecDeque<_>>()
-    };
-    WARM.with(|w| {
-        let mut w = w.borrow_mut();
-        if w.gen == my_gen {
-            w.pending.append(&mut ready);
-        }
-    });
-
-    // Apply as many covers as fit in the budget rather than a fixed count, so fast
-    // disk-cache reads aren't held back by the tick rate. Always applies at least one.
-    let start = Instant::now();
-    let mut n = 0;
-    let mut first_hits = 0;
-    loop {
-        let next = WARM.with(|w| {
-            let mut w = w.borrow_mut();
-            (w.gen == my_gen).then(|| w.pending.pop_front()).flatten()
-        });
-        let Some((id, is_first, decoded)) = next else {
-            break;
-        };
-        n += 1;
-        if is_first {
-            first_hits += 1;
-        }
-        if let Some(px) = decoded {
-            let source_i = cfg.borrow().library.games.iter().position(|g| g.id == id);
-            if let Some(source_i) = source_i {
-                patch_cover(&view, source_i, Image::from_rgba8(px));
+/// Rebuilds can run with the config borrowed, before the final focus is set.
+/// Coalesce all viewport and row changes until the next event-loop turn.
+pub(crate) fn refresh_covers() {
+    WARM.with(|slot| {
+        if let Some(s) = slot.borrow().as_ref() {
+            if !s.refresh.running() {
+                s.refresh
+                    .start(slint::TimerMode::SingleShot, Duration::ZERO, replan);
             }
         }
-        if start.elapsed() >= DRAIN_BUDGET {
-            break;
-        }
-    }
-    if n == 0 {
-        return;
-    }
-
-    let (first_done, finished) = WARM.with(|w| {
-        let mut w = w.borrow_mut();
-        if w.gen != my_gen {
-            return (false, false);
-        }
-        let had_first = w.first_left > 0;
-        w.first_left = w.first_left.saturating_sub(first_hits);
-        w.done += n;
-        (had_first && w.first_left == 0, w.done >= w.total)
     });
-    if first_done || finished {
-        if let Some(app) = app_weak.upgrade() {
+}
+
+/// An editor save can replace the bytes at the same path. Reject late
+/// results from before that edit without invalidating the entire carousel.
+pub(crate) fn invalidate_cover(id: Uuid) {
+    WARM.with(|slot| {
+        if let Some(s) = slot.borrow_mut().as_mut() {
+            if let Some(old) = s.resident.remove(&id) {
+                s.pending.remove(&old.job);
+                s.first.remove(&id);
+            }
+            s.epoch = s.epoch.wrapping_add(1);
+        }
+    });
+    refresh_covers();
+}
+
+pub(crate) fn set_marquee_cover_range(first: i32, end: i32) {
+    WARM.with(|slot| {
+        if let Some(s) = slot.borrow_mut().as_mut() {
+            s.grid = (first.max(0) as usize, end.max(0) as usize);
+        }
+    });
+    refresh_covers();
+}
+
+fn replan() {
+    let streaming = WARM.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let s = slot.as_mut()?;
+        let (app, view, cfg) = (s.app.upgrade()?, s.view.upgrade()?, s.cfg.upgrade()?);
+        let c = cfg.borrow();
+        let games = &c.library.games;
+        let order = window(
+            &view.map.borrow(),
+            app.get_focused_index().max(0) as usize,
+            s.grid,
+        );
+        let mut old = std::mem::take(&mut s.resident);
+        let mut jobs = VecDeque::new();
+        s.first.clear();
+        let in_progress = std::mem::take(&mut s.pending);
+        for (rank, (i, edge)) in order.into_iter().enumerate() {
+            let Some(g) = games.get(i).filter(|g| !g.icon_path.trim().is_empty()) else {
+                continue;
+            };
+            let previous = old.remove(&g.id).filter(|r| r.job.path == g.icon_path);
+            let job = Job {
+                epoch: previous.as_ref().map_or(s.epoch, |r| r.job.epoch),
+                id: g.id,
+                path: g.icon_path.clone(),
+                edge,
+            };
+            // Keep a smaller thumbnail visible while upgrading to the carousel
+            // size. Release larger images on downgrade to respect the RAM cap.
+            let upgrading = previous.as_ref().is_some_and(|r| r.job.edge < edge);
+            let prev = previous.filter(|r| r.job == job);
+            // Retry unreadable art only once it leaves and re-enters the window.
+            let failed = prev.as_ref().is_some_and(|r| r.failed);
+            s.resident.insert(
+                g.id,
+                Resident {
+                    hint: i,
+                    job: job.clone(),
+                    failed,
+                },
+            );
+            if failed
+                || (prev.is_some()
+                    && !in_progress.contains(&job)
+                    && view.games.row_data(i).is_some_and(|row| row.has_cover))
+            {
+                continue;
+            }
+            if prev.is_none() && !upgrading {
+                patch_cover(&view, i, None);
+            }
+            if rank < FIRST {
+                s.first.insert(g.id);
+            }
+            s.pending.insert(job.clone());
+            jobs.push_back(job);
+        }
+        for (id, old) in old {
+            if let Some(i) = source_of(games, id, old.hint) {
+                patch_cover(&view, i, None);
+            }
+        }
+        if s.first.is_empty() {
             app.set_warming(false);
         }
-    }
-    if finished {
-        WARM.with(|w| {
-            let mut w = w.borrow_mut();
-            w.view = None;
-            w.cfg = None;
-            w.pending.clear();
-            if let Some(t) = w.drain.as_ref() {
-                t.stop();
-            }
+        POOL.with(|slot| {
+            let pool = if jobs.is_empty() {
+                let Some(pool) = slot.get() else { return };
+                pool
+            } else {
+                slot.get_or_init(Pool::start)
+            };
+            pool.queue.lock().unwrap().replace(jobs, &s.pending);
+            pool.wake.notify_all();
         });
+        if s.pending.is_empty() {
+            s.drain.stop();
+        } else if !s.drain.running() {
+            s.drain
+                .start(slint::TimerMode::Repeated, DRAIN_TICK, drain_covers);
+            return Some(true);
+        }
+        Some(false)
+    });
+    if streaming == Some(true) {
+        if let Some(f) = ON_WARM_START.with(|h| h.borrow().clone()) {
+            f();
+        }
     }
 }
 
-fn patch_cover(view: &View, source_i: usize, cover: Image) {
+fn drain_covers() {
+    WARM.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(s) = slot.as_mut() else { return };
+        let (Some(app), Some(view), Some(cfg)) =
+            (s.app.upgrade(), s.view.upgrade(), s.cfg.upgrade())
+        else {
+            s.drain.stop();
+            return;
+        };
+        let start = Instant::now();
+        loop {
+            let result = POOL.with(|slot| {
+                let pool = slot.get()?;
+                let result = pool.queue.lock().unwrap().ready.pop_front();
+                if result.is_some() {
+                    pool.wake.notify_one();
+                }
+                result
+            });
+            let Some((job, pixels)) = result else { break };
+            if s.pending.remove(&job) {
+                s.first.remove(&job.id);
+                if let Some(px) = pixels {
+                    let c = cfg.borrow();
+                    let games = &c.library.games;
+                    if let Some(i) = matching_source(games, &job, s.resident[&job.id].hint) {
+                        patch_cover(&view, i, Some(Image::from_rgba8(px)));
+                    }
+                } else if let Some(entry) = s.resident.get_mut(&job.id) {
+                    entry.failed = true;
+                }
+            }
+            if start.elapsed() >= DRAIN_BUDGET {
+                break;
+            }
+        }
+        if s.first.is_empty() {
+            app.set_warming(false);
+        }
+        if s.pending.is_empty() {
+            s.drain.stop();
+        }
+    });
+}
+
+fn matching_source(games: &[GameEntry], job: &Job, hint: usize) -> Option<usize> {
+    source_of(games, job.id, hint).filter(|&i| games[i].icon_path == job.path)
+}
+
+fn patch_cover(view: &View, source_i: usize, cover: Option<Image>) {
     if let Some(mut g) = view.games.row_data(source_i) {
-        g.cover = cover;
-        g.has_cover = true;
+        if !g.has_cover && cover.is_none() {
+            return;
+        }
+        g.has_cover = cover.is_some();
+        g.cover = cover.unwrap_or_default();
         view.games.set_row_data(source_i, g.clone());
         if let Some(d) = view.display_of(source_i) {
             view.model.set_row_data(d as usize, g);
@@ -276,8 +401,14 @@ fn patch_cover(view: &View, source_i: usize, cover: Image) {
     }
 }
 
-pub(crate) const COVER_MAX_EDGE: u32 = 512;
-pub(crate) const BANNER_MAX_EDGE: u32 = 1600;
+/// Where game `id` sits in `games`: `hint` when it still holds that game,
+/// else found by a scan (the library changed since the hint was taken).
+pub(crate) fn source_of(games: &[GameEntry], id: Uuid, hint: usize) -> Option<usize> {
+    if games.get(hint).is_some_and(|g| g.id == id) {
+        return Some(hint);
+    }
+    games.iter().position(|g| g.id == id)
+}
 
 pub(crate) fn cached_to_pixels(art: crate::artcache::CachedArt) -> Pixels {
     Pixels::clone_from_slice(&art.rgba, art.width, art.height)
@@ -287,42 +418,117 @@ pub(crate) fn decode_rgba(path: &str, max_edge: u32) -> Option<Pixels> {
     crate::artcache::decode_rgba(path, max_edge).map(cached_to_pixels)
 }
 
-pub(crate) fn load_image(path: &str, max_edge: u32) -> (Image, bool) {
-    match decode_rgba(path, max_edge) {
-        Some(px) => (Image::from_rgba8(px), true),
-        None => (Image::default(), false),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn warm_order_starts_at_focus_and_fans_out() {
-        let map: Vec<usize> = (0..6).collect();
-        let (order, first) = warm_order(&map, 6, 2);
-        assert_eq!(order, vec![2, 3, 1, 4, 0, 5]);
-        assert_eq!(first, 6);
+    fn game(n: u128) -> GameEntry {
+        GameEntry {
+            id: Uuid::from_u128(n),
+            ..GameEntry::default()
+        }
     }
 
     #[test]
-    fn warm_order_follows_display_then_hidden() {
-        // Display shows sources 4, 1, 3 (sorted/filtered); 0 and 2 are hidden.
-        let (order, first) = warm_order(&[4, 1, 3], 5, 0);
-        assert_eq!(order, vec![4, 1, 3, 0, 2]);
-        assert_eq!(first, 3);
+    fn source_of_trusts_a_valid_hint_and_rescans_a_stale_one() {
+        let games: Vec<GameEntry> = (1..=4).map(game).collect();
+        assert_eq!(source_of(&games, Uuid::from_u128(3), 2), Some(2));
+        // A game was removed ahead of it: the hint now names its neighbour.
+        let shifted: Vec<GameEntry> = [1, 2, 4].into_iter().map(game).collect();
+        assert_eq!(source_of(&shifted, Uuid::from_u128(4), 3), Some(2));
+        assert_eq!(source_of(&shifted, Uuid::from_u128(2), 7), Some(1));
+        assert_eq!(source_of(&shifted, Uuid::from_u128(3), 2), None);
+        assert_eq!(source_of(&[], Uuid::from_u128(1), 0), None);
     }
 
     #[test]
-    fn warm_order_caps_first_screen_and_clamps_focus() {
-        let map: Vec<usize> = (0..100).collect();
-        let (order, first) = warm_order(&map, 100, 500);
-        assert_eq!(order.len(), 100);
-        assert_eq!(order[0], 99);
-        assert_eq!(first, marquee_core::library::FIRST_SCREEN_EACH_SIDE * 2 + 1);
-        let (order, first) = warm_order(&[], 3, 0);
-        assert_eq!(order, vec![0, 1, 2]);
-        assert_eq!(first, 0);
+    fn late_result_follows_a_move_but_never_a_replacement_or_changed_path() {
+        let job = Job {
+            id: Uuid::from_u128(2),
+            path: "old.png".into(),
+            epoch: 1,
+            edge: 512,
+        };
+        let mut games = vec![game(2), game(1)];
+        games[0].icon_path = job.path.clone();
+        assert_eq!(matching_source(&games, &job, 1), Some(0));
+        games[0].icon_path = "new.png".into();
+        assert_eq!(matching_source(&games, &job, 0), None);
+        games.remove(0);
+        games[0].icon_path = job.path.clone();
+        assert_eq!(matching_source(&games, &job, 0), None);
+    }
+
+    #[test]
+    fn eviction_releases_both_models_without_resetting_selection() {
+        let view = View::new(crate::state::SortMode::Manual);
+        view.games.push(crate::Game {
+            selected: true,
+            ..Default::default()
+        });
+        view.rebuild();
+        patch_cover(&view, 0, Some(Image::default()));
+        assert!(view.model.row_data(0).unwrap().has_cover);
+        patch_cover(&view, 0, None);
+        for model in [&view.games, &view.model] {
+            let row = model.row_data(0).unwrap();
+            assert!(!row.has_cover);
+            assert!(row.selected);
+        }
+    }
+
+    #[test]
+    fn bounded_windows_prioritize_focus_and_the_visible_grid() {
+        let map: Vec<_> = (0..10000).rev().collect();
+        let wanted = window(&map, 40, (800, 900));
+        assert_eq!(&wanted[..3], &[(9959, 512), (9958, 512), (9960, 512)]);
+        assert_eq!(wanted[FIRST], (map[800], 256));
+        assert_eq!(wanted.len(), MAIN_LIMIT + 100);
+        assert!(window(&[], 3, (0, 10)).is_empty());
+        assert_eq!(
+            window(&[4, 1, 3], 500, (0, 3)),
+            vec![(3, 512), (1, 512), (4, 512)]
+        );
+        let far = window(&map, 9000, (0, usize::MAX));
+        assert!(far.len() <= MAIN_LIMIT + GRID_LIMIT);
+        assert!(!far.iter().any(|&(i, _)| i == map[40]));
+        let bytes: u64 = far
+            .iter()
+            .map(|&(_, edge)| u64::from(edge).pow(2) * 4)
+            .sum();
+        assert!(bytes <= (if SMALL { 63 } else { 127 }) * 1024 * 1024);
+    }
+
+    #[test]
+    fn replaces_queued_work_without_duplicating_active_or_ready_jobs() {
+        let jobs: VecDeque<_> = (0..RESULTS + 2)
+            .map(|i| Job {
+                epoch: 1,
+                id: Uuid::from_u128(i as u128),
+                path: format!("{i}.png"),
+                edge: 512,
+            })
+            .collect();
+        let mut q = Queue {
+            jobs: jobs.clone(),
+            ..Queue::default()
+        };
+        for _ in 0..RESULTS {
+            assert!(q.take().is_some());
+        }
+        assert!(q.take().is_none());
+        let done = jobs[0].clone();
+        q.active.remove(&done);
+        q.ready.push_back((done, None));
+        assert!(q.take().is_none());
+        q.replace(jobs.clone(), &jobs.iter().cloned().collect());
+        assert_eq!(q.jobs.len(), 2);
+        let last = jobs.back().unwrap().clone();
+        q.replace(
+            VecDeque::from([last.clone()]),
+            &HashSet::from([last.clone()]),
+        );
+        assert!(q.ready.is_empty());
+        assert_eq!(q.take(), Some(last));
     }
 }

@@ -6,13 +6,15 @@
 //! (Steam art is a network round-trip per game) and attached in one batch.
 
 use crate::config::{Config, GameEntry};
-use crate::state::{mutate_library, mutate_settings, State};
+use crate::state::{mutate_library, mutate_settings, State, View};
 use crate::steam::InstalledGame;
 use crate::ui_model::*;
 use crate::{AppWindow, SteamImportRow, SteamState, ToastKind};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::mpsc;
+use std::time::Duration;
 use uuid::Uuid;
 
 struct Item {
@@ -23,8 +25,8 @@ struct Item {
 
 thread_local! {
     static ITEMS: RefCell<Vec<Item>> = const { RefCell::new(Vec::new()) };
-    // Bumped on every (re)scan and on confirm; async workers capture it and bail if
-    // it has moved on, so a stale scan or art batch never clobbers newer state.
+    // Only the latest scan may replace the candidate list. Imported games
+    // remain eligible for art across rescans, subject to the UUID/AppID check.
     static GEN: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -275,87 +277,155 @@ pub(crate) fn install(app: &AppWindow, st: &State) {
                 ),
             );
 
-            // Fetch cover/banner art off-thread (a network round-trip per game). Only
-            // Send data (game UUIDs + appids) crosses the thread boundary; the patch
-            // back into the library stays valid even across subsequent reorders/deletes.
-            let jobs: Vec<(String, u32)> = jobs
-                .into_iter()
-                .map(|(id, appid)| (id.to_string(), appid))
-                .collect();
-            let aw = app.as_weak();
+            // A bounded channel keeps cached imports from flooding the UI.
+            let (tx, rx) = mpsc::sync_channel(ART_BATCH * 2);
             std::thread::spawn(move || {
-                for (game_id, appid) in jobs {
+                for (id, appid) in jobs {
                     if let Ok((cover, banner)) = crate::steam::fetch_art(appid) {
-                        let awi = aw.clone();
-                        let _ = slint::invoke_from_event_loop(move || {
-                            let Some(app) = awi.upgrade() else { return };
-                            app.global::<SteamState>().invoke_art_fetched(
-                                game_id.into(),
-                                appid as i32,
-                                cover.into(),
-                                banner.unwrap_or_default().into(),
-                            );
-                        });
+                        if tx
+                            .send(Art {
+                                id,
+                                appid,
+                                cover,
+                                banner: banner.unwrap_or_default(),
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
                 }
             });
+            drain_art(app.as_weak(), view.clone(), cfg.clone(), rx, ART_INTERVAL);
         });
     }
+}
 
-    // Patch fetched Steam art back into an imported game (mirrors editors.rs's
-    // steam-art-fetched, without the per-game toast).
-    {
-        let app_weak = app.as_weak();
-        let cfg = cfg.clone();
-        let view = view.clone();
-        app.global::<SteamState>()
-            .on_art_fetched(move |game_id, appid, cover, banner| {
-                let Some(app) = app_weak.upgrade() else {
-                    return;
-                };
-                let Ok(id) = Uuid::parse_str(game_id.as_str()) else {
-                    return;
-                };
-                let appid = appid as u32;
-                let needs_patch =
-                    cfg.borrow().library.games.iter().any(|g| {
-                        g.id == id && g.steam_appid == appid && g.icon_path.trim().is_empty()
-                    });
-                if !needs_patch {
-                    return;
-                }
-                let mut patched_idx = None;
-                finish_save(
-                    Some(&app),
-                    "library",
-                    mutate_library(&cfg, |c| {
-                        patched_idx = crate::wiring::editors::patch_steam_art(
-                            &mut c.library.games,
-                            id,
-                            appid,
-                            &cover,
-                            &banner,
-                        );
-                    }),
-                );
-                let Some(gi) = patched_idx else {
-                    return;
-                };
-                if let Some(g) = cfg.borrow().library.games.get(gi).cloned() {
-                    if gi < view.games.row_count() {
-                        view.update_row(gi, to_ui_game(&cfg.borrow(), &g, false));
-                    }
-                }
-                if view.display_of(gi) == Some(app.get_focused_index()) {
-                    crate::wiring::hero::invalidate_and_refresh(&app);
-                }
-            });
+const ART_BATCH: usize = 32;
+const ART_INTERVAL: Duration = Duration::from_secs(1);
+
+struct Art {
+    id: Uuid,
+    appid: u32,
+    cover: String,
+    banner: String,
+}
+
+fn patch_batch(games: &mut [GameEntry], batch: Vec<Art>) -> Vec<usize> {
+    let mut by_id: std::collections::HashMap<_, _> = batch.into_iter().map(|a| (a.id, a)).collect();
+    let mut patched = Vec::new();
+    for (i, game) in games.iter_mut().enumerate() {
+        let Some(art) = by_id.remove(&game.id) else {
+            continue;
+        };
+        if art.cover.is_empty() && (art.banner.is_empty() || game.banner.is_some()) {
+            continue;
+        }
+        if crate::wiring::editors::patch_steam_art(
+            std::slice::from_mut(game),
+            art.id,
+            art.appid,
+            &art.cover,
+            &art.banner,
+        )
+        .is_some()
+        {
+            patched.push(i);
+        }
     }
+    patched
+}
+
+fn drain_art(
+    app: slint::Weak<AppWindow>,
+    view: Rc<View>,
+    cfg: Rc<RefCell<Config>>,
+    rx: mpsc::Receiver<Art>,
+    delay: Duration,
+) {
+    slint::Timer::single_shot(delay, move || {
+        let Some(window) = app.upgrade() else { return };
+        let mut batch = Vec::new();
+        let mut done = false;
+        while batch.len() < ART_BATCH {
+            match rx.try_recv() {
+                Ok(art) => batch.push(art),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    done = true;
+                    break;
+                }
+            }
+        }
+        // Let cached imports catch up one batch per frame. Network-bound
+        // imports can accumulate updates for a second between snapshots.
+        let next = if batch.len() == ART_BATCH {
+            Duration::from_millis(16)
+        } else {
+            ART_INTERVAL
+        };
+        if !batch.is_empty() {
+            let patched = patch_batch(&mut cfg.borrow_mut().library.games, batch);
+            if !patched.is_empty() {
+                let result = cfg.borrow().queue_library();
+                finish_save(Some(&window), "library", result);
+                let mut focused = false;
+                for gi in patched {
+                    if gi >= view.games.row_count() {
+                        continue;
+                    }
+                    let row = {
+                        let c = cfg.borrow();
+                        let mut row = to_ui_game_with_cover(&c, &c.library.games[gi], None);
+                        row.selected = view.games.row_data(gi).is_some_and(|g| g.selected);
+                        row
+                    };
+                    view.update_row(gi, row);
+                    focused |= view.display_of(gi) == Some(window.get_focused_index());
+                }
+                refresh_covers();
+                if focused {
+                    crate::wiring::hero::invalidate_and_refresh(&window);
+                }
+            }
+        }
+        if !done {
+            drain_art(app, view, cfg, rx, next);
+        }
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_uses_current_order_and_skips_removed_edited_and_reassigned_games() {
+        let mut games: Vec<_> = (1..=4)
+            .rev()
+            .map(|n| GameEntry {
+                id: Uuid::from_u128(n),
+                steam_appid: n as u32,
+                ..GameEntry::default()
+            })
+            .collect();
+        games[0].banner = Some("custom".into());
+        games[1].icon_path = "custom".into();
+        games[2].steam_appid = 42;
+        let batch = (1..=5)
+            .map(|n| Art {
+                id: Uuid::from_u128(n),
+                appid: n as u32,
+                cover: format!("{n}.jpg"),
+                banner: "steam".into(),
+            })
+            .collect();
+        assert_eq!(patch_batch(&mut games, batch), vec![0, 3]);
+        assert_eq!(games[0].banner.as_deref(), Some("custom"));
+        assert_eq!(games[1].icon_path, "custom");
+        assert!(games[2].icon_path.is_empty());
+        assert_eq!(games[3].icon_path, "1.jpg");
+    }
 
     fn game(appid: u32) -> InstalledGame {
         InstalledGame {

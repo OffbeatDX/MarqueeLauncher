@@ -1,14 +1,8 @@
 //! Interface size: a uniform zoom of the main window.
 //!
-//! The layout is designed for a 1280×720 to 1920×1080 logical screen, and its
-//! own `ui-scale` only ever shrinks it for small windows. On a larger display at
-//! 100% Windows scaling (1440p, or a 4K TV) everything therefore rendered at its
-//! 1080p pixel size and read as small from cabinet distance.
-//!
-//! Rather than scale each of the UI's font sizes and widths, the window's Slint
-//! scale factor is raised: Windows' own scale for the monitor times the zoom.
-//! Everything in the window grows together, the way browser zoom works. Only the
-//! main window is touched; the second-screen window keeps its monitor's scale.
+//! Apply the monitor's OS scale times the requested zoom, capped by the
+//! actual client area so a small window still fits the compact layout.
+//! The second-screen window keeps its monitor's scale.
 //!
 //! Windows resets the scale factor when the window's DPI changes (moving it to
 //! another monitor, changing display scaling); [`keep`] notices on the next
@@ -17,7 +11,8 @@
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use slint::ComponentHandle;
+use marquee_core::window_math::fit_scale;
+use slint::{ComponentHandle, PhysicalSize};
 
 use crate::AppWindow;
 pub use marquee_core::zoom::{index_of, labels, zoom_for, CHOICES};
@@ -38,6 +33,11 @@ pub fn mark_dirty() -> bool {
     !DIRTY.swap(true, Ordering::Relaxed)
 }
 
+fn client_scale(setting: u32, os_scale: f32, mon_w: f32, mon_h: f32, size: PhysicalSize) -> f32 {
+    let desired = os_scale * zoom_for(setting, mon_w / os_scale, mon_h / os_scale);
+    desired.min(fit_scale(size.width as f32, size.height as f32))
+}
+
 /// Apply the interface-size setting to the main window. Before the native
 /// window exists this only records the setting; [`keep`] finishes the job.
 pub fn apply(app: &AppWindow, setting: u32) {
@@ -45,11 +45,21 @@ pub fn apply(app: &AppWindow, setting: u32) {
     let Some((os_scale, mon_w, mon_h)) = monitor_metrics(app) else {
         return;
     };
+    let window = app.window();
+    let size = window.size();
+    if size.width == 0 || size.height == 0 || window.is_minimized() {
+        return;
+    }
     DIRTY.store(false, Ordering::Relaxed);
-    let factor = os_scale * zoom_for(setting, mon_w / os_scale, mon_h / os_scale);
-    APPLIED.with(|a| a.set(factor));
-    if (app.window().scale_factor() - factor).abs() > 0.001 {
-        let window = app.window();
+    let factor = client_scale(setting, os_scale, mon_w, mon_h, size);
+    let previous = APPLIED.with(|a| a.replace(factor));
+    let needs_scale = (window.scale_factor() - factor).abs() > 0.001;
+    // On a DPI change the backend may already have applied this scale,
+    // while the physical minimum still belongs to the previous monitor.
+    if !window.is_fullscreen() && (needs_scale || (previous - factor).abs() > 0.001) {
+        crate::window_mode::sync_minimum(app, size, factor);
+    }
+    if needs_scale {
         window.dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged {
             scale_factor: factor,
         });
@@ -57,7 +67,7 @@ pub fn apply(app: &AppWindow, setting: u32) {
         // would shrink into a corner of the unchanged window. Re-announce the
         // window's physical size in the new logical units.
         window.dispatch_event(slint::platform::WindowEvent::Resized {
-            size: window.size().to_logical(factor),
+            size: size.to_logical(factor),
         });
         crate::window_mode::defer_viewport_sync(app);
     }
@@ -133,6 +143,21 @@ fn monitor_metrics(app: &AppWindow) -> Option<(f32, f32, f32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_area_caps_zoom_independently_of_the_monitor() {
+        let client = PhysicalSize::new(1824, 984);
+        let scale = client_scale(0, 2.0, 1920.0, 1080.0, client);
+        assert_eq!(scale, 984.0 / 540.0);
+        let normal = PhysicalSize::new(1280, 720);
+        assert_eq!(client_scale(0, 1.0, 1920.0, 1080.0, normal), 1.0);
+        assert_eq!(
+            client_scale(200, 1.0, 3840.0, 2160.0, normal),
+            1280.0 / 960.0
+        );
+        let portrait = PhysicalSize::new(720, 1280);
+        assert_eq!(client_scale(0, 1.5, 1080.0, 1920.0, portrait), 1.0);
+    }
 
     #[test]
     fn mark_dirty_coalesces_until_cleared() {

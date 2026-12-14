@@ -4,15 +4,25 @@
 
 use crate::monitor::MonInfo;
 use crate::AppWindow;
-use marquee_core::window_math::compute_windowed_size;
+use marquee_core::window_math::{compute_windowed_size, fit_scale, minimum_size};
+use slint::winit_030::WinitWindowAccessor;
 use slint::{ComponentHandle, PhysicalPosition, PhysicalSize};
 
 /// Sync `viewport-w` / `viewport-h` on the Slint root from the native window (logical px).
 pub fn sync_viewport(app: &AppWindow) {
     let sz = app.window().size();
+    if sz.width == 0 || sz.height == 0 {
+        return;
+    }
     let scale = app.window().scale_factor().max(0.1);
-    app.set_viewport_w((sz.width as f32 / scale).round() as i32);
-    app.set_viewport_h((sz.height as f32 / scale).round() as i32);
+    let w = (sz.width as f32 / scale).round() as i32;
+    let h = (sz.height as f32 / scale).round() as i32;
+    if app.get_viewport_w() != w {
+        app.set_viewport_w(w);
+    }
+    if app.get_viewport_h() != h {
+        app.set_viewport_h(h);
+    }
 }
 
 pub fn defer_viewport_sync(app: &AppWindow) {
@@ -40,7 +50,7 @@ pub fn apply(app: &AppWindow, fullscreen: bool) {
     let _ = slint::invoke_from_event_loop(move || {
         let Some(app) = aw.upgrade() else { return };
         if let Some(mon) = target_monitor(&app) {
-            place_windowed(&app, &mon);
+            place_windowed(&app, mon);
         }
         defer_viewport_sync(&app);
     });
@@ -64,7 +74,6 @@ fn target_monitor(_app: &AppWindow) -> Option<MonInfo> {
 /// gave it and the compositor places it.
 #[cfg(not(windows))]
 fn target_monitor(app: &AppWindow) -> Option<MonInfo> {
-    use slint::winit_030::WinitWindowAccessor;
     app.window()
         .with_winit_window(|w| {
             let m = w.current_monitor().or_else(|| w.primary_monitor())?;
@@ -82,14 +91,64 @@ fn target_monitor(app: &AppWindow) -> Option<MonInfo> {
         .flatten()
 }
 
-fn place_windowed(app: &AppWindow, mon: &MonInfo) {
+/// Use the desktop work area for windowed mode only. Taskbars can occupy any
+/// edge, including the top or left, which changes the origin as well.
+#[cfg(windows)]
+fn work_area(mut mon: MonInfo) -> MonInfo {
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
+    // SAFETY: The handle came from monitor enumeration. GetMonitorInfoW
+    // validates it and writes the initialized, correctly sized structure.
+    unsafe {
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(mon.hmonitor as HMONITOR, &mut info) != 0 {
+            let r = info.rcWork;
+            mon.left = r.left;
+            mon.top = r.top;
+            mon.width = r.right - r.left;
+            mon.height = r.bottom - r.top;
+        }
+    }
+    mon
+}
+
+/// Winit stores a physical minimum. Refresh it before a programmatic resize
+/// or scale change, even if Slint's logical constraints haven't changed.
+pub fn sync_minimum(app: &AppWindow, size: PhysicalSize, scale: f32) {
+    use slint::winit_030::winit::dpi;
+    let (w, h) = minimum_size(size.height > size.width);
+    let scale = scale.min(fit_scale(size.width as f32, size.height as f32));
+    let _ = app.window().with_winit_window(|window| {
+        window.set_min_inner_size(Some(dpi::PhysicalSize::new(
+            (w * scale).round() as u32,
+            (h * scale).round() as u32,
+        )));
+    });
+}
+
+fn place_windowed(app: &AppWindow, mon: MonInfo) {
+    #[cfg(windows)]
+    let mon = work_area(mon);
     let scale = app.window().scale_factor().max(0.1);
     let (phys_w, phys_h) = compute_windowed_size(mon.width, mon.height, scale);
-
-    app.window()
-        .set_size(PhysicalSize::new(phys_w as u32, phys_h as u32));
-    let x = mon.left + (mon.width - phys_w) / 2;
-    let y = mon.top + (mon.height - phys_h) / 2;
+    // Slint sets the client size but positions the outer frame.
+    let (frame_w, frame_h) = app
+        .window()
+        .with_winit_window(|window| {
+            let outer = window.outer_size();
+            let inner = window.inner_size();
+            (
+                outer.width.saturating_sub(inner.width) as i32,
+                outer.height.saturating_sub(inner.height) as i32,
+            )
+        })
+        .unwrap_or_default();
+    let phys_w = phys_w.min((mon.width - frame_w).max(1));
+    let phys_h = phys_h.min((mon.height - frame_h).max(1));
+    let size = PhysicalSize::new(phys_w as u32, phys_h as u32);
+    sync_minimum(app, size, scale);
+    app.window().set_size(size);
+    let x = mon.left + (mon.width - phys_w - frame_w) / 2;
+    let y = mon.top + (mon.height - phys_h - frame_h) / 2;
     app.window().set_position(PhysicalPosition::new(x, y));
-    defer_viewport_sync(app);
 }

@@ -1,18 +1,14 @@
 //! Interface size math: a uniform zoom of the main window.
 //!
-//! The layout is designed for a 1280x720 to 1920x1080 logical screen. On a
-//! larger display at 100% OS scaling (1440p, or a 4K TV), scaling the window's
-//! rem base size enlarges every rem-based control uniformly without clipping the
-//! minimum 1280x720 layout.
+//! Keep normal desktops at their OS scale, enlarge large displays and allow
+//! the compact layout to fit small or heavily scaled desktops.
+
+use crate::window_math::{fit_scale, preferred_size};
 
 /// Stored values for the setting. 0 is Auto.
 pub const CHOICES: [u32; 6] = [0, 100, 125, 150, 175, 200];
 
-/// Logical height the layout is designed to fill at 100%.
-const DESIGN_HEIGHT: f32 = 1080.0;
-/// Minimum logical layout bounds; Auto / explicit zoom caps never shrink below this.
-const MIN_W: f32 = 1280.0;
-const MIN_H: f32 = 720.0;
+const DESIGN_SHORT_EDGE: f32 = 1080.0;
 
 pub fn labels() -> Vec<String> {
     CHOICES
@@ -32,21 +28,25 @@ pub fn index_of(zoom: u32) -> i32 {
 }
 
 /// The zoom factor for a monitor of `logical_w` x `logical_h` (already divided
-/// by the OS scale): Auto fills the screen as the design does at 1080p, never
-/// shrinking below 100%. Explicit sizes are capped to what still leaves room
-/// for the minimum layout.
+/// by the OS scale). Enlarge only while the preferred layout fits. Below
+/// 100%, shrink only as much as the compact layout requires.
 pub fn zoom_for(setting: u32, logical_w: f32, logical_h: f32) -> f32 {
-    if logical_w <= 0.0 || logical_h <= 0.0 {
+    if !logical_w.is_finite() || !logical_h.is_finite() || logical_w <= 0.0 || logical_h <= 0.0 {
         return 1.0;
     }
+    let fit = fit_scale(logical_w, logical_h);
+    if fit < 1.0 {
+        return fit;
+    }
     let wanted = if setting == 0 {
-        (logical_h / DESIGN_HEIGHT).max(1.0)
+        logical_w.min(logical_h) / DESIGN_SHORT_EDGE
     } else {
         setting as f32 / 100.0
     };
-    let room = (logical_w / MIN_W).min(logical_h / MIN_H).max(1.0);
-    // Round to 1/8 steps so text lands on crisp sizes.
-    ((wanted.min(room) * 8.0).round() / 8.0).max(1.0)
+    let (w, h) = preferred_size(logical_h > logical_w);
+    let room = (logical_w / w).min(logical_h / h);
+    // Keep 1/8 steps for crisp text, rounding the cap down to avoid overshoot.
+    ((wanted * 8.0).round().min((room * 8.0).floor()) / 8.0).max(1.0)
 }
 
 #[cfg(test)]
@@ -66,6 +66,26 @@ mod tests {
         assert_eq!(zoom_for(150, 3840.0, 2160.0), 1.5);
         assert_eq!(zoom_for(200, 1920.0, 1080.0), 1.5);
         assert_eq!(zoom_for(100, 2560.0, 1440.0), 1.0);
+        assert_eq!(zoom_for(200, 1400.0, 800.0), 1.0);
+    }
+
+    #[test]
+    fn compact_desktops_keep_os_scaling_until_the_layout_runs_out_of_room() {
+        for setting in [0, 100, 200] {
+            assert_eq!(zoom_for(setting, 960.0, 540.0), 1.0);
+            assert_eq!(zoom_for(setting, 768.0, 432.0), 0.8);
+            assert_eq!(zoom_for(setting, 1024.0, 480.0), 480.0 / 540.0);
+        }
+        assert_eq!(zoom_for(0, 0.0, 0.0), 1.0);
+        assert_eq!(zoom_for(0, f32::NAN, 480.0), 1.0);
+    }
+
+    #[test]
+    fn portrait_auto_uses_the_short_edge() {
+        assert_eq!(zoom_for(0, 720.0, 1280.0), 1.0);
+        assert_eq!(zoom_for(0, 1080.0, 1920.0), 1.0);
+        assert_eq!(zoom_for(0, 2160.0, 3840.0), 2.0);
+        assert_eq!(zoom_for(0, 576.0, 1024.0), 0.8);
     }
 
     #[test]
