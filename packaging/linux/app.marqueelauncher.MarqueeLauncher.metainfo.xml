@@ -5,9 +5,7 @@
   <project_license>GPL-3.0-only</project_license>
   <name>Marquee Launcher</name>
   <summary>Browse and launch arcade and desktop games</summary>
-  <developer id="app.marqueelauncher">
-    <name>Offbeat</name>
-  </developer>
+  <developer_name>Offbeat</developer_name>
   <description>
     <p>
       Marquee Launcher brings your games together in an artwork carousel.

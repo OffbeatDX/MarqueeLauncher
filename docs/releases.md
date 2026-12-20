@@ -120,7 +120,7 @@ Nothing runs automatically on pushes or pull requests; contributors run the chec
 (**Actions → Checks → Run workflow**).
 
 `.github/workflows/release.yml` runs the Linux and Windows checks and `cargo audit`.
-It builds the x86-64 Linux AppImage on Ubuntu 24.04 and four Windows zips
+It builds the x86-64 Linux AppImage on Ubuntu 22.04 and four Windows zips
 (`MarqueeLauncher` and standalone `MarqueeAsio` for x64 and x86). Each platform
 keeps its packages and debug symbols in separate workflow artifacts.
 

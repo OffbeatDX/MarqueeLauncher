@@ -125,6 +125,35 @@ def crate_notices():
             yield path.read_text(errors="replace")
 
 
+def parse_version(text):
+    if not re.fullmatch(r"\d+(?:\.\d+)+", text):
+        raise SystemExit(f"Invalid version: {text}")
+    return tuple(int(part) for part in text.split("."))
+
+
+def check_glibc(app, limit):
+    newest = None
+    for path in sorted(app.rglob("*")):
+        if not path.is_file() or path.is_symlink():
+            continue
+        with path.open("rb") as f:
+            if f.read(4) != b"\x7fELF":
+                continue
+        res = sp.run(["objdump", "-T", path], text=True, capture_output=True)
+        for line in res.stdout.splitlines():
+            if "*UND*" not in line:
+                continue
+            for match in re.finditer(r"GLIBC_(\d+(?:\.\d+)+)", line):
+                ver = parse_version(match.group(1))
+                if newest is None or ver > newest[0]:
+                    newest = (ver, match.group(1), path.relative_to(app))
+                if limit is not None and ver > limit:
+                    rel = path.relative_to(app)
+                    cap = ".".join(map(str, limit))
+                    raise SystemExit(f"{rel} requires GLIBC_{match.group(1)}, above --max-glibc {cap}")
+    return newest
+
+
 def find(paths):
     for path in paths:
         if path.is_file():
@@ -202,12 +231,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sysroot", type=Path, default=Path("/"),
                         help="optional Debian-style x86-64 sysroot for linking and packaged libraries")
+    parser.add_argument("--max-glibc",
+                        help="fail if any packaged ELF requires a newer GLIBC symbol version (e.g. 2.35)")
     opts = parser.parse_args()
     if platform.system() != "Linux" or platform.machine() != "x86_64":
         raise SystemExit("Build on x86-64 Linux")
+    max_glibc = parse_version(opts.max_glibc) if opts.max_glibc else None
     sysroot = opts.sysroot.resolve()
     os.chdir(ROOT)
-    for tool in ("cargo", "curl", "objcopy", "patchelf", "appstreamcli", "desktop-file-validate"):
+    for tool in ("cargo", "curl", "objcopy", "objdump", "patchelf", "appstreamcli", "desktop-file-validate"):
         if not shutil.which(tool):
             raise SystemExit(f"{tool} is required")
     cache = CACHE / "tools"
@@ -220,6 +252,7 @@ def main():
     with tempfile.TemporaryDirectory(dir=DIST, prefix=".appimage-") as tmp:
         app = Path(tmp) / f"{APP}.AppDir"
         stage(app, binary, version, sysroot, font, license_file)
+        newest = check_glibc(app, max_glibc)
         image = Path(tmp) / output.name
         sp.run([tool, "--no-appstream", "--runtime-file", runtime, app, image], check=True,
                env=dict(os.environ, ARCH="x86_64", APPIMAGE_EXTRACT_AND_RUN="1"))
@@ -228,7 +261,8 @@ def main():
         image.replace(output)
     digest = hashlib.sha256(output.read_bytes()).hexdigest()
     output.with_suffix(".AppImage.sha256").write_text(f"{digest}  {output.name}\n")
-    print(f"{output}\nSHA-256 {digest}")
+    glibc_note = f"\nMax glibc: GLIBC_{newest[1]} ({newest[2]})" if newest else ""
+    print(f"{output}\nSHA-256 {digest}{glibc_note}")
 
 
 if __name__ == "__main__":
