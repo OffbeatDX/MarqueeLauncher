@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+here=${APPDIR:-"$(dirname "$(readlink -f "$0")")"}
+# The executable's RUNPATH locates our keyboard libraries. The caller's
+# library search path stays intact for Wine, Steam, and native games.
+if [ -z "${FONTCONFIG_FILE:-}" ]; then
+    export FONTCONFIG_FILE="$here/usr/share/marquee-launcher/fonts.conf"
+fi
+exec "$here/usr/bin/MarqueeLauncher" "$@"

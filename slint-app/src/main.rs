@@ -6,6 +6,15 @@
 #![cfg_attr(not(test), warn(clippy::undocumented_unsafe_blocks))]
 
 fn main() -> Result<(), slint::PlatformError> {
+    #[cfg(target_os = "linux")]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--version")
+    {
+        println!("Marquee Launcher {}", env!("APP_VERSION"));
+        return Ok(());
+    }
+
     // A release build has no console to print a returned error to: log it.
     marquee_slint::run().inspect_err(|e| log::error!("exiting on error: {e}"))
 }

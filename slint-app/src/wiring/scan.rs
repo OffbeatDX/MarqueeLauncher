@@ -53,13 +53,21 @@ impl ImportServers {
     fn guidance(self, items: &[ScanItem]) -> String {
         let mut lines = Vec::new();
         if self.spice.is_none() && selected_games(items).any(|g| g.kind == FoundKind::Spice2x) {
-            lines.push("spice2x games will import without a server. Add or fix one in Settings → Servers, then select it in Edit → Server for each game.");
+            lines.push(if cfg!(target_os = "linux") {
+                "spice2x games will use local play (-ea). To play online, add a profile in Settings → Servers and choose it in Edit → Server."
+            } else {
+                "spice2x games will import without a server. Add or fix one in Settings → Servers, then select it in Edit → Server for each game."
+            });
         }
         if selected_games(items).any(|g| g.kind == FoundKind::Segatools) {
             if self.sega.is_none() {
                 lines.push("segatools games will use their existing segatools.ini.");
             }
-            lines.push("Tracking ends when the segatools script exits. If the game keeps running, find its .exe name in Task Manager → Details and enter it in Edit → Game process.");
+            lines.push(if cfg!(target_os = "linux") {
+                "Tracking ends when the script exits. Use Edit → Game process for a native executable, or leave it empty for Wine."
+            } else {
+                "Tracking ends when the segatools script exits. If the game keeps running, find its .exe name in Task Manager → Details and enter it in Edit → Game process."
+            });
         }
         lines.join("\n")
     }

@@ -403,7 +403,7 @@ export component SettingsPanel inherits Rectangle {
             Btn { label: "Add server"; kind: ButtonKind.subtle; nav-focused: root.nav == SettingsSlot.add-server; clicked => { Servers.add(); } }
         }
 
-        if Platform.has-arcade : VerticalLayout {
+        if Platform.has-spice-updater : VerticalLayout {
             vertical-stretch: 0;
             alignment: start;
             spacing: 8px;

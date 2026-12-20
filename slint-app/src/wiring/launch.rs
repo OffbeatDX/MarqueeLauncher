@@ -521,7 +521,10 @@ pub(crate) fn start_game(
     let (do_update, include_pre) = {
         let c = cfg.borrow();
         (
-            c.settings.update_before_launch && request.game.is_spice() && request.game.auto_update,
+            crate::platform::HAS_SPICE_UPDATER
+                && c.settings.update_before_launch
+                && request.game.is_spice()
+                && request.game.auto_update,
             c.settings.include_pre_releases,
         )
     };
@@ -574,14 +577,12 @@ fn launch_prepared(
     let game = &request.game;
     let id = game.id;
     let config_mode = request.config_mode;
-    let restore_rotation = if config_mode {
-        None
-    } else {
-        game.screen_rotation.and_then(|deg| {
-            let prev = crate::display::current_rotation()?;
-            crate::display::set_rotation(deg);
-            Some(prev)
-        })
+    let restore_rotation = match prepared.rotate_for_launch() {
+        Ok(guard) => guard,
+        Err(e) => {
+            toast(app, ToastKind::Error, e);
+            return;
+        }
     };
 
     // Touch goes to the main screen before the game process exists.
@@ -602,9 +603,7 @@ fn launch_prepared(
     let launch = match result {
         Ok(launch) => launch,
         Err(e) => {
-            if let Some(prev) = restore_rotation {
-                crate::display::set_rotation(prev);
-            }
+            drop(restore_rotation);
             if !config_mode {
                 crate::touchroute::game_ended();
             }
@@ -772,9 +771,7 @@ fn clear_session(st: &State) -> bool {
     let stopping = current
         .as_ref()
         .is_some_and(|r| r.phase == LaunchPhase::Stopping);
-    if let Some(prev) = current.and_then(|r| r.restore_rotation) {
-        crate::display::set_rotation(prev);
-    }
+    drop(current.and_then(|r| r.restore_rotation));
     stopping
 }
 
@@ -899,12 +896,11 @@ mod tests {
             phase: LaunchPhase::Waiting,
             stop,
             can_stop: true,
-            restore_rotation: Some(90),
+            restore_rotation: None,
         };
         assert!(request_stop(&mut running));
         assert_eq!(commands.try_recv().unwrap(), Stop::CancelWait);
         assert_eq!(running.phase, LaunchPhase::Stopping);
-        assert_eq!(running.restore_rotation, Some(90));
         assert!(!request_stop(&mut running));
         assert!(commands.try_recv().is_err());
         running.phase = LaunchPhase::Playing;

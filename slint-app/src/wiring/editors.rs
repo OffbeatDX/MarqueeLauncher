@@ -254,12 +254,13 @@ fn build_game_entry_from_editor(
             // A scan can import games before the first profile exists. Allow
             // editing those rows without assigning an unrelated server.
             if ge.get_server_index() == -1
-                && editing_game_id.is_some_and(|id| {
-                    cfg.library
-                        .games
-                        .iter()
-                        .any(|g| g.id == id && g.is_spice() && g.server_id.is_none())
-                })
+                && (cfg!(target_os = "linux")
+                    || editing_game_id.is_some_and(|id| {
+                        cfg.library
+                            .games
+                            .iter()
+                            .any(|g| g.id == id && g.is_spice() && g.server_id.is_none())
+                    }))
             {
                 return build_spice_game_entry(app, base, None);
             }
@@ -524,7 +525,13 @@ pub(crate) fn install(app: &AppWindow, st: &State) {
                 .filter(|s| !s.segatools)
                 .position(|s| Some(s.id) == g.server_id)
                 .map(|i| i as i32)
-                .unwrap_or(-1);
+                .unwrap_or(
+                    if cfg!(target_os = "linux") && g.server_id.is_some() && g.is_spice() {
+                        -2
+                    } else {
+                        -1
+                    },
+                );
             let sega_idx = c
                 .library
                 .servers
@@ -941,7 +948,11 @@ fn populate_game_editor(
         GameKind::Generic | GameKind::Segatools => g.exe.as_str().into(),
         GameKind::Spice | GameKind::Steam => "".into(),
     });
-    ge.set_exe_index(if g.exe == "spice.exe" { 1 } else { 0 });
+    ge.set_exe_index(if matches!(g.exe.as_str(), "spice.exe" | "spice") {
+        1
+    } else {
+        0
+    });
     ge.set_server_index(spice_server_idx);
     ge.set_server_index_sega(sega_server_idx);
     ge.set_autoupdate(g.auto_update);
@@ -1040,6 +1051,30 @@ mod tests {
         cfg.library.servers[1].url = "   ".into();
         assert!(server_id_at(&cfg, true, 0).is_err());
         assert!(server_id_at(&cfg, false, 0).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn local_spice_entry_can_switch_profiles_without_losing_arguments() {
+        i_slint_backend_testing::init_no_event_loop();
+        let app = AppWindow::new().unwrap();
+        let editor = app.global::<GameEdit>();
+        editor.set_name("Local".into());
+        editor.set_kind(GameKind::Spice);
+        editor.set_folder("/games/popn".into());
+        editor.set_args("-scard".into());
+        let mut cfg = config::Config::default();
+        let server = profile(false);
+        cfg.library.servers.push(server.clone());
+        editor.set_server_index(-1);
+        let local = build_game_entry_from_editor(&app, &cfg, None).unwrap();
+        assert_eq!(local.server_id, None);
+        editor.set_server_index(0);
+        let remote = build_game_entry_from_editor(&app, &cfg, Some(local.id)).unwrap();
+        assert_eq!(remote.server_id, Some(server.id));
+        assert_eq!(remote.args, ["-scard"]);
+        editor.set_server_index(-2);
+        assert!(build_game_entry_from_editor(&app, &cfg, Some(local.id)).is_err());
     }
 
     #[test]

@@ -4,6 +4,9 @@
 # was moved out of slint-app/Cargo.toml when the workspace was introduced).
 [workspace]
 resolver = "2"
+# Plain cargo build/run targets the launcher. Windows packaging selects the
+# ASIO tools explicitly and CI checks all members with --workspace.
+default-members = ["marquee-core", "slint-app"]
 members = [
     "marquee-core",
     "slint-app",

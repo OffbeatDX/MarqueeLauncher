@@ -29,7 +29,7 @@ pub fn agent(connect_secs: u64, response_secs: u64, body_secs: u64) -> ureq::Age
 
 fn build(connect_secs: u64, response_secs: u64, body_secs: u64) -> ureq::Agent {
     let version = option_env!("APP_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
-    // Uses Windows' native TLS stack and system store (corporate/AV roots included).
+    // Uses the OS's native TLS stack and system store (corporate/AV roots included).
     let tls = TlsConfig::builder()
         .provider(TlsProvider::NativeTls)
         .root_certs(RootCerts::PlatformVerifier)

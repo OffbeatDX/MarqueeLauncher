@@ -1,6 +1,8 @@
-//! The UI font on Windows (`Theme.font-ui`'s default).
-
-/// The UI font family on Windows: Segoe UI.
+//! Prefer the desktop font when Segoe UI is unavailable.
 pub fn ui_font() -> &'static str {
-    "Segoe UI"
+    if cfg!(windows) {
+        "Segoe UI"
+    } else {
+        "sans-serif"
+    }
 }

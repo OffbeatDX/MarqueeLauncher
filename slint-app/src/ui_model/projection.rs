@@ -44,12 +44,16 @@ pub(crate) fn refresh_servers(app: &AppWindow, cfg: &Config, games_model: &Rc<Ve
         .set_urls(ModelRc::from(Rc::new(VecModel::from(server_urls))));
     app.global::<Servers>()
         .set_kinds(ModelRc::from(Rc::new(VecModel::from(server_kinds))));
-    let spice_names: Vec<SharedString> = cfg
-        .library
-        .servers
-        .iter()
-        .filter(|s| !s.segatools)
-        .map(|s| s.name.as_str().into())
+    let spice_names: Vec<SharedString> = cfg!(target_os = "linux")
+        .then(|| SharedString::from("Local play (-ea)"))
+        .into_iter()
+        .chain(
+            cfg.library
+                .servers
+                .iter()
+                .filter(|s| !s.segatools)
+                .map(|s| s.name.as_str().into()),
+        )
         .collect();
     let mut sega_names: Vec<SharedString> = cfg
         .library
@@ -155,6 +159,8 @@ fn build_game(
         path: g.folder.clone().into(),
         exe: if g.steam_appid > 0 {
             format!("Steam · AppID {}", g.steam_appid).into()
+        } else if cfg!(target_os = "linux") && g.is_spice() {
+            g.exe.trim_end_matches(".exe").into()
         } else {
             g.exe.clone().into()
         },

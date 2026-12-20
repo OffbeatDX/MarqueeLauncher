@@ -1,24 +1,55 @@
 //! Platform capabilities, copy, and Windows shell helpers.
 
+#[cfg_attr(target_os = "linux", path = "autostart_linux.rs")]
 pub mod autostart;
+#[cfg_attr(target_os = "linux", path = "instance_linux.rs")]
 pub mod instance;
+#[cfg(target_os = "linux")]
+pub(crate) mod rotation_linux;
 
 use std::path::Path;
 
-pub const HAS_ASIO: bool = true;
+pub const HAS_ASIO: bool = cfg!(windows);
+// The upstream updater replaces the Windows payload bundled with Linux hosts.
+pub const HAS_SPICE_UPDATER: bool = cfg!(windows);
 pub const HAS_ARCADE: bool = true;
-pub const HAS_SUBSCREEN: bool = true;
-pub const HAS_ROTATION: bool = true;
-pub const HAS_SOUNDS: bool = true;
+pub const HAS_SUBSCREEN: bool = cfg!(windows);
+pub fn has_rotation() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        rotation_linux::available()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        cfg!(windows)
+    }
+}
+pub const HAS_SOUNDS: bool = cfg!(windows);
 
+#[cfg(target_os = "linux")]
+pub const AUTOSTART_LABEL: &str = "Start at login";
+#[cfg(windows)]
 pub const AUTOSTART_LABEL: &str = "Start with Windows";
+#[cfg(target_os = "linux")]
+pub const PROGRAM_HINT: &str = "Executable, script, or Windows .exe via Wine";
+#[cfg(windows)]
 pub const PROGRAM_HINT: &str = ".exe, .bat, or .ps1";
+#[cfg(target_os = "linux")]
+pub const PROGRAM_PLACEHOLDER: &str = "/path/to/program";
+#[cfg(windows)]
 pub const PROGRAM_PLACEHOLDER: &str = "C:\\path\\to\\program.exe";
+#[cfg(target_os = "linux")]
+pub const PROCESS_PLACEHOLDER: &str = "e.g. game";
+#[cfg(windows)]
 pub const PROCESS_PLACEHOLDER: &str = "e.g. game.exe";
 
 /// Monospace font family for code/paths/timers.
 pub fn mono_font() -> &'static str {
-    "Cascadia Code"
+    if cfg!(windows) {
+        "Cascadia Code"
+    } else {
+        "monospace"
+    }
 }
 
 /// Open a folder in Explorer, or a file in its default app.
@@ -40,6 +71,48 @@ pub fn open_folder(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Games and desktop helpers must not depend on the launcher's temporary mount.
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let mut cmd = std::process::Command::new(program);
+    if let Some(dir) = std::env::var_os("APPDIR") {
+        let fonts = Path::new(&dir).join("usr/share/marquee-launcher/fonts.conf");
+        if std::env::var_os("FONTCONFIG_FILE").as_deref() == Some(fonts.as_os_str()) {
+            cmd.env_remove("FONTCONFIG_FILE");
+        }
+        for var in [
+            "APPDIR",
+            "APPIMAGE",
+            "OWD",
+            "ARGV0",
+            "APPIMAGE_EXTRACT_AND_RUN",
+        ] {
+            cmd.env_remove(var);
+        }
+    }
+    cmd
+}
+
+#[cfg(target_os = "linux")]
+fn open_with_verb(path: &Path, _: &str, done: impl FnOnce(Result<(), String>) + Send + 'static) {
+    let path = path.to_owned();
+    std::thread::spawn(move || {
+        let result = linux_command("xdg-open")
+            .arg(&path)
+            .status()
+            .map_err(|e| format!("Cannot run xdg-open: {e}"))
+            .and_then(|s| {
+                if s.success() {
+                    Ok(())
+                } else {
+                    Err(format!("Cannot open {} ({s})", path.display()))
+                }
+            });
+        done(result);
+    });
+}
+
+#[cfg(windows)]
 fn open_with_verb(
     path: &Path,
     verb_name: &'static str,

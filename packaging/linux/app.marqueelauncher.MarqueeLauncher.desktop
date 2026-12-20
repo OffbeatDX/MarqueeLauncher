@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Marquee Launcher
+GenericName=Game Launcher
+Comment=Browse and launch games with a controller or keyboard
+Exec=MarqueeLauncher
+Icon=app.marqueelauncher.MarqueeLauncher
+Terminal=false
+Categories=Game;
+Keywords=arcade;cabinet;controller;games;launcher;Steam;
+StartupNotify=true
+StartupWMClass=app.marqueelauncher.MarqueeLauncher

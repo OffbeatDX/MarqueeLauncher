@@ -6,7 +6,7 @@ use crate::{GameEditorSlot, GameKind, ServerEditorSlot};
 /// option this build can show (the Windows layout).
 #[cfg(test)]
 pub(crate) fn game_editor_slots(kind: GameKind, is_new: bool) -> Vec<GameEditorSlot> {
-    game_editor_slots_for(kind, is_new, true, true)
+    game_editor_slots_for(kind, is_new, true, true, true)
 }
 
 /// The game editor's slots for a game of `kind`, top to bottom, leaving out
@@ -17,6 +17,7 @@ pub(crate) fn game_editor_slots_for(
     is_new: bool,
     has_rotation: bool,
     has_subscreen: bool,
+    has_spice_updater: bool,
 ) -> Vec<GameEditorSlot> {
     use GameEditorSlot::*;
     use GameKind as K;
@@ -29,7 +30,8 @@ pub(crate) fn game_editor_slots_for(
         v.extend([Folder, FolderBrowse, Server]);
     }
     match kind {
-        K::Spice => v.extend([SpiceBinary, Autoupdate, Args]),
+        K::Spice if has_spice_updater => v.extend([SpiceBinary, Autoupdate, Args]),
+        K::Spice => v.extend([SpiceBinary, Args]),
         K::Generic => v.extend([Target, TargetBrowse, Workdir, WorkdirBrowse, Args]),
         // The start script.
         K::Segatools => v.extend([Target, TargetBrowse]),

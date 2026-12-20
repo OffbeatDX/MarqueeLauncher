@@ -938,7 +938,12 @@ fn bind_active(b: Bind, buttons: &[bool], axes: &[f64]) -> bool {
     }
 }
 
+#[cfg(windows)]
 mod hid;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+use linux::run;
 
 #[cfg(test)]
 mod tests {

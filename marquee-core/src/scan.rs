@@ -190,10 +190,13 @@ fn has_spice_boot_config(dir: &Path) -> bool {
 /// Classify a single directory. Shared with the add-game editor polish.
 pub fn detect_dir(dir: &Path) -> Option<(FoundKind, String)> {
     // spice2x: exe present, or game DLL/file-hint match, or ea3/avs boot config.
-    if dir.join("spice64.exe").is_file() {
+    if dir.join("spice64.exe").is_file()
+        || (cfg!(target_os = "linux") && dir.join("spice64").is_file())
+    {
         return Some((FoundKind::Spice2x, "spice64.exe".to_string()));
     }
-    if dir.join("spice.exe").is_file() {
+    if dir.join("spice.exe").is_file() || (cfg!(target_os = "linux") && dir.join("spice").is_file())
+    {
         return Some((FoundKind::Spice2x, "spice.exe".to_string()));
     }
     if has_spice_file_hint(dir) || has_spice_boot_config(dir) {

@@ -334,7 +334,7 @@ pub struct Running {
     pub phase: LaunchPhase,
     pub stop: std::sync::mpsc::Sender<crate::launch::Stop>,
     pub can_stop: bool,
-    pub restore_rotation: Option<i32>,
+    pub restore_rotation: Option<crate::display::Rotation>,
 }
 
 #[derive(Default)]

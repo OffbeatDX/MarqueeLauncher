@@ -25,16 +25,9 @@ fn format_civil_date(year: i64, month: u32, day: u32) -> String {
 }
 
 pub fn now_string(twelve_hour: bool) -> String {
-    use windows_sys::Win32::System::SystemInformation::GetLocalTime;
-    // SAFETY: GetLocalTime only writes the SYSTEMTIME it is handed, a local
-    // that outlives the call. SYSTEMTIME is plain integers, so all-zero is a
-    // valid starting value.
-    let st = unsafe {
-        let mut st = std::mem::zeroed();
-        GetLocalTime(&mut st);
-        st
-    };
-    format_clock(u32::from(st.wHour), u32::from(st.wMinute), twelve_hour)
+    let now = unix_secs();
+    let local = (now as i64 + local_offset(now)).rem_euclid(86400) as u32;
+    format_clock(local / 3600, local / 60 % 60, twelve_hour)
 }
 
 /// Seconds since the Unix epoch (0 if the clock is before 1970). The single source
@@ -95,16 +88,28 @@ pub fn format_date(unix: u64) -> String {
     if unix == 0 {
         return String::new();
     }
-    let Some(st) = local_systemtime(unix) else {
-        return String::new();
-    };
-    format_civil_date(
-        i64::from(st.wYear),
-        u32::from(st.wMonth),
-        u32::from(st.wDay),
-    )
+    let (year, month, day) = civil_from_days(local_day(unix));
+    format_civil_date(year, month, day)
 }
 
+#[cfg(target_os = "linux")]
+pub fn local_offset(unix: u64) -> i64 {
+    let Ok(t) = libc::time_t::try_from(unix) else {
+        return 0;
+    };
+    let mut tm = std::mem::MaybeUninit::uninit();
+    // SAFETY: localtime_r writes to caller-owned storage, initialized on success.
+    unsafe {
+        if libc::localtime_r(&t, tm.as_mut_ptr()).is_null() {
+            return 0;
+        }
+        #[allow(clippy::unnecessary_cast)] // c_long is 32 bits on 32-bit Linux.
+        let seconds = tm.assume_init().tm_gmtoff as i64;
+        seconds
+    }
+}
+
+#[cfg(windows)]
 /// Seconds the local clock is ahead of UTC at `unix`, daylight saving
 /// included (0 if the conversion fails).
 pub fn local_offset(unix: u64) -> i64 {

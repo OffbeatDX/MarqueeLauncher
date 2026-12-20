@@ -525,11 +525,29 @@ fn page_jumps_without_windows_cards() {
 }
 
 #[test]
+fn linux_keeps_server_profiles_without_windows_binary_updates() {
+    let settings = only(&settings_slots(&SettingsLayout {
+        has_arcade: true,
+        has_spice_updater: false,
+        ..Default::default()
+    }));
+    assert!(settings.contains(&SettingsSlot::AddServer));
+    assert!(!settings.contains(&SettingsSlot::UpdateSpice));
+    assert!(!settings.contains(&SettingsSlot::UpdateBefore));
+    let slots = game_editor_slots_for(GameKind::Spice, false, true, false, false);
+    assert!(slots.contains(&GameEditorSlot::Rotation));
+    assert!(!slots.contains(&GameEditorSlot::TouchMain));
+    assert!(slots.contains(&GameEditorSlot::Server));
+    assert!(slots.contains(&GameEditorSlot::Args));
+    assert!(!slots.contains(&GameEditorSlot::Autoupdate));
+}
+
+#[test]
 fn game_editor_without_rotation_or_subscreen() {
     use GameEditorSlot::*;
     for kind in [GameKind::Steam, GameKind::Generic] {
         for is_new in [true, false] {
-            let s = game_editor_slots_for(kind, is_new, false, false);
+            let s = game_editor_slots_for(kind, is_new, false, false, false);
             assert!(
                 !s.contains(&Rotation) && !s.contains(&TouchMain),
                 "{kind:?}"
@@ -546,9 +564,9 @@ fn game_editor_without_rotation_or_subscreen() {
             assert_eq!(s, full);
         }
     }
-    let steam = game_editor_slots_for(GameKind::Steam, false, false, false);
+    let steam = game_editor_slots_for(GameKind::Steam, false, false, false, false);
     assert_eq!(&steam[..4], &[Kind, SteamAppid, SteamPick, Name]);
-    let generic = game_editor_slots_for(GameKind::Generic, true, false, false);
+    let generic = game_editor_slots_for(GameKind::Generic, true, false, false, false);
     assert_eq!(
         generic,
         vec![

@@ -1,12 +1,15 @@
 use crate::config;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::Child;
+#[cfg(windows)]
+use std::process::Command;
 
 const MAX_ART_BYTES: u64 = 10 * 1024 * 1024;
 
 /// Ask Steam to start `appid`. Hands back the `cmd /c start` child, which exits
 /// as soon as Steam has the URL.
+#[cfg(windows)]
 pub(crate) fn launch(appid: u32) -> Result<Child, String> {
     let uri = format!("steam://rungameid/{appid}");
     // Only a hand-off to Steam (which starts the game), so no console for it.
@@ -15,6 +18,14 @@ pub(crate) fn launch(appid: u32) -> Result<Child, String> {
     crate::launch::no_console(&mut cmd);
     cmd.spawn()
         .map_err(|e| format!("Couldn't hand off to Steam: {e}"))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn launch(appid: u32) -> Result<Child, String> {
+    crate::platform::linux_command("xdg-open")
+        .arg(format!("steam://rungameid/{appid}"))
+        .spawn()
+        .map_err(|e| format!("Could not open Steam: {e}"))
 }
 
 /// Banners narrower than this get re-fetched. A 16:9 crop of the 1920x620
@@ -511,6 +522,22 @@ fn is_safe_installdir(dir: &str) -> bool {
             .all(|c| matches!(c, std::path::Component::Normal(_)))
 }
 
+#[cfg(target_os = "linux")]
+pub fn steam_root() -> Option<PathBuf> {
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home.join(".local/share"));
+    [
+        data.join("Steam"),
+        home.join(".steam/steam"),
+        home.join(".var/app/com.valvesoftware.Steam/data/Steam"),
+    ]
+    .into_iter()
+    .find(|p| p.join("steamapps").is_dir())
+}
+
 #[cfg(windows)]
 pub fn steam_root() -> Option<PathBuf> {
     use std::sync::OnceLock;
@@ -564,7 +591,8 @@ fn vdf_values(text: &str, key: &str) -> Vec<String> {
 /// as evidence of gameplay, even if Steam lists it as a launch option.
 fn game_image(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower.ends_with(".exe")
+    (lower.ends_with(".exe")
+        || (cfg!(target_os = "linux") && (!lower.contains('.') || lower.ends_with(".x86_64"))))
         && !lower.starts_with("unins")
         && ![
             "launcher",
@@ -691,7 +719,9 @@ fn select_game_paths(root: &Path, known: &[PathBuf], image: Option<&str>) -> Vec
 }
 
 fn binaries(dir: &Path) -> Vec<PathBuf> {
+    #[cfg(windows)]
     use std::os::windows::fs::MetadataExt;
+    #[cfg(windows)]
     use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
     // Search breadth-first, preferring actual packaged
     // binaries over root stubs. Bound work even for a broken manifest.
@@ -709,6 +739,7 @@ fn binaries(dir: &Path) -> Vec<PathBuf> {
                 continue;
             }
             let Ok(meta) = entry.metadata() else { continue };
+            #[cfg(windows)]
             if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
                 continue;
             }
@@ -727,6 +758,13 @@ fn binaries(dir: &Path) -> Vec<PathBuf> {
                     dirs.push_back((entry.path(), depth + 1));
                 }
             } else if meta.is_file() {
+                #[cfg(target_os = "linux")]
+                if !name.to_ascii_lowercase().ends_with(".exe") {
+                    use std::os::unix::fs::PermissionsExt;
+                    if meta.permissions().mode() & 0o111 == 0 {
+                        continue;
+                    }
+                }
                 found.push((
                     name.to_ascii_lowercase().contains("-shipping"),
                     meta.len(),

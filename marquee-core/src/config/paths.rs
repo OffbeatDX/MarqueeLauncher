@@ -1,8 +1,22 @@
 use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
 
+/// The AppImage mount disappears at exit. Use the outer file for portable
+/// data and login entries. Ignore paths inherited from other applications.
+pub(crate) fn launcher_exe() -> std::io::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    #[cfg(target_os = "linux")]
+    if let (Some(dir), Some(image)) = (std::env::var_os("APPDIR"), std::env::var_os("APPIMAGE")) {
+        if exe == Path::new(&dir).join("usr/bin/MarqueeLauncher") && Path::new(&image).is_absolute()
+        {
+            return Ok(image.into());
+        }
+    }
+    Ok(exe)
+}
+
 pub fn base_dir() -> PathBuf {
-    std::env::current_exe()
+    launcher_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."))
@@ -11,13 +25,34 @@ pub fn base_dir() -> PathBuf {
 const APP_DIR: &str = "MarqueeLauncher";
 
 /// Settings, library and stats: `%APPDATA%\MarqueeLauncher`.
+#[cfg(windows)]
 fn roaming_dir() -> Option<PathBuf> {
     std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join(APP_DIR))
 }
 
 /// Downscaled art, re-creatable at will: `%LOCALAPPDATA%\MarqueeLauncher`.
+#[cfg(windows)]
 fn local_dir() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join(APP_DIR))
+}
+
+#[cfg(target_os = "linux")]
+fn xdg(var: &str, fallback: &str) -> Option<PathBuf> {
+    std::env::var_os(var)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(fallback)))
+        .map(|p| p.join(APP_DIR))
+}
+
+#[cfg(target_os = "linux")]
+fn roaming_dir() -> Option<PathBuf> {
+    xdg("XDG_CONFIG_HOME", ".config")
+}
+
+#[cfg(target_os = "linux")]
+fn local_dir() -> Option<PathBuf> {
+    xdg("XDG_CACHE_HOME", ".cache")
 }
 
 static CONFIG_DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -69,7 +104,10 @@ fn resolve_config_dir() -> PathBuf {
     if has_launcher_config(&base, true) {
         return base;
     }
+    // A shell's working directory should never select a library on Linux.
+    #[cfg(windows)]
     let cwd = std::env::current_dir().unwrap_or_default();
+    #[cfg(windows)]
     if let Some(dir) = base
         .ancestors()
         .skip(1)

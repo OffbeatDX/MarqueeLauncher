@@ -2574,6 +2574,7 @@ version = "1.0.0"
 dependencies = [
  "image",
  "json5",
+ "libc",
  "log",
  "marquee-asio-admin",
  "marquee-asio-shared",

@@ -4,9 +4,9 @@
 
 use crate::monitor::MonInfo;
 use crate::MarqueeWindow;
-pub use marquee_core::touch::{
-    TouchAct as Act, TouchState, GRID_WINDOW_TITLE, MAIN_WINDOW_TITLE, MT_SLOTS,
-};
+use marquee_core::touch::TouchState;
+#[cfg(windows)]
+pub use marquee_core::touch::{TouchAct as Act, GRID_WINDOW_TITLE, MAIN_WINDOW_TITLE, MT_SLOTS};
 #[cfg(windows)]
 use std::cell::Cell;
 use std::sync::{Arc, Mutex};

@@ -302,6 +302,9 @@ pub(crate) fn install(app: &AppWindow, st: &State) {
         let cfg = cfg.clone();
         let session = st.pid_state.clone();
         app.global::<Prefs>().on_update_spice(move || {
+            if !crate::platform::HAS_SPICE_UPDATER {
+                return;
+            }
             let Some(app) = app_weak.upgrade() else {
                 return;
             };

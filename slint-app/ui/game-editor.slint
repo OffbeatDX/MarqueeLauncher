@@ -118,6 +118,9 @@ export component GameEditor inherits Rectangle {
     // Controller focus. Rust owns the slot order (ui_model/panel_nav.rs) and
     // bumps Nav.game-editor-accept for accept, which runs here because the
     // fields sit inside `if` blocks Rust can't reach.
+    // Linux offers local play at index zero. Stored profile indices still start at zero.
+    property <int> spice-offset: Platform.linux ? 1 : 0;
+    property <int> spice-choice: GameEdit.server-index + root.spice-offset;
     property <GameEditorSlot> nav: Nav.game-editor;
     property <int> accept-tick: Nav.game-editor-accept;
     // Text fields inside `if` blocks focus themselves when this ticks (`fr`).
@@ -139,7 +142,7 @@ export component GameEditor inherits Rectangle {
     function nav-adjust(d: int) {
         if (root.nav == GameEditorSlot.kind) { GameEdit.kind = root.kind-at(Math.clamp(root.kind-index(GameEdit.kind) + d, 0, root.kind-count - 1)); }
         else if (root.nav == GameEditorSlot.server) {
-            if (root.spice && Servers.names-spice.length > 0) { GameEdit.server-index = Math.clamp(GameEdit.server-index + d, 0, Servers.names-spice.length - 1); }
+            if (root.spice && Servers.names-spice.length > 0) { GameEdit.server-index = Math.clamp(root.spice-choice + d, 0, Servers.names-spice.length - 1) - root.spice-offset; }
             // First option uses the existing INI. Profile indices start at zero.
             if (root.sega && Servers.names-sega.length > 0) { GameEdit.server-index-sega = Math.clamp(GameEdit.server-index-sega + d, -1, Servers.names-sega.length - 2); }
         }
@@ -159,7 +162,7 @@ export component GameEditor inherits Rectangle {
         else if (root.nav == GameEditorSlot.name) { nf.focus-input(); }
         else if (root.nav == GameEditorSlot.folder-browse) { GameEdit.browse-folder(); }
         else if (root.nav == GameEditorSlot.server) {
-            if (root.spice && Servers.names-spice.length > 0) { GameEdit.server-index = Math.mod(GameEdit.server-index + 1, Servers.names-spice.length); }
+            if (root.spice && Servers.names-spice.length > 0) { GameEdit.server-index = Math.mod(root.spice-choice + 1, Servers.names-spice.length) - root.spice-offset; }
             if (root.sega && Servers.names-sega.length > 0) { GameEdit.server-index-sega = Math.mod(GameEdit.server-index-sega + 2, Servers.names-sega.length) - 1; }
         }
         else if (root.nav == GameEditorSlot.spice-binary) { GameEdit.exe-index = Math.mod(GameEdit.exe-index + 1, 2); }
@@ -237,14 +240,14 @@ export component GameEditor inherits Rectangle {
         }
         if root.spice || root.sega : Rectangle { height: 14px; }
 
-        if root.spice || root.sega : FieldLabel { text: "SERVER"; hint: root.spice ? "Required" : "Optional — keep the game's INI or select a profile"; }
+        if root.spice || root.sega : FieldLabel { text: "SERVER"; hint: root.spice ? (Platform.linux ? "Local play or a server profile" : "Required") : "Optional — keep the game's INI or select a profile"; }
         if root.spice : CSelect {
             property <int> pr: root.nav == GameEditorSlot.server ? root.popup-req : 0;
             changed pr => { if (self.pr > 0) { self.open-popup(); } }
             options: Servers.names-spice;
-            current: GameEdit.server-index;
+            current: root.spice-choice;
             nav-focused: root.nav == GameEditorSlot.server;
-            selected(i) => { GameEdit.server-index = i; }
+            selected(i) => { GameEdit.server-index = i - root.spice-offset; }
         }
         if root.sega : CSelect {
             property <int> pr: root.nav == GameEditorSlot.server ? root.popup-req : 0;
@@ -254,8 +257,8 @@ export component GameEditor inherits Rectangle {
             nav-focused: root.nav == GameEditorSlot.server;
             selected(i) => { GameEdit.server-index-sega = i - 1; }
         }
-        if root.spice && (GameEdit.server-index < 0 || GameEdit.server-index >= Servers.names-spice.length) : Rectangle { height: 4px; }
-        if root.spice && (GameEdit.server-index < 0 || GameEdit.server-index >= Servers.names-spice.length) : Text {
+        if root.spice && (root.spice-choice < 0 || root.spice-choice >= Servers.names-spice.length) : Rectangle { height: 4px; }
+        if root.spice && (root.spice-choice < 0 || root.spice-choice >= Servers.names-spice.length) : Text {
             text: Servers.names-spice.length > 0 ? "Choose a spice2x server to launch this game."
                 : Platform.has-arcade ? "Add a spice2x server in Settings → Servers → Add server, then select it here."
                 : "Set up a spice2x server on Windows before playing this game.";
@@ -277,13 +280,13 @@ export component GameEditor inherits Rectangle {
         if root.spice : CSelect {
             property <int> pr: root.nav == GameEditorSlot.spice-binary ? root.popup-req : 0;
             changed pr => { if (self.pr > 0) { self.open-popup(); } }
-            options: ["spice64.exe", "spice.exe"];
+            options: Platform.linux ? ["spice64", "spice"] : ["spice64.exe", "spice.exe"];
             current: GameEdit.exe-index;
             nav-focused: root.nav == GameEditorSlot.spice-binary;
             selected(i) => { GameEdit.exe-index = i; }
         }
         if root.spice : Rectangle { height: 12px; }
-        if root.spice : Check { label: "Auto-update spice2x in this folder"; checked: GameEdit.autoupdate; nav-focused: root.nav == GameEditorSlot.autoupdate; toggled(v) => { GameEdit.autoupdate = v; } }
+        if root.spice && Platform.has-spice-updater : Check { label: "Auto-update spice2x in this folder"; checked: GameEdit.autoupdate; nav-focused: root.nav == GameEditorSlot.autoupdate; toggled(v) => { GameEdit.autoupdate = v; } }
         if root.spice : Rectangle { height: 14px; }
 
         if root.generic : FieldLabel { text: "PROGRAM"; hint: Platform.program-hint; }
@@ -318,7 +321,7 @@ export component GameEditor inherits Rectangle {
         if root.spice || root.generic : FieldLabel {
             text: "LAUNCH PARAMETERS";
             hint: root.spice
-                ? "One per line (-url and -p are added automatically)"
+                ? (Platform.linux ? "Server options are added automatically" : "One per line (-url and -p are added automatically)")
                 : "Optional — space-separated or one per line";
         }
         if root.spice || root.generic : MultiField {
@@ -363,7 +366,9 @@ export component GameEditor inherits Rectangle {
         }
         if Platform.has-arcade && (root.sega || root.generic) && GameEdit.track == "" : Rectangle { height: 4px; }
         if Platform.has-arcade && (root.sega || root.generic) && GameEdit.track == "" : Text {
-            text: "If the script exits before the game, enter the game’s .exe name from Task Manager → Details so playtime and Stop follow the game.";
+            text: Platform.linux
+                ? "If a script exits early, enter the native executable name in the working folder to track playtime. Leave blank for Wine."
+                : "If the script exits before the game, enter the game’s .exe name from Task Manager → Details so playtime and Stop follow the game.";
             color: Theme.text2; font-size: Theme.font-small; wrap: word-wrap;
         }
         if !root.spice : Rectangle { height: 14px; }
@@ -381,11 +386,16 @@ export component GameEditor inherits Rectangle {
         if Platform.has-rotation || Platform.has-subscreen : Rectangle { height: 1px; background: Theme.border; }
         if Platform.has-rotation || Platform.has-subscreen : Rectangle { height: 14px; }
 
-        if Platform.has-rotation : FieldLabel { text: "SCREEN ROTATION"; hint: "Applied on launch, restored on exit"; }
+        if Platform.has-rotation : FieldLabel {
+            text: "SCREEN ROTATION";
+            hint: Platform.linux ? "KDE primary display · restored on exit" : "Applied on launch, restored on exit";
+        }
         if Platform.has-rotation : CSelect {
             property <int> pr: root.nav == GameEditorSlot.rotation ? root.popup-req : 0;
             changed pr => { if (self.pr > 0) { self.open-popup(); } }
-            options: ["No change", "0° (Landscape)", "90° (Portrait)", "180° (Flipped landscape)", "270° (Flipped portrait)"];
+            options: Platform.linux
+                ? ["No change", "0° (Landscape)", "90° (Portrait, left)", "180° (Flipped landscape)", "270° (Portrait, right)"]
+                : ["No change", "0° (Landscape)", "90° (Portrait)", "180° (Flipped landscape)", "270° (Flipped portrait)"];
             current: GameEdit.rotation-index;
             nav-focused: root.nav == GameEditorSlot.rotation;
             selected(i) => { GameEdit.rotation-index = i; }

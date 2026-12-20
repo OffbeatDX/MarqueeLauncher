@@ -1,16 +1,24 @@
 use crate::config::{GameEntry, ServerProfile};
+#[cfg(windows)]
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
+#[cfg(windows)]
 use windows_sys::Win32::System::Diagnostics::ToolHelp::PROCESSENTRY32W;
+#[cfg(windows)]
 use windows_sys::Win32::System::Threading::{
     GetExitCodeProcess, GetProcessId, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
     TerminateProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
     PROCESS_TERMINATE,
 };
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+use linux::{command_for, watch};
 
 pub fn tokenize(line: &str) -> Vec<String> {
     let mut tokens = Vec::new();
@@ -46,6 +54,11 @@ pub fn compose_args(
     let mut args: Vec<String> = Vec::new();
     let mut i = 0;
     while i < tokens.len() {
+        // On Linux the local server and a remote server profile are mutually exclusive.
+        if cfg!(target_os = "linux") && tokens[i] == "-ea" {
+            i += 1;
+            continue;
+        }
         if tokens[i] == "-url" || tokens[i] == "-p" {
             if i + 1 < tokens.len() && !tokens[i + 1].starts_with('-') {
                 i += 1;
@@ -56,8 +69,12 @@ pub fn compose_args(
         args.push(tokens[i].clone());
         i += 1;
     }
-    args.push("-url".into());
-    args.push(server.url.clone());
+    if cfg!(target_os = "linux") && server.url.is_empty() {
+        args.push("-ea".into());
+    } else {
+        args.push("-url".into());
+        args.push(server.url.clone());
+    }
     if !server.pcbid.trim().is_empty() {
         args.push("-p".into());
         args.push(server.pcbid.clone());
@@ -137,12 +154,22 @@ impl Request {
         }
         let server = &self.server;
         if game.is_spice() {
-            if server.id.is_nil() || game.server_id != Some(server.id) || server.segatools {
+            let local = cfg!(target_os = "linux")
+                && game.server_id.is_none()
+                && server.id.is_nil()
+                && server.url.is_empty()
+                && server.pcbid.is_empty()
+                && !server.segatools;
+            if !local
+                && (server.id.is_nil() || game.server_id != Some(server.id) || server.segatools)
+            {
                 return Err(
                     "Select a spice2x server with a valid service URL in Edit Game.".into(),
                 );
             }
-            server.validate_connection()?;
+            if !local {
+                server.validate_connection()?;
+            }
             safe_relative_exe(&game.exe)?;
         } else if game.server_id.is_some() || !server.url.is_empty() {
             // With no selection, leave the game's existing INI alone.
@@ -168,6 +195,24 @@ pub struct Preflight {
 impl Preflight {
     pub fn game(&self) -> &GameEntry {
         &self.request.game
+    }
+
+    /// Begin only after the UI has accepted the plan. A cancelled preflight
+    /// or a trip to the configurator must leave the desktop alone.
+    pub fn rotate_for_launch(&self) -> Result<Option<crate::display::Rotation>, String> {
+        let Some(deg) = self.game().screen_rotation else {
+            return Ok(None);
+        };
+        if self.request.config_mode || !crate::platform::has_rotation() {
+            return Ok(None);
+        }
+        #[cfg(target_os = "linux")]
+        if let Search::Spice(exe) = &self.search {
+            if linux::host_rotates(exe, self.game()) {
+                return Ok(None);
+            }
+        }
+        crate::display::Rotation::begin(deg)
     }
 }
 
@@ -214,15 +259,23 @@ pub fn preflight(request: Request, cancelled: &AtomicBool) -> Result<Preflight, 
         }
         check()?;
         let exe = folder.join(safe_relative_exe(&game.exe)?);
+        #[cfg(target_os = "linux")]
+        let exe = linux::spice_program(exe);
         if !exe.is_file() {
             return Err(format!("{} not found in {}", game.exe, game.folder));
         }
+        #[cfg(windows)]
         let mut cmd = Command::new(&exe);
-        cmd.current_dir(folder).args(compose_args(
-            &game.args,
-            &request.server,
-            request.config_mode,
-        ));
+        #[cfg(target_os = "linux")]
+        let mut cmd = command_for(&exe);
+        let args = compose_args(&game.args, &request.server, request.config_mode);
+        #[cfg(target_os = "linux")]
+        let args = if !request.config_mode && linux::host_rotates(&exe, game) {
+            linux::with_rotation(args, game.screen_rotation)?
+        } else {
+            args
+        };
+        cmd.current_dir(folder).args(args);
         (Some(cmd), Search::Spice(exe))
     };
     check()?;
@@ -321,12 +374,16 @@ pub fn launch_notifying(
         crate::segatools::apply_server(Path::new(&game.folder), &server.url, &server.keychip)?;
     }
     let search = plan.search;
+    #[cfg(target_os = "linux")]
+    let previous = linux::snapshot(&search);
     let child = match (plan.command, &search) {
         (None, Search::Steam(steam)) => crate::steam::launch(steam.appid)?,
         (Some(mut cmd), _) => cmd.spawn().map_err(|e| format!("Launch failed: {e}"))?,
         _ => return Err("Missing launch command".into()),
     };
 
+    #[cfg(target_os = "linux")]
+    let child = (child, previous);
     let waiting = matches!(search, Search::Steam(_) | Search::Script { .. });
     begin
         .send((child, search))
@@ -488,11 +545,13 @@ impl Search {
     }
 }
 
+#[cfg(windows)]
 struct Process {
     handle: OwnedHandle,
     can_stop: bool,
 }
 
+#[cfg(windows)]
 impl Process {
     fn pid(&self) -> u32 {
         // SAFETY: The worker holds the queryable process handle throughout.
@@ -535,6 +594,7 @@ impl Process {
     }
 }
 
+#[cfg(windows)]
 fn created(handle: &OwnedHandle) -> Option<u64> {
     use windows_sys::Win32::Foundation::FILETIME;
     let [mut start, mut end, mut kernel, mut user] = [FILETIME::default(); 4];
@@ -554,6 +614,7 @@ fn created(handle: &OwnedHandle) -> Option<u64> {
     Some((u64::from(start.dwHighDateTime) << 32) | u64::from(start.dwLowDateTime))
 }
 
+#[cfg(windows)]
 fn image_path(handle: &OwnedHandle) -> Option<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     let mut buffer = vec![0u16; 32_768];
@@ -570,6 +631,7 @@ fn image_path(handle: &OwnedHandle) -> Option<PathBuf> {
         .ok()
 }
 
+#[cfg(windows)]
 struct Discovery {
     root: PathBuf,
     image: Option<String>,
@@ -578,6 +640,7 @@ struct Discovery {
     since: u64,
 }
 
+#[cfg(windows)]
 impl Discovery {
     fn matches(&self, path: &Path, created: u64) -> bool {
         if created < self.since {
@@ -721,12 +784,14 @@ impl Discovery {
 }
 
 #[derive(Clone, Copy)]
+#[cfg(windows)]
 enum Source<'a> {
     Steam,
     Script(&'a Process),
     Successor(&'a Process),
 }
 
+#[cfg(windows)]
 fn snapshot_parent(pid: u32) -> Option<u32> {
     let mut parent = None;
     visit_processes(|entry| {
@@ -737,6 +802,7 @@ fn snapshot_parent(pid: u32) -> Option<u32> {
     parent
 }
 
+#[cfg(windows)]
 fn visit_processes(mut visit: impl FnMut(&PROCESSENTRY32W)) {
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -762,14 +828,19 @@ fn visit_processes(mut visit: impl FnMut(&PROCESSENTRY32W)) {
     }
 }
 
+#[cfg(windows)]
 const POLL: Duration = Duration::from_millis(250);
+#[cfg(windows)]
 const SCRIPT_APPEAR_GRACE: Duration = Duration::from_secs(20);
+#[cfg(windows)]
 const STEAM_APPEAR_GRACE: Duration = Duration::from_secs(180);
+#[cfg(windows)]
 const STEAM_HANDOFF_GRACE: Duration = Duration::from_secs(5);
 
 /// A Steam client can launch the second executable itself after the stub
 /// exits. Only observe newer processes on the original verified path list.
 /// Script and spice successors still require a pinned direct parent.
+#[cfg(windows)]
 fn steam_successor(discovery: &Discovery, previous: u64) -> Option<Discovery> {
     Some(Discovery {
         root: discovery.root.clone(),
@@ -780,12 +851,14 @@ fn steam_successor(discovery: &Discovery, previous: u64) -> Option<Discovery> {
     })
 }
 
+#[cfg(windows)]
 enum Handoff<T> {
     Found(T),
     TimedOut,
     Cancelled,
 }
 
+#[cfg(windows)]
 fn wait_for_handoff<T>(
     mut find: impl FnMut() -> Option<T>,
     deadline: Instant,
@@ -817,6 +890,7 @@ fn wait_for_handoff<T>(
     Handoff::TimedOut
 }
 
+#[cfg(windows)]
 fn watch(
     child: Child,
     search: Search,
@@ -1030,6 +1104,7 @@ pub(crate) fn no_console(cmd: &mut Command) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
     use std::os::windows::io::AsHandle;
 
     #[test]
@@ -1127,6 +1202,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn steam_handoff_retries_then_honours_timeout_and_pending_cancel() {
         let (stop, commands) = mpsc::channel();
         let (events, _rx) = event_channel(|| {});
@@ -1155,6 +1231,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn delayed_steam_handoff_retains_verified_allowlist_and_advances_cutoff() {
         let root = PathBuf::from(r"D:\Steam\common\Game");
         let target = root.join("Game.exe");
@@ -1174,6 +1251,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn accepted_stop_waits_for_confirmed_exit_without_reporting_a_crash() {
         let mut child = idle_shell();
         let _keep_open = child.stdin.take().unwrap();
@@ -1189,6 +1267,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn discovery_rejects_old_instances_wrong_paths_and_unlisted_binaries() {
         let root = PathBuf::from(r"D:\Steam\common\Game");
         let target = root.join("Binaries/Win64/Game.exe");
@@ -1211,6 +1290,7 @@ mod tests {
         assert!(discovery.matches(&root.join("Game.exe"), 501));
     }
 
+    #[cfg(windows)]
     fn idle_shell() -> Child {
         use std::process::Stdio;
         let mut command = Command::new(system32_exe("cmd.exe"));
@@ -1224,6 +1304,7 @@ mod tests {
             .unwrap()
     }
 
+    #[cfg(windows)]
     fn shell_discovery(parent: &Process) -> Discovery {
         let exe = image_path(&parent.handle).unwrap();
         Discovery {
@@ -1236,6 +1317,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn newer_same_image_is_read_only_and_cannot_replace_the_original() {
         let mut original = idle_shell();
         let parent = Process {
@@ -1275,6 +1357,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn queued_terminate_cannot_follow_a_verified_child_across_handoff() {
         use std::io::Write;
         let mut original = idle_shell();
@@ -1324,6 +1407,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn failed_stop_preserves_tracking_and_stop_only_affects_owned_handle() {
         let mut unrelated = idle_shell();
         let mut owned = idle_shell();
@@ -1343,6 +1427,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn queued_wait_cancellation_wins_even_when_the_image_is_already_available() {
         let mut child = idle_shell();
         let _keep_open = child.stdin.take().unwrap();
@@ -1370,6 +1455,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn cancelling_handoff_does_not_count_a_play_or_kill_the_script() {
         let mut child = idle_shell();
         let _keep_open = child.stdin.take().unwrap();
@@ -1457,6 +1543,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn launch_generic_passes_args_to_process() {
         let dir = std::env::temp_dir().join(format!(
             "mq_generic_args_{}_{}",

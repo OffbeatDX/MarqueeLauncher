@@ -1,5 +1,5 @@
-# A release (docs/releases.md): the Windows zips (Marquee Launcher + standalone
-# Marquee ASIO for x64 and x86), built after the checks (checks.yml) have passed
+# A release (docs/releases.md): the Linux AppImage and Windows zips (Marquee Launcher
+# and Marquee ASIO for x64 and x86), built after the checks (checks.yml) have passed
 # for the commit. The packages and debug symbols are uploaded as this run's
 # artifacts. A tag's run then makes a DRAFT GitHub release with the packages
 # and their checksums; nothing is public until the owner publishes that draft.
@@ -97,6 +97,53 @@ jobs:
     needs: number
     if: ${{ !inputs.skip-checks }}
     uses: ./.github/workflows/checks.yml
+
+  linux:
+    name: Linux (AppImage)
+    needs: [checks, number]
+    if: ${{ !cancelled() && needs.number.result == 'success' && (needs.checks.result == 'success' || needs.checks.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      MARQUEE_APP_VERSION: ${{ needs.number.outputs.expected }}
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libssl-dev libfontconfig1-dev pkg-config python3-pil appstream desktop-file-utils \
+            fonts-dejavu-core libxkbcommon-x11-0 libxcb-xkb1 patchelf
+          toolchain=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$toolchain" --profile minimal
+          rustc --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: release-linux
+          save-if: ${{ github.ref_name == github.event.repository.default_branch }}
+      - name: Build and verify the versioned AppImage
+        run: |
+          /usr/bin/python3 packaging/linux/build-appimage.py
+          cd dist
+          image="MarqueeLauncher-$MARQUEE_APP_VERSION-x86_64.AppImage"
+          sha256sum --check "$image.sha256"
+          test "$("./$image" --appimage-extract-and-run --version)" = "Marquee Launcher $MARQUEE_APP_VERSION"
+      - name: Upload the AppImage
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: linux-dist
+          path: dist/*.AppImage
+          if-no-files-found: error
+          compression-level: 0
+      - name: Upload Linux debug symbols
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: MarqueeLauncher-${{ needs.number.outputs.expected }}-linux-symbols
+          path: dist/symbols/**
+          if-no-files-found: error
 
   windows:
     name: Windows (zips)
@@ -249,7 +296,7 @@ jobs:
           path: dist/symbols/**
           if-no-files-found: error
 
-  # A tag's release becomes a DRAFT GitHub release with the two Windows zips
+  # A tag's release becomes a DRAFT GitHub release with the AppImage, Windows zips
   # and their checksums attached (not the symbols, which stay this run's
   # artifacts) and notes generated from the commits; the owner reads it and
   # publishes it, or not. A draft made by an earlier run for the tag gets this
@@ -257,8 +304,8 @@ jobs:
   # stop at the artifacts. The one job that may write to the repository.
   publish:
     name: Draft GitHub release
-    needs: [number, windows]
-    if: ${{ !cancelled() && github.event_name == 'push' && github.ref_type == 'tag' && needs.windows.result == 'success' }}
+    needs: [number, windows, linux]
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref_type == 'tag' && needs.windows.result == 'success' && needs.linux.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -268,6 +315,12 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: windows-dist
+          path: packages
+
+      - name: Download the Linux AppImage
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: linux-dist
           path: packages
 
       - name: Draft release
@@ -281,6 +334,7 @@ jobs:
           # The packages by name, and nothing else (a package unpacked, a file
           # missing).
           files=(
+            "MarqueeLauncher-$VERSION-x86_64.AppImage"
             "MarqueeLauncher-$VERSION-windows-x64.zip"
             "MarqueeAsio-$VERSION-windows-x64.zip"
             "MarqueeLauncher-$VERSION-windows-x86.zip"

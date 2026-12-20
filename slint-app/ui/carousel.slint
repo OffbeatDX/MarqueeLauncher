@@ -332,7 +332,7 @@ export component HeroInfo inherits VerticalLayout {
                 font-weight: root.server-up ? 400 : 600;
             }
         }
-        if Platform.has-arcade && root.game.kind == GameKind.spice && root.game.server == "" : Text { text: Servers.names-spice.length == 0 ? "· No server — add one in Settings" : "· No server selected"; color: Theme.warning; font-size: root.meta-size; font-weight: 600; }
+        if Platform.has-arcade && root.game.kind == GameKind.spice && root.game.server == "" : Text { text: Platform.linux ? "· Local play" : Servers.names-spice.length == 0 ? "· No server — add one in Settings" : "· No server selected"; color: Platform.linux ? Theme.text2 : Theme.warning; font-size: root.meta-size; font-weight: 600; }
         if !Platform.has-arcade && (root.game.kind == GameKind.spice || root.game.kind == GameKind.segatools) : Text { text: "· Windows only"; color: Theme.warning; font-size: root.meta-size; font-weight: 600; }
     }
 

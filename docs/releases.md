@@ -11,7 +11,8 @@ The `marquee-build-version` crate (`build-version/`) works it out for both apps'
 (`APP_VERSION`):
 
 - **Only a release build takes a number.** That is a build with `MARQUEE_RELEASE_BUILD=1` (set
-  by `create-release.bat`) in a profile that inherits from `release`, or one given its number in
+  by `create-release.bat` or `packaging/linux/build-appimage.py`) in a profile that inherits
+  from `release`, or one given its number in
   `MARQUEE_APP_VERSION` (what the release workflow does).
 - **Every other build is `YYYY.M.D-dev`**: `cargo build`, `cargo test`, clippy, a plain
   `cargo build --release`. It counts nothing and writes nothing, so tests and quick builds
@@ -63,10 +64,44 @@ all and stops on the first failure, before packaging:
 
 To cut a release under a number chosen beforehand, set `MARQUEE_APP_VERSION` before running it.
 
+## Linux AppImage
+
+On x86-64 Linux, install the [native build dependencies](../README.md#linux) plus Python 3
+with Pillow, curl, binutils, patchelf, desktop-file-utils and AppStream (`appstreamcli`).
+The packager also needs DejaVu Sans, libxkbcommon, libxkbcommon-x11 and libxcb-xkb
+with their licence files. It recognises Debian and Arch package layouts.
+
+From the repository root, run
+
+```sh
+python3 packaging/linux/build-appimage.py
+```
+
+This builds the launcher with the locked dependencies and the release number above.
+Set `MARQUEE_APP_VERSION` to reuse a specific release number. The script downloads
+and verifies pinned copies of appimagetool, the AppImage runtime and Noto Sans CJK.
+It stages the launcher, keyboard libraries, fallback fonts, desktop metadata and
+notices in a temporary directory, validates the metadata and runs the packaged
+launcher with `--version` before replacing the output.
+
+- `dist/MarqueeLauncher-<version>-x86_64.AppImage` is the executable. Its SHA-256
+  checksum is in the adjacent `.AppImage.sha256` file.
+- `dist/symbols/<version>/linux/` keeps the matching stripped executable and debug
+  symbols for debugging. Keep these separate from the download.
+
+Build on the oldest distribution you intend to support. The AppImage uses the host's
+glibc, OpenSSL, Fontconfig and graphics stack. For example, building against Ubuntu
+22.04 targets glibc 2.35 and OpenSSL 3. On a newer build host, you can pass
+`--sysroot /path/to/ubuntu` to link against an unpacked Debian-style x86-64 root.
+Include the glibc development files, OpenSSL and Fontconfig development files,
+keyboard libraries, fonts and their licence files in that root. The host still
+provides the compiler and packaging tools. Check the finished image on the target
+system before distributing it.
+
 ## What a package holds
 
-Besides the program, every package carries three files, the same from `create-release.bat` and
-from the workflow:
+Each Windows package includes three files alongside the program, whether built locally
+or by the release workflow.
 
 | File | From |
 | --- | --- |
@@ -84,18 +119,19 @@ Nothing runs automatically on pushes or pull requests; contributors run the chec
 [`.github/workflows/checks.yml`](../.github/workflows/checks.yml) can also be run on demand
 (**Actions → Checks → Run workflow**).
 
-`.github/workflows/release.yml` runs the checks (formatting, tests, clippy, and `cargo audit`),
-builds the Windows zips (`MarqueeLauncher` and standalone `MarqueeAsio` for x64 and x86), and keeps
-the packages and debug symbols as the run's artifacts.
+`.github/workflows/release.yml` runs the Linux and Windows checks and `cargo audit`.
+It builds the x86-64 Linux AppImage on Ubuntu 24.04 and four Windows zips
+(`MarqueeLauncher` and standalone `MarqueeAsio` for x64 and x86). Each platform
+keeps its packages and debug symbols in separate workflow artifacts.
 
 - **On a tag** `v<number>` (and only a tag of that shape): the number is checked first (its
   form, and that it is dated today, yesterday or tomorrow by the runners' UTC clock), then
-  [checks](../.github/workflows/checks.yml) run on Windows along with `cargo audit`, then both
-  apps and drivers build with that number and confirm `.app-version` and both exes' version
-  resources match. The run ends with a **draft** GitHub release holding the two zips and
-  `SHA256SUMS.txt`, with notes generated from the commits. Nothing is public until the owner
-  publishes the draft. Running the tag again updates the draft; a published release is never
-  changed.
+  [checks](../.github/workflows/checks.yml) run on both platforms. Both jobs use the
+  same version. The Linux job checks the extracted AppImage's version and SHA-256.
+  After both jobs succeed, a **draft** GitHub release includes the AppImage, four
+  zips and a combined `SHA256SUMS.txt`, with notes generated from the commits.
+  The owner publishes the draft. A rerun can update an existing draft and leaves
+  published releases alone.
 - **By hand** (**Actions → Release → Run workflow**): an optional number (default: today's `.1`),
   and an optional "test build" toggle to skip checks. Artifacts only, no release.
 - Only the draft-release job may write to the repository (`contents: write`); everything else

@@ -118,6 +118,7 @@ pub(crate) fn nav(app: &AppWindow, delta: i32) {
                 ge.get_is_new(),
                 platform.get_has_rotation(),
                 platform.get_has_subscreen(),
+                platform.get_has_spice_updater(),
             );
             let cur = focused(nav.get_game_editor(), GameEditorSlot::None);
             if let Some(slot) = step(&slots, cur, delta) {

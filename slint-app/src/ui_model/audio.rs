@@ -220,6 +220,7 @@ pub(crate) fn refresh_asio_reg_status(app: &AppWindow) {
     request(app, Request::default());
 }
 
+#[cfg(any(windows, test))]
 pub(crate) fn poll_status(app: &AppWindow) {
     if !with_panel(app, |p| p.running) {
         refresh_asio_reg_status(app);

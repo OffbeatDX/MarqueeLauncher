@@ -15,7 +15,7 @@
 //! The same filter also notes window focus and the last keyboard/mouse/touch
 //! input, which Windows asks the system for (`GetForegroundWindow`,
 //! `GetLastInputInfo`) and other platforms have no portable call for:
-//! [`window_focused`] and [`since_last_input_ms`].
+//! [`window_focused`] and the idle timer.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -46,7 +46,7 @@ pub fn window_focused() -> bool {
 
 /// Milliseconds since the last keyboard, mouse or touch input to the main
 /// window (since [`install`] if there has been none).
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg(test)]
 pub fn since_last_input_ms() -> u64 {
     mono_ms().saturating_sub(LAST_INPUT_MS.load(Ordering::Relaxed))
 }

@@ -10,7 +10,12 @@ releases.
 
 ## Building
 
-You need Rust on Windows from [rustup](https://rustup.rs), which installs the version
+For Linux, see [the native launcher build](README.md#linux). The default workspace
+targets include the launcher and its core. Run `cargo fmt --all --check`, `cargo test --locked`
+and `cargo clippy --locked --all-targets -- -D warnings` there. The ASIO driver, test
+host and tray app require Windows.
+
+For Windows, install Rust from [rustup](https://rustup.rs), which installs the version
 `rust-toolchain.toml` names on the first build.
 
 ```sh

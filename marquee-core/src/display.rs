@@ -1,9 +1,26 @@
-#[cfg(not(windows))]
-pub fn current_rotation() -> Option<i32> {
-    None
+#[cfg(target_os = "linux")]
+pub use crate::platform::rotation_linux::Rotation;
+
+/// Owned by a running game. Also restored on failed spawn and launcher exit.
+#[cfg(windows)]
+pub struct Rotation(i32);
+
+#[cfg(windows)]
+impl Rotation {
+    pub fn begin(deg: i32) -> Result<Option<Self>, String> {
+        Ok(current_rotation().map(|previous| {
+            set_rotation(deg);
+            Self(previous)
+        }))
+    }
 }
-#[cfg(not(windows))]
-pub fn set_rotation(_deg: i32) {}
+
+#[cfg(windows)]
+impl Drop for Rotation {
+    fn drop(&mut self) {
+        set_rotation(self.0);
+    }
+}
 
 #[cfg(windows)]
 pub fn current_rotation() -> Option<i32> {

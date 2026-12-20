@@ -362,6 +362,7 @@ fn scenario_game_and_server_editors() {
         ed.set_name("Test Rhythm Game".into());
         ed.set_target(exe.to_str().unwrap().into());
         ed.set_track("rhythm.exe".into());
+        ed.set_rotation_index(4);
         ed.set_args("--launch-product=league_of_legends\n--launch-patchline=live".into());
         ed.invoke_save();
 
@@ -419,6 +420,8 @@ fn scenario_game_and_server_editors() {
         );
         t.app.invoke_game_edit();
         assert!(t.app.get_game_editor_open());
+        assert_eq!(t.cfg.borrow().library.games[0].screen_rotation, Some(270));
+        assert_eq!(t.app.global::<GameEdit>().get_rotation_index(), 4);
         assert_eq!(t.app.global::<GameEdit>().get_track(), "rhythm.exe");
         assert_eq!(
             t.app.global::<GameEdit>().get_args(),
@@ -500,6 +503,7 @@ fn scenario_settings_theme_clock_and_reload() {
 }
 
 fn scenario_failed_save_reload() {
+    #[cfg(windows)]
     use std::os::windows::fs::OpenOptionsExt;
     let dir = scratch_dir("locked_reload");
     let mut cfg = Config::default();
@@ -509,6 +513,14 @@ fn scenario_failed_save_reload() {
     settle_ui();
     let prefs = t.app.global::<Prefs>();
     let original = t.cfg.borrow().settings.clock_12h;
+    // Unix allows replacing an open file. Block the atomic rename with a
+    // directory at the destination, keeping the previous settings to restore.
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::rename(t.path("settings.json"), t.path("saved.json")).unwrap();
+        std::fs::create_dir(t.path("settings.json")).unwrap();
+    }
+    #[cfg(windows)]
     let file = std::fs::OpenOptions::new()
         .read(true)
         .share_mode(0)
@@ -523,7 +535,13 @@ fn scenario_failed_save_reload() {
         .get_msg()
         .contains("settings.json"));
     assert_eq!(t.cfg.borrow().settings.clock_12h, !original);
+    #[cfg(windows)]
     drop(file);
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::remove_dir(t.path("settings.json")).unwrap();
+        std::fs::rename(t.path("saved.json"), t.path("settings.json")).unwrap();
+    }
     prefs.invoke_reload();
     settle_ui();
     assert_eq!(t.cfg.borrow().settings.clock_12h, !original);

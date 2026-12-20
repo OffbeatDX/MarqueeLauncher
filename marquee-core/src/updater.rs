@@ -672,6 +672,7 @@ mod tests {
         let games = vec![GameEntry {
             name: "Bad".into(),
             folder: "Z:/no/such/folder".into(),
+            auto_update: true,
             ..GameEntry::default()
         }];
         let (updated, errors) = sync_all_spice(&games);

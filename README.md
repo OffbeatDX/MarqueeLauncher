@@ -1,6 +1,6 @@
 # Marquee Launcher
 
-**An arcade-focused game launcher for Windows cabinets and desktops.** [spice2x](https://github.com/spice2x/spice2x),
+**An arcade-focused game launcher for Windows and Linux.** [spice2x](https://github.com/spice2x/spice2x),
 [segatools](https://github.com/djhackersdev/segatools), Steam games, and generic programs in one
 carousel.
 
@@ -69,7 +69,63 @@ When used alongside Marquee Launcher, both apps share registration and `asio-set
 automatically. See [asio/marquee-asio-tray/README.md](asio/marquee-asio-tray/README.md) and
 [asio/ARCHITECTURE.md](asio/ARCHITECTURE.md).
 
-## Install
+## Linux
+
+The launcher runs natively on Wayland and X11. It needs working OpenGL, a file picker
+portal and `xdg-open`. To run the x86-64 AppImage, open a terminal in the folder
+containing the download and substitute its filename below.
+
+```sh
+chmod +x MarqueeLauncher-2026.12.20.2-x86_64.AppImage
+./MarqueeLauncher-2026.12.20.2-x86_64.AppImage
+```
+
+If FUSE is unavailable, add `--appimage-extract-and-run` to the launch command.
+The AppImage uses the same library as the native executable. For portable mode,
+put `library.json` or `settings.json` next to the AppImage. If you move or rename it,
+toggle **Start at login** off and on to update the saved path.
+
+See [Building the AppImage](docs/releases.md#linux-appimage) for packaging instructions.
+To build the executable alone, install Rust, a C/C++ toolchain, pkg-config and the
+OpenSSL development files, then run
+
+```sh
+cargo build --release --locked
+./target/release/marquee-slint
+```
+
+For development use `cargo run --locked`. The default workspace targets are the launcher
+and its core. Run `cargo test --locked` for their unit and end-to-end tests.
+
+- **spice2x** — Choose the game folder, select `spice64` or `spice`, and enter launch
+  parameters such as `-scard`. Marquee runs the Linux host in that folder when present.
+  Keep its matching Windows payload beside it. With only a Windows executable, Marquee
+  launches it via Wine. The Windows spice2x updater is disabled on Linux.
+- **Server** — Local play supplies `-ea`. To go online, add a profile in Settings → Servers
+  and select it in Edit → Server. Marquee supplies `-url` and `-p` from the profile.
+  Press **C** on the carousel to open the spice2x configurator.
+- **Programs** — Choose an executable or executable script, set an optional working folder,
+  and quote arguments containing spaces. Windows executables require `wine` on PATH.
+  A Linux spice2x host can manage its own Wine prefix and audio settings.
+- **Controllers** — Linux gamepads use `/dev/input/js*` (joydev). Check the device in
+  Controls to customize its bindings.
+- **KDE display rotation** — Install `kscreen-doctor` (libkscreen on Arch and CachyOS).
+  In **Edit Game → Screen Rotation**, select **90°** for KDE Left or **270°** for KDE
+  Right. Keep the second display in landscape. The launcher restores your layout
+  on exit. Native Spice hosts handle their own rotation via `-autoorientation`,
+  so use a build with that option. An explicit editor angle takes precedence
+  over a rotation argument. **No change** leaves existing arguments in effect.
+- **Data** — The library, settings, stats and log live in `$XDG_CONFIG_HOME/MarqueeLauncher`
+  (normally `~/.config/MarqueeLauncher`). Artwork uses `$XDG_CACHE_HOME/MarqueeLauncher`.
+  Portable files beside the binary and `MARQUEE_CONFIG_DIR` still take precedence.
+
+Marquee ASIO, the launcher’s separate touchscreen grid, global hotkeys and UI sounds
+are Windows features. A game can still use its own second display.
+Linux process tracking for Steam and detached scripts observes native executables under
+the game directory. Proton handoffs and games that spawn separate Wine processes may
+need a game-specific launch script that waits for the game to exit.
+
+## Windows install
 
 Requires Windows 10 or 11 (64-bit or 32-bit). Nothing to install—extract anywhere and run.
 
@@ -83,14 +139,14 @@ Requires Windows 10 or 11 (64-bit or 32-bit). Nothing to install—extract anywh
 Prebuilt packages and `SHA256SUMS.txt` are published on the
 [GitHub Releases](https://github.com/OffbeatDX/MarqueeLauncher/releases/latest) page.
 
-## Build
+## Windows build
 
 The Rust toolchain is pinned in [rust-toolchain.toml](rust-toolchain.toml) (`rustup` installs it on
 the first build).
 
 Run `create-release.bat` to run checks, build and embed the 32-bit and 64-bit Marquee ASIO drivers
 into both `MarqueeLauncher.exe` and `MarqueeAsio.exe`, and package release zips into `dist/`. A
-plain `cargo build --release` builds the apps without embedded ASIO drivers (see
+plain `cargo build --release -p marquee-slint -p marquee-asio-tray` builds both apps without embedded ASIO drivers (see
 [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/releases.md](docs/releases.md)).
 
 Core logic lives in `marquee-core/`, the [Slint](https://slint.dev) UI in `slint-app/`, and the

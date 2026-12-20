@@ -617,8 +617,10 @@ fn apply_platform(app: &AppWindow) {
     let g = app.global::<crate::Platform>();
     g.set_has_asio(p::HAS_ASIO);
     g.set_has_arcade(p::HAS_ARCADE);
+    g.set_has_spice_updater(p::HAS_SPICE_UPDATER);
+    g.set_linux(cfg!(target_os = "linux"));
     g.set_has_subscreen(p::HAS_SUBSCREEN);
-    g.set_has_rotation(p::HAS_ROTATION);
+    g.set_has_rotation(p::has_rotation());
     g.set_has_sounds(p::HAS_SOUNDS);
     g.set_autostart_label(p::AUTOSTART_LABEL.into());
     g.set_program_hint(p::PROGRAM_HINT.into());

@@ -172,6 +172,9 @@ pub fn run() -> Result<(), slint::PlatformError> {
     );
 
     let app = AppWindow::new()?;
+    // Slint now has a context, but winit has not shown the window yet.
+    #[cfg(target_os = "linux")]
+    slint::set_xdg_app_id("app.marqueelauncher.MarqueeLauncher")?;
     // A later launch asks this one to show itself (Unix; on Windows the later
     // launch raises the window directly).
     {

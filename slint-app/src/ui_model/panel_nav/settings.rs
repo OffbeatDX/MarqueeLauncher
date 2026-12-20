@@ -29,6 +29,7 @@ pub(crate) struct SettingsLayout {
     pub ui_sounds: bool,
     /// This build runs spice2x/segatools: the Servers and spice2x cards.
     pub has_arcade: bool,
+    pub has_spice_updater: bool,
     /// This build has the Subscreen card.
     pub has_subscreen: bool,
     /// This build has the Sounds card.
@@ -55,6 +56,7 @@ impl Default for SettingsLayout {
             has_pin: false,
             ui_sounds: false,
             has_arcade: true,
+            has_spice_updater: true,
             has_subscreen: true,
             has_sounds: true,
             has_asio: true,
@@ -81,6 +83,7 @@ impl SettingsLayout {
             has_pin: app.global::<Kiosk>().get_has_pin(),
             ui_sounds: app.global::<Sounds>().get_enabled(),
             has_arcade: platform.get_has_arcade(),
+            has_spice_updater: platform.get_has_spice_updater(),
             has_subscreen: platform.get_has_subscreen(),
             has_sounds: platform.get_has_sounds(),
             has_asio: platform.get_has_asio(),
@@ -158,8 +161,11 @@ pub(crate) fn settings_slots(l: &SettingsLayout) -> Vec<(SettingsSlot, i32)> {
             push(&mut out, Refresh);
         }
         out.extend((0..l.servers).map(|i| (Server, i)));
-        for slot in [AddServer, UpdateSpice, UpdateBefore, IncludePre] {
-            push(&mut out, slot);
+        push(&mut out, AddServer);
+        if l.has_spice_updater {
+            for slot in [UpdateSpice, UpdateBefore, IncludePre] {
+                push(&mut out, slot);
+            }
         }
     }
 
