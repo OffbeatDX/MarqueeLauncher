@@ -98,6 +98,24 @@ keyboard libraries, fonts and their licence files in that root. The host still
 provides the compiler and packaging tools. Check the finished image on the target
 system before distributing it.
 
+### Arch Linux (AUR)
+
+On x86-64 Arch Linux, use the release number to stage `marqueelauncher-bin` from
+the published AppImage. The preparation script verifies the download and writes
+the recipe and `.SRCINFO` under `dist/aur/`.
+
+```sh
+version=2026.12.21.2
+packaging/linux/aur/prepare.sh "$version"
+(cd "dist/aur/$version/marqueelauncher-bin" && makepkg)
+packaging/linux/aur/check.sh "dist/aur/$version"
+```
+
+For a GitHub draft, run `prepare.sh --draft` with the version and an authenticated
+`gh`, then use `SRCDEST="$PWD/../.draft-cache" makepkg` in the staged package directory.
+For a packaging revision, `--pkgrel N` with `N` greater than 1 changes the staging
+directory to `dist/aur/<version>-<N>/`.
+
 ## What a package holds
 
 Each Windows package includes three files alongside the program, whether built locally

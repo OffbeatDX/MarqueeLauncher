@@ -7,6 +7,7 @@ carousel.
 [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
 
 [**Download**](https://github.com/OffbeatDX/MarqueeLauncher/releases/latest) ·
+[Arch Linux (AUR)](https://aur.archlinux.org/packages/marqueelauncher-bin) ·
 [Guide](docs/guide.md) · [Marquee ASIO](asio/marquee-asio-tray/README.md) · [Releases](docs/releases.md)
 
 ![Marquee Launcher: the game carousel](docs/images/carousel.webp)
@@ -72,13 +73,17 @@ automatically. See [asio/marquee-asio-tray/README.md](asio/marquee-asio-tray/REA
 ## Linux
 
 The launcher runs natively on Wayland and X11. It needs working OpenGL, a file picker
-portal and `xdg-open`. To run the x86-64 AppImage, open a terminal in the folder
-containing the download and substitute its filename below.
+portal and `xdg-open`.
 
-```sh
-chmod +x MarqueeLauncher-2026.12.20.2-x86_64.AppImage
-./MarqueeLauncher-2026.12.20.2-x86_64.AppImage
-```
+- **Arch Linux (AUR):** install [`marqueelauncher-bin`](https://aur.archlinux.org/packages/marqueelauncher-bin) from the AUR.
+- **AppImage (x86-64)** — [Download the latest AppImage](https://github.com/OffbeatDX/MarqueeLauncher/releases/latest)
+  and open a terminal in its folder. If you have multiple versions there, replace `*`
+  with the version you want to run.
+
+  ```sh
+  chmod +x MarqueeLauncher-*-x86_64.AppImage
+  ./MarqueeLauncher-*-x86_64.AppImage
+  ```
 
 If FUSE is unavailable, add `--appimage-extract-and-run` to the launch command.
 The AppImage uses the same library as the native executable. For portable mode,
