@@ -19,10 +19,10 @@ carousel.
 - **Built for controllers.** Every menu, setting, and editor works from a gamepad, arcade
   controller (including relative turntable/knob axes), or keyboard. Everything is remappable in
   **Controls**.
-- **Touchscreen second screen.** Quick-launch tile grid with live output/loopback volume faders,
-  on-screen numpad/top-row keypads, a virtual keyboard, and optional automatic touchscreen routing
-  for games whose subscreen draws on the main monitor ([details](docs/guide.md#touchscreen-on-a-second-monitor)).
-- **Virtual ASIO audio.** Ships **Marquee ASIO**, an out-of-process virtual ASIO driver with live
+- **Second screen.** Launch games from the Quick Launch grid, pinch to resize tiles, search
+  the library and see the Now Playing strip. Windows also offers live volume faders and
+  [automatic touchscreen routing](docs/guide.md#touchscreen-on-a-second-monitor).
+- **Virtual ASIO audio on Windows.** Ships **Marquee ASIO**, an out-of-process virtual ASIO driver with live
   output and OBS loopback faders that releases your audio interface cleanly even if a game crashes
   or is force-killed ([architecture](asio/ARCHITECTURE.md)).
 - **Artwork first.** Full-bleed hero backdrops with dynamic accent colours pulled from each game's
@@ -97,30 +97,43 @@ cargo build --release --locked
 For development use `cargo run --locked`. The default workspace targets are the launcher
 and its core. Run `cargo test --locked` for their unit and end-to-end tests.
 
-- **spice2x** — Choose the game folder, select `spice64` or `spice`, and enter launch
-  parameters such as `-scard`. Marquee runs the Linux host in that folder when present.
-  Keep its matching Windows payload beside it. With only a Windows executable, Marquee
-  launches it via Wine. The Windows spice2x updater is disabled on Linux.
+- **spice2x** — Install [spice2tux](https://github.com/OffbeatDX/spice2tux) on `PATH`
+  (AUR `spice2tux-bin`) or in `~/.local/bin`. Choose **Import from spice2tux** on the
+  **Welcome Hub** or **Add to your library** screen, or select a folder containing
+  `spice64.exe` or `spice.exe`. Add launch arguments such as `-scard` as needed.
+  As on Windows, Marquee verifies the upstream spice2x download against its checksum
+  and syncs both executables and `spicecfg.exe` into the game folder.
+- **spice2tux** — Choose **Settings → SPICE2X → Open spice2tux** to manage profiles or
+  **Edit Game → Open in spice2tux…** to open the current game. It keeps per-game
+  Wine prefixes, DXVK, DirectX June 2010 and PipeWire ASIO outside the game folder,
+  so you can use the same files on Windows. Without it, Marquee runs a legacy
+  `spice64` or `spice` host in the game folder if present, or uses `wine`
+  ([setup and launch options](docs/guide.md#spice2x-on-linux)).
 - **Server** — Local play supplies `-ea`. To go online, add a profile in Settings → Servers
   and select it in Edit → Server. Marquee supplies `-url` and `-p` from the profile.
   Press **C** on the carousel to open the spice2x configurator.
 - **Programs** — Choose an executable or executable script, set an optional working folder,
   and quote arguments containing spaces. Windows executables require `wine` on PATH.
-  A Linux spice2x host can manage its own Wine prefix and audio settings.
 - **Controllers** — Linux gamepads use `/dev/input/js*` (joydev). Check the device in
   Controls to customize its bindings.
-- **KDE display rotation** — Install `kscreen-doctor` (libkscreen on Arch and CachyOS).
-  In **Edit Game → Screen Rotation**, select **90°** for KDE Left or **270°** for KDE
-  Right. Keep the second display in landscape. The launcher restores your layout
-  on exit. Native Spice hosts handle their own rotation via `-autoorientation`,
-  so use a build with that option. An explicit editor angle takes precedence
-  over a rotation argument. **No change** leaves existing arguments in effect.
+- **Second screen** — On KDE Wayland, Hyprland, wlroots compositors and X11, enable
+  **Settings → Second Screen** for the Quick Launch grid, multi-touch pinch-to-zoom,
+  Search and the Now Playing strip. The on-screen **Numpad**, **Top Row** and
+  **Keyboard** use `/dev/uinput`, with `ydotool` or `xdotool` (X11) as fallbacks.
+  Search has its own keyboard even when none of these are available.
+- **Display rotation** — spice2tux handles rotation and 120 Hz across desktop
+  environments and restores your layout on exit. With `--no-profile`, Marquee
+  handles rotation on KDE using `kscreen-doctor`. In **Edit Game → Screen Rotation**,
+  select **90°** for KDE Left or **270°** for KDE Right.
+- **Interface sounds** — Enable them in **Settings → Audio**. Marquee uses PipeWire
+  or PulseAudio via `libpulse-simple`, falls back to ALSA and releases the audio
+  device on launch so the game can use the spice2tux PipeWire ASIO bridge.
 - **Data** — The library, settings, stats and log live in `$XDG_CONFIG_HOME/MarqueeLauncher`
   (normally `~/.config/MarqueeLauncher`). Artwork uses `$XDG_CACHE_HOME/MarqueeLauncher`.
   Portable files beside the binary and `MARQUEE_CONFIG_DIR` still take precedence.
 
-Marquee ASIO, the launcher’s separate touchscreen grid, global hotkeys and UI sounds
-are Windows features. A game can still use its own second display.
+Marquee ASIO, automatic touchscreen routing and the global force-stop hotkey are
+Windows-only.
 Linux process tracking for Steam and detached scripts observes native executables under
 the game directory. Proton handoffs and games that spawn separate Wine processes may
 need a game-specific launch script that waits for the game to exit.

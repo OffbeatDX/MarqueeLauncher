@@ -9,21 +9,45 @@ It contains no game: it starts the ones you already have.
 ## What you need
 
 - Windows 10 or 11 (64-bit or 32-bit). Nothing to install.
+- On Linux, use the separate x86-64 [AppImage](https://github.com/OffbeatDX/MarqueeLauncher/releases/latest).
 
 ## Getting started
 
-Extract the whole zip where you like and run `MarqueeLauncher.exe`.
+On Windows, extract the whole zip where you like and run `MarqueeLauncher.exe`.
 
-The first start offers three ways to add games:
+The Welcome Hub offers these ways to add games.
 
 | Choice | Adds |
 | --- | --- |
 | **Scan arcade folder** | The spice2x and segatools games found in a folder |
 | **Import from Steam** | The installed Steam games you tick |
+| **Import from spice2tux** (Linux with spice2tux installed) | Games saved in spice2tux |
 | **Add manually** | Any program or script |
 
 Then plug in a controller, open **Controls**, choose **Add controller** and set your buttons.
 Every binding can be changed there.
+
+For menu and navigation sounds, turn on **Settings > Audio > Interface sounds**.
+The launcher releases the audio device automatically when a game starts.
+
+## Linux AppImage
+
+Make the AppImage executable and run it. For spice2x, install
+[spice2tux](https://github.com/OffbeatDX/spice2tux) on `PATH` or in `~/.local/bin`.
+Choose **Import from spice2tux** on the **Welcome Hub** or **Add to your library**
+screen, or select your usual Windows game folder. Use **Settings > SPICE2X > Open
+spice2tux** to manage profiles or **Edit Game > Open in spice2tux…** for one game.
+spice2tux keeps each game's Wine prefix outside the game folder. Linux supports
+the same checksum-verified spice2x updates and interface sounds as Windows.
+
+On KDE Wayland, Hyprland, wlroots compositors and X11, turn on **Settings > Second
+Screen > Enable second screen** for the Quick Launch grid, Search and the Now Playing
+strip. Pinch with two fingers to zoom the grid. The on-screen **Numpad**, **Top Row**
+and **Keyboard** use `/dev/uinput` or fall back to `ydotool` or `xdotool` (X11) when
+available. Search works even without these tools.
+
+Marquee ASIO, automatic touchscreen routing and the global force-stop hotkey
+are Windows-only.
 
 ## "Windows protected your PC"
 

@@ -1,8 +1,9 @@
 # User Guide
 
-Detailed setup and reference for Marquee Launcher on Windows 10 and 11 (64-bit and 32-bit). For the
-standalone virtual ASIO driver and tray app on its own, see
-[Marquee ASIO](../asio/marquee-asio-tray/README.md).
+Detailed setup and reference for Marquee Launcher on Windows 10 and 11 (64-bit and 32-bit)
+and [Linux](../README.md#linux). Elevation, the global force-stop hotkey, automatic
+touchscreen routing and [Marquee ASIO](../asio/marquee-asio-tray/README.md)
+are Windows-only.
 
 ## Controls
 
@@ -30,17 +31,44 @@ release once. **Check for launcher updates at startup** is off by default. Turn 
 automatically each time you start the launcher. **View release** opens the official release page
 in your browser; the launcher never downloads or installs its own updates.
 
+On Windows and Linux, **Settings → spice2x → Check for updates before launch** enables
+automatic spice2x updates. Marquee verifies the upstream download against its published
+checksum, then syncs `spice.exe`, `spice64.exe` and `spicecfg.exe` into the game folder.
+To skip updates for one game, untick **Auto-update spice2x in this folder** in **Edit Game**.
+
 Automatic spice2x checks reuse a successful result for six hours per release channel.
 While checking or downloading, choose **Cancel** to stop the request or **Launch installed
 version** to play without waiting. Once installation starts, let it finish before closing
 the launcher. **Interface scale** changes the size of the main window’s text and controls.
 
+## spice2x on Linux
+
+Install [spice2tux](https://github.com/OffbeatDX/spice2tux) on `PATH` (the AUR package
+`spice2tux-bin` installs `/usr/bin/spice2tux`). Marquee also checks `~/.local/bin/spice2tux`.
+Choose **Import from spice2tux** on the **Welcome Hub** or the **Add to your library**
+screen at the end of the carousel. Select games from the spice2tux library, normally
+`~/.local/share/spice2tux/games.json`. Use **Settings → SPICE2X → Open spice2tux**
+to manage profiles or **Edit Game → Open in spice2tux…** to open the current game.
+
+For a game folder with just the upstream Windows build of spice2x, Marquee runs
+`spice2tux --game <folder> --exe <spice64.exe|spice.exe>` followed by your launch
+arguments. Each game gets an isolated Wine prefix. spice2tux manages DXVK, DirectX
+June 2010 and PipeWire ASIO under `~/.local/share/spice2tux/`, keeping Linux files
+out of the game folder. Without spice2tux, Marquee uses a matching legacy `spice64`
+or `spice` host in the folder if present, otherwise `wine`.
+
+spice2tux handles 120 Hz and display rotation across desktop environments and restores
+your layout on exit. An angle in **Edit Game → Screen Rotation** overrides a manual
+`-autoorientation` argument. **No change** preserves your arguments. If you pass
+`--no-profile`, Marquee handles rotation and restoration itself on KDE using
+`kscreen-doctor` (libkscreen on Arch and CachyOS).
+
 ## Preparing a game
 
 The launcher checks the selected server before starting an update. A spice2x game
-needs a spice2x profile with a service address and PCBID. Choose **Use segatools.ini**
-to leave the server configured by a segatools game untouched. Reassign games before
-changing the type of a server they use.
+needs a spice2x profile with a service address and PCBID unless you choose local play
+(`-ea`) on Linux. Choose **Use segatools.ini** to leave the server configured by a
+segatools game untouched. Reassign games before changing the type of a server they use.
 
 While **Preparing launch** is visible, use **Cancel launch**, Escape or Back to
 cancel. A disk operation already in progress may need to finish before you can retry.
@@ -71,10 +99,32 @@ stop that game (with the bind or the Stop button). `Alt+F4` always remains an op
 
 ## Touchscreen on a second monitor
 
+In **Settings → Second Screen**, turn on **Enable second screen**. Choose **Monitor**
+to override automatic selection. If you have a display without touch or Marquee
+doesn't detect your touchscreen, turn on **Show without touchscreen**.
+
+Tap a tile in **Quick Launch** to play, hold it to toggle a favorite, or pinch with
+two fingers to resize the grid. **Search** filters the library on both screens.
+During a game, the **Now Playing** strip shows the active title.
+
+### Linux
+
+The second screen works on KDE Wayland, Hyprland, wlroots compositors and X11.
+Marquee looks for displays using `kscreen-doctor`, `hyprctl`, `wlr-randr` or `xrandr`,
+respectively. It detects touchscreens through `/sys/class/input` and can read KDE's
+display assignment. Use your desktop's display or input settings to change that assignment.
+
+The on-screen **Numpad**, **Top Row** and **Keyboard** send keys using `/dev/uinput`
+when your account has write access. Marquee can also use `ydotool` or, on X11,
+`xdotool` from `PATH`. Without a keyboard backend, Marquee hides those three buttons.
+**Search** still opens the on-screen keyboard and accepts input directly.
+
+### Automatic touchscreen routing on Windows
+
 Many Bemani games draw their subscreen on the **main** monitor and expect the touchscreen to land
 there, while the launcher's quick-launch window lives on the touchscreen's own monitor. Turn on
-**Settings → Second screen → Manage touchscreen routing**, then tick **Touch on the main screen
-while playing** in the editor of each game that wants it:
+**Settings → Second Screen → Manage touchscreen routing**, then tick **Route touch to main screen
+while playing** in **Edit Game** for each game that needs it.
 
 - In the launcher, touch is kept on the monitor the quick-launch window is on.
 - While a game with that option runs, touch goes to the main monitor and comes back when the game
@@ -94,6 +144,13 @@ until the launcher next starts.
 To put touch back by hand: open **Tablet PC Settings** (`Control Panel → Hardware and Sound →
 Tablet PC Settings`), click **Setup…** under Display, choose **Touch input** and touch the screen
 it should belong to—or simply unplug and replug the touchscreen (or restart Windows).
+
+## Interface sounds
+
+Turn on **Settings → Audio → Interface sounds** and set **Sound volume** for navigation
+and menu cues. Windows uses WASAPI. Linux uses PipeWire or PulseAudio through
+`libpulse-simple`, with ALSA as a fallback. Marquee releases the audio device on launch
+so the spice2tux PipeWire ASIO bridge can use it. Cues resume when the game exits.
 
 ## Audio — Marquee ASIO
 
@@ -134,6 +191,9 @@ which both apps read and write. Move a fader in one and the other follows.
 
 ## Data & Config Locations
 
+- On Linux, settings, library, stats, log and `spice-cache` live in
+  `$XDG_CONFIG_HOME/MarqueeLauncher` (normally `~/.config/MarqueeLauncher`). Artwork
+  uses `$XDG_CACHE_HOME/MarqueeLauncher` (normally `~/.cache/MarqueeLauncher`).
 - `%APPDATA%\MarqueeLauncher`: config (`settings.json`, `library.json`, `stats.json`), `launcher.log`, and `spice-cache`.
 - `%APPDATA%\MarqueeASIO`: everything belonging to the driver — `asio-settings.json`, `asio.json`, `asio-status.json`, `asio-driver.log`, `asio-host-<pid>.log`, and `driver\` (registered driver DLLs, audio hosts, and `driver.json`).
 - `%LOCALAPPDATA%\MarqueeLauncher`: downscaled covers/banners (`art-cache`) and fetched Steam art (`steam-art`).
