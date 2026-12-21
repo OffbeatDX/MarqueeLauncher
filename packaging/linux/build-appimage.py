@@ -161,6 +161,24 @@ def find(paths):
     raise SystemExit("Missing file. Looked in " + ", ".join(map(str, paths)))
 
 
+def validate_desktop(path):
+    """Allow Desktop Entry 1.5 keys that Ubuntu 22.04's desktop-file-utils 0.26 predates."""
+    res = sp.run(["desktop-file-validate", path], text=True, capture_output=True)
+    output = (res.stdout or "") + (res.stderr or "")
+    if output.strip():
+        print(output.rstrip())
+    if res.returncode == 0:
+        return
+    unknown = (
+        'key "SingleMainWindow" in group "Desktop Entry", but keys extending',
+        'key "PrefersNonDefaultGPU" in group "Desktop Entry", but keys extending',
+    )
+    errors = [line for line in output.splitlines()
+              if "error:" in line and not any(u in line for u in unknown)]
+    if errors or not output.strip():
+        raise SystemExit(f"desktop-file-validate failed for {path}")
+
+
 def stage(app, binary, version, sysroot, noto, license_file):
     share = app / "usr/share"
     doc = share / "doc/marquee-launcher"
@@ -189,7 +207,7 @@ def stage(app, binary, version, sysroot, noto, license_file):
     xml = (LINUX / meta.name).read_text()
     release_date = datetime.date(*map(int, version.split(".")[:3]))
     meta.write_text(xml.replace("@VERSION@", version).replace("@DATE@", release_date.isoformat()))
-    sp.run(["desktop-file-validate", app / desktop], check=True)
+    validate_desktop(app / desktop)
     sp.run(["appstreamcli", "validate", "--no-net", "--explain", meta], check=True)
     icon = f"{APP_ID}.png"
     with Image.open(ROOT / "slint-app/assets/icon.png") as original:
