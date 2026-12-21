@@ -38,6 +38,7 @@ export component CtlBtn inherits Rectangle {
 }
 
 export component Keypad inherits Rectangle {
+    in property <bool> show-toggle: true;
     in-out property <bool> open: false;
     in property <[int]> digits: [7, 8, 9, 4, 5, 6, 1, 2, 3, 0];
     in property <bool> anchor-left: false;
@@ -83,8 +84,9 @@ export component Keypad inherits Rectangle {
     ];
 
     changed open => { if (root.open) { root.opened(); } }
+    changed show-toggle => { if (!root.show-toggle) { root.open = false; } }
 
-    Rectangle {
+    if root.show-toggle : Rectangle {
         x: root.tgl-x;
         y: root.tgl-y;
         width: root.tgl-w;
@@ -118,7 +120,7 @@ export component Keypad inherits Rectangle {
     // Slide up + fade instead of popping. Kept in the tree while closed so the
     // exit can animate; `open` (not the animation) gates interactivity, so keys
     // stop responding the instant it closes even as they fade.
-    Rectangle {
+    if root.show-toggle : Rectangle {
         property <float> t: root.open ? 0.0 : 1.0;
         animate t { duration: Theme.dur-med; easing: cubic-bezier(0.16, 1, 0.3, 1); }
         visible: root.open || self.t < 1.0;

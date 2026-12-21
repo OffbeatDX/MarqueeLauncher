@@ -3,7 +3,9 @@ use crate::config::Config;
 use crate::pin::{self, lock_message, Lockout, UNLOCK_CHOICES as CORE_UNLOCK_CHOICES};
 use crate::state::State;
 use crate::ui_model::toast;
-use crate::{AppWindow, GuardedAction, Kiosk, ScanState, Selection, SteamState, ToastKind};
+use crate::{
+    AppWindow, GuardedAction, Kiosk, ScanState, Selection, Spice2tuxState, SteamState, ToastKind,
+};
 use slint::{ComponentHandle, SharedString};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -101,6 +103,7 @@ pub(crate) fn dispatch(app: &AppWindow, action: GuardedAction) {
         // The other two library-mutating entry points on the add screen / welcome hub.
         GuardedAction::Scan => app.global::<ScanState>().invoke_pick_root(),
         GuardedAction::SteamImport => app.global::<SteamState>().invoke_open_scan(),
+        GuardedAction::Spice2tuxImport => app.global::<Spice2tuxState>().invoke_open_import(),
         GuardedAction::Quit => app.invoke_quit(),
         // Explorer, spice2x's own config UI and windowed mode all leave (or
         // expose a way out of) the kiosk.

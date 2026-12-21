@@ -207,10 +207,8 @@ impl Preflight {
             return Ok(None);
         }
         #[cfg(target_os = "linux")]
-        if let Search::Spice(exe) = &self.search {
-            if linux::host_rotates(exe, self.game()) {
-                return Ok(None);
-            }
+        if self.search.host_rotates() {
+            return Ok(None);
         }
         crate::display::Rotation::begin(deg)
     }
@@ -258,25 +256,21 @@ pub fn preflight(request: Request, cancelled: &AtomicBool) -> Result<Preflight, 
             return Err(format!("Game folder not found: {}", game.folder));
         }
         check()?;
-        let exe = folder.join(safe_relative_exe(&game.exe)?);
         #[cfg(target_os = "linux")]
-        let exe = linux::spice_program(exe);
-        if !exe.is_file() {
-            return Err(format!("{} not found in {}", game.exe, game.folder));
+        {
+            linux::prepare_spice(&request, crate::spice2tux::find_binary)?
         }
         #[cfg(windows)]
-        let mut cmd = Command::new(&exe);
-        #[cfg(target_os = "linux")]
-        let mut cmd = command_for(&exe);
-        let args = compose_args(&game.args, &request.server, request.config_mode);
-        #[cfg(target_os = "linux")]
-        let args = if !request.config_mode && linux::host_rotates(&exe, game) {
-            linux::with_rotation(args, game.screen_rotation)?
-        } else {
-            args
-        };
-        cmd.current_dir(folder).args(args);
-        (Some(cmd), Search::Spice(exe))
+        {
+            let exe = folder.join(safe_relative_exe(&game.exe)?);
+            if !exe.is_file() {
+                return Err(format!("{} not found in {}", game.exe, game.folder));
+            }
+            let mut cmd = Command::new(&exe);
+            let args = compose_args(&game.args, &request.server, request.config_mode);
+            cmd.current_dir(folder).args(args);
+            (Some(cmd), Search::Spice(exe))
+        }
     };
     check()?;
     Ok(Preflight {
@@ -528,8 +522,17 @@ pub struct ExitInfo {
 
 enum Search {
     Direct,
+    #[cfg(windows)]
     Spice(PathBuf),
-    Script { dir: PathBuf, image: String },
+    #[cfg(target_os = "linux")]
+    Spice {
+        exe: PathBuf,
+        host_rotates: bool,
+    },
+    Script {
+        dir: PathBuf,
+        image: String,
+    },
     Steam(SteamPlan),
 }
 

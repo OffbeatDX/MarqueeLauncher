@@ -1,7 +1,55 @@
 import { Theme } from "theme.slint";
 import { ButtonKind } from "types.slint";
-import { FocusRing } from "widgets.slint";
+import { Icons } from "icons.slint";
+import { Icon, FocusRing } from "widgets.slint";
 import { Btn } from "forms.slint";
+
+// All library importers use the same selectable game row.
+export component ImportGameRow inherits Rectangle {
+    in property <string> name;
+    in property <string> detail;
+    in property <bool> checked;
+    in property <bool> already;
+    in property <bool> nav-focused;
+    callback toggle();
+    height: 54px;
+    border-radius: Theme.radius-md;
+    background: ((rowta.has-hover || root.nav-focused) && !root.already) ? Theme.surface2 : transparent;
+    FocusRing { shown: root.nav-focused; outset: 0px; }
+    rowta := TouchArea { enabled: !root.already; clicked => { root.toggle(); } }
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 10px;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 18px;
+                height: 18px;
+                border-radius: Theme.radius-xs;
+                border-width: 1.5px;
+                border-color: root.checked ? Theme.accent-a : Theme.border;
+                background: root.checked ? Theme.accent-a : transparent;
+                opacity: root.already ? 0.4 : 1.0;
+                if root.checked : Icon {
+                    size: 14px;
+                    data: Icons.check;
+                    tint: Theme.text-on-accent;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                }
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 3px;
+            Text { text: root.name; color: Theme.text1; font-size: Theme.font-body-lg; font-weight: 600; overflow: elide; }
+            Text { text: root.detail; color: Theme.text3; font-size: Theme.font-caption; font-family: Theme.font-mono; overflow: elide; }
+        }
+        if root.already : VerticalLayout { alignment: center; Text { text: "In library"; color: Theme.text3; font-size: Theme.font-caption; } }
+    }
+}
 
 export component ModalFooter inherits HorizontalLayout {
     in property <bool> is-new;

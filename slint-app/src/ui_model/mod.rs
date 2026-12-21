@@ -30,6 +30,7 @@ pub(crate) fn overlay_open(app: &AppWindow) -> bool {
         || app.get_stats_open()
         || app.get_scan_open()
         || app.get_steam_import_open()
+        || app.get_spice2tux_import_open()
         || app.get_pin_open()
         || app.get_migration_offer()
 }
@@ -267,6 +268,8 @@ pub(crate) fn apply_action(app: &AppWindow, action: gamepad::Action, origin: &ga
                 app.set_scan_open(false);
             } else if app.get_steam_import_open() {
                 app.set_steam_import_open(false);
+            } else if app.get_spice2tux_import_open() {
+                app.set_spice2tux_import_open(false);
             } else if app.get_stats_open() {
                 app.set_stats_open(false);
             } else if app.get_game_editor_open() {
@@ -433,6 +436,7 @@ fn panel_focus(app: &AppWindow) -> impl PartialEq {
         (
             nav.get_scan(),
             nav.get_steam(),
+            nav.get_spice2tux(),
             nav.get_pin(),
             app.get_migration_focus(),
         ),
@@ -618,8 +622,10 @@ fn apply_platform(app: &AppWindow) {
     g.set_has_asio(p::HAS_ASIO);
     g.set_has_arcade(p::HAS_ARCADE);
     g.set_has_spice_updater(p::HAS_SPICE_UPDATER);
+    g.set_has_spice2tux(crate::spice2tux::available());
     g.set_linux(cfg!(target_os = "linux"));
     g.set_has_subscreen(p::HAS_SUBSCREEN);
+    g.set_has_touch_routing(p::HAS_TOUCH_ROUTING);
     g.set_has_rotation(p::has_rotation());
     g.set_has_sounds(p::HAS_SOUNDS);
     g.set_autostart_label(p::AUTOSTART_LABEL.into());

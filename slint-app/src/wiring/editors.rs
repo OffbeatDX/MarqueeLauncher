@@ -2,6 +2,7 @@ use crate::state::{mutate_library, mutate_library_and_stats, State};
 use crate::ui_model::*;
 use crate::{artcache, config, AppWindow, GameEdit, GameKind, Servers, TextLimits, ToastKind};
 use slint::{ComponentHandle, Image, Model};
+use std::path::Path;
 use uuid::Uuid;
 
 fn rotation_to_index(r: Option<i32>) -> i32 {
@@ -800,6 +801,22 @@ pub(crate) fn install(app: &AppWindow, st: &State) {
                 }
             }
             app.set_game_editor_open(false);
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
+        app.global::<GameEdit>().on_open_spice2tux(move || {
+            let Some(app) = app_weak.upgrade() else {
+                return;
+            };
+            let folder = app.global::<GameEdit>().get_folder();
+            let folder = folder.trim();
+            if let Err(e) =
+                crate::spice2tux::open_gui((!folder.is_empty()).then_some(Path::new(folder)))
+            {
+                toast(&app, ToastKind::Error, e);
+            }
         });
     }
 

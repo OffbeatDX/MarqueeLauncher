@@ -7,8 +7,8 @@ slint::include_modules!();
 // here so the Slint wiring and UI model modules reference it under the same names.
 pub use marquee_core::{
     appinfo, artcache, chrome, clock, config, display, display_watch, gamepad, http, launch,
-    logging, monitor, palette, pin, platform, scan, segatools, shuffle, sound, steam, timing,
-    touchroute, updater,
+    logging, monitor, palette, pin, platform, scan, segatools, shuffle, sound, spice2tux, steam,
+    timing, touchroute, updater,
 };
 
 mod accent;
@@ -181,10 +181,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
         let app_weak = app.as_weak();
         instance.set_on_raise(move || {
             let _ = app_weak.upgrade_in_event_loop(|app| {
-                app.window().set_minimized(false);
-                if let Err(e) = app.window().show() {
-                    log::warn!("single instance: couldn't show the window: {e}");
-                }
+                wiring::session::restore_main(&app);
             });
         });
     }
@@ -250,6 +247,9 @@ pub fn run() -> Result<(), slint::PlatformError> {
             .set_rendering_notifier(move |state, _| {
                 if matches!(state, slint::RenderingState::BeforeRendering) {
                     if let Some(app) = app_weak.upgrade() {
+                        // Slint pre-renders X11 windows before the first winit redraw.
+                        #[cfg(target_os = "linux")]
+                        window_mode::linux::ensure_primary_fullscreen();
                         zoom::keep(&app);
                         window_mode::sync_viewport(&app);
                         wiring::hero::viewport_check(&app);
@@ -282,7 +282,16 @@ pub fn run() -> Result<(), slint::PlatformError> {
     // Recorded here, applied by the rendering notifier once the native window
     // exists: the zoom is computed from the window's monitor.
     zoom::apply(&app, st.cfg.borrow().settings.ui_zoom);
-    let result = app.run();
+    let result = if window_mode::is_wayland() {
+        // Restoring the launcher briefly hides the last window when there is
+        // no marquee. Only the explicit quit handler should stop the loop.
+        app.show()?;
+        let result = slint::run_event_loop_until_quit();
+        let _ = app.hide();
+        result
+    } else {
+        app.run()
+    };
     wiring::launch::shutdown(&st);
     touchroute::restore();
     for error in wiring::exit::flush(&st.asio) {

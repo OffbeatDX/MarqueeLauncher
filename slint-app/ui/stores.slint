@@ -1,4 +1,4 @@
-import { GameKind, ToastKind, GuardedAction, SettingsSlot, GameEditorSlot, ServerEditorSlot, ControlsSlot, PrefToggle, StatRow, ScanRow, SteamImportRow, BindRow, LiveDevice, PadProfile, HintItem } from "types.slint";
+import { GameKind, ToastKind, GuardedAction, SettingsSlot, GameEditorSlot, ServerEditorSlot, ControlsSlot, PrefToggle, StatRow, ScanRow, SteamImportRow, Spice2tuxRow, BindRow, LiveDevice, PadProfile, HintItem } from "types.slint";
 
 // The launcher's UI state, one global per feature area. Rust (wiring/*) fills
 // the values and implements the callbacks; the panels and editors bind to
@@ -12,8 +12,10 @@ export global Platform {
     in property <bool> has-asio: true;
     in property <bool> has-arcade: true;
     in property <bool> has-spice-updater: true;
+    in property <bool> has-spice2tux: false;
     in property <bool> linux: false;
     in property <bool> has-subscreen: true;
+    in property <bool> has-touch-routing: true;
     in property <bool> has-rotation: true;
     in property <bool> has-sounds: true;
     in property <string> autostart-label: "Start with Windows";
@@ -206,6 +208,7 @@ export global Prefs {
     callback monitor-selected(int);
     callback toggled(PrefToggle, bool);
     callback update-spice();
+    callback open-spice2tux();
     callback open-log();
     callback open-config();
     callback reload();
@@ -350,6 +353,7 @@ export global GameEdit {
     callback save();
     callback delete();
     callback browse-folder();
+    callback open-spice2tux();
     callback browse-target();
     callback browse-workdir();
     callback choose-cover();
@@ -432,6 +436,19 @@ export global SteamState {
     callback confirm();
 }
 
+// Saved games in the Linux runner (wiring/spice2tux_import.rs).
+export global Spice2tuxState {
+    in property <bool> busy;
+    in property <string> error;
+    in property <string> guidance;
+    in property <[Spice2tuxRow]> rows;
+    in property <int> selected;
+    callback open-import();
+    callback rescan();
+    callback toggle(int);
+    callback confirm();
+}
+
 // Controller/keyboard focus inside the panels and dialogs. Rust
 // (ui_model/panel_nav.rs) moves it and handles accept; the panels draw the
 // ring. For controls Rust can't reach — text fields to focus, the dialogs'
@@ -468,6 +485,8 @@ export global Nav {
     in-out property <int> scan-accept;
     in-out property <int> steam: -1;
     in-out property <int> steam-accept;
+    in-out property <int> spice2tux: -1;
+    in-out property <int> spice2tux-accept;
     // PIN pad: keys 1-9, Back, 0, Enter, Cancel. -1 = no focus.
     in-out property <int> pin: -1;
     in-out property <int> pin-accept;

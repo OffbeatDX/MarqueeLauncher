@@ -15,6 +15,7 @@ pub(crate) mod selection;
 pub(crate) mod session;
 pub(crate) mod settings;
 pub(crate) mod sounds;
+pub(crate) mod spice2tux_import;
 pub(crate) mod spice_worker;
 pub(crate) mod stats;
 pub(crate) mod steam_import;
@@ -42,6 +43,7 @@ pub fn install_all(
     stats::install(app, st);
     scan::install(app, st);
     steam_import::install(app, st);
+    spice2tux_import::install(app, st);
     pin::install(app, st);
     selection::install(app, st);
     quickbind::install(app, st);
@@ -65,6 +67,7 @@ pub(crate) fn install_headless(app: &AppWindow, st: &State) -> slint::Timer {
     stats::install(app, st);
     scan::install(app, st);
     steam_import::install(app, st);
+    spice2tux_import::install(app, st);
     pin::install(app, st);
     selection::install(app, st);
     quickbind::install(app, st);

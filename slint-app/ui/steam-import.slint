@@ -1,8 +1,7 @@
 import { Theme } from "theme.slint";
-import { Icons } from "icons.slint";
 import { ButtonKind } from "types.slint";
 import { SteamState, Nav } from "stores.slint";
-import { Icon, FocusRing } from "widgets.slint";
+import { ImportGameRow } from "editor-chrome.slint";
 import { Btn } from "forms.slint";
 import { AccentHeader, ModalOverlay } from "common.slint";
 
@@ -53,44 +52,13 @@ export component SteamImport inherits Rectangle {
             color: Theme.text3; font-size: Theme.font-body; wrap: word-wrap;
         }
 
-        for row[i] in SteamState.rows : Rectangle {
-            height: 54px;
-            border-radius: Theme.radius-md;
-            background: ((rowta.has-hover || root.nav-index == i + 1) && !row.already) ? Theme.surface2 : transparent;
-            FocusRing { shown: root.nav-index == i + 1; outset: 0px; }
-            rowta := TouchArea { enabled: !row.already; clicked => { SteamState.toggle(i); } }
-            HorizontalLayout {
-                padding-left: 10px;
-                padding-right: 10px;
-                spacing: 10px;
-                VerticalLayout {
-                    alignment: center;
-                    Rectangle {
-                        width: 18px;
-                        height: 18px;
-                        border-radius: Theme.radius-xs;
-                        border-width: 1.5px;
-                        border-color: row.checked ? Theme.accent-a : Theme.border;
-                        background: row.checked ? Theme.accent-a : transparent;
-                        opacity: row.already ? 0.4 : 1.0;
-                        if row.checked : Icon {
-                            size: 14px;
-                            data: Icons.check;
-                            tint: Theme.text-on-accent;
-                            x: (parent.width - self.width) / 2;
-                            y: (parent.height - self.height) / 2;
-                        }
-                    }
-                }
-                VerticalLayout {
-                    horizontal-stretch: 1;
-                    alignment: center;
-                    spacing: 3px;
-                    Text { text: row.name; color: Theme.text1; font-size: Theme.font-body-lg; font-weight: 600; overflow: elide; }
-                    Text { text: "Steam  ·  AppID " + row.appid; color: Theme.text3; font-size: Theme.font-caption; font-family: Theme.font-mono; overflow: elide; }
-                }
-                if row.already : VerticalLayout { alignment: center; Text { text: "In library"; color: Theme.text3; font-size: Theme.font-caption; } }
-            }
+        for row[i] in SteamState.rows : ImportGameRow {
+            name: row.name;
+            detail: "Steam  ·  AppID " + row.appid;
+            checked: row.checked;
+            already: row.already;
+            nav-focused: root.nav-index == i + 1;
+            toggle => { SteamState.toggle(i); }
         }
 
         Rectangle { height: 18px; }

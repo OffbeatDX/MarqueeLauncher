@@ -63,6 +63,8 @@ component KbBtn inherits Rectangle {
 }
 
 export component Keyboard inherits Rectangle {
+    // Search opens the card directly, even without a system keyboard backend.
+    in property <bool> show-toggle: true;
     in-out property <bool> open: false;
     in-out property <bool> ctrl-on: false;
     in-out property <bool> alt-on: false;
@@ -93,7 +95,7 @@ export component Keyboard inherits Rectangle {
     out property <length> card-x: (root.width - root.card-w) / 2;
     out property <length> card-y: root.tgl-y - 12px - root.card-h;
 
-    Rectangle {
+    if root.show-toggle : Rectangle {
         x: root.tgl-x;
         y: root.tgl-y;
         width: root.tgl-w;

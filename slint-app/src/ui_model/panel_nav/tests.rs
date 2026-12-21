@@ -423,7 +423,7 @@ fn game_editor_slots_per_kind() {
     assert!(!sega.contains(&Args) && !sega.contains(&Workdir));
 }
 
-/// A build without the Windows-only cards (Linux for now).
+/// A build without arcade, subscreen, or audio support.
 fn bare() -> SettingsLayout {
     SettingsLayout {
         has_arcade: false,
@@ -525,7 +525,7 @@ fn page_jumps_without_windows_cards() {
 }
 
 #[test]
-fn linux_keeps_server_profiles_without_windows_binary_updates() {
+fn server_profiles_remain_available_without_the_spice_updater() {
     let settings = only(&settings_slots(&SettingsLayout {
         has_arcade: true,
         has_spice_updater: false,
@@ -534,7 +534,7 @@ fn linux_keeps_server_profiles_without_windows_binary_updates() {
     assert!(settings.contains(&SettingsSlot::AddServer));
     assert!(!settings.contains(&SettingsSlot::UpdateSpice));
     assert!(!settings.contains(&SettingsSlot::UpdateBefore));
-    let slots = game_editor_slots_for(GameKind::Spice, false, true, false, false);
+    let slots = game_editor_slots_for(GameKind::Spice, false, true, false, false, false);
     assert!(slots.contains(&GameEditorSlot::Rotation));
     assert!(!slots.contains(&GameEditorSlot::TouchMain));
     assert!(slots.contains(&GameEditorSlot::Server));
@@ -543,11 +543,91 @@ fn linux_keeps_server_profiles_without_windows_binary_updates() {
 }
 
 #[test]
+fn linux_settings_include_the_second_screen_without_touch_routing() {
+    use SettingsSlot::*;
+    let slots = settings_slots(&SettingsLayout {
+        has_subscreen: true,
+        has_touch_routing: false,
+        second_screen: true,
+        monitors: 3,
+        // Even a stale availability flag must not expose the Windows control.
+        touch_routing: true,
+        has_asio: false,
+        ..Default::default()
+    });
+    assert!(only(&slots)
+        .windows(4)
+        .any(|s| s == [SecondScreen, SecondScreenNoTouch, Monitor, UiSounds]));
+    assert!(!only(&slots).contains(&TouchRouting));
+    assert_eq!(
+        section_jump(&slots, Some((Monitor, -1)), 1),
+        Some((UiSounds, -1))
+    );
+}
+
+#[test]
+fn linux_settings_include_sound_and_updater_with_optional_spice2tux_button() {
+    use SettingsSlot::*;
+    for has_spice2tux in [false, true] {
+        let slots = settings_slots(&SettingsLayout {
+            has_arcade: true,
+            has_spice_updater: true,
+            has_sounds: true,
+            ui_sounds: true,
+            has_spice2tux,
+            ..bare()
+        });
+        let mut expected = vec![
+            UiSounds,
+            UiSoundLevel,
+            AddServer,
+            UpdateSpice,
+            UpdateBefore,
+            IncludePre,
+        ];
+        if has_spice2tux {
+            expected.push(OpenSpice2tux);
+            assert_eq!(
+                section_jump(&slots, Some((OpenSpice2tux, -1)), -1),
+                Some((UpdateSpice, -1))
+            );
+            assert_eq!(
+                section_jump(&slots, Some((OpenSpice2tux, -1)), 1),
+                Some((PinField, -1))
+            );
+        }
+        let middle: Vec<_> = only(&slots)
+            .into_iter()
+            .filter(|&s| (1..=4).contains(&settings_section(s)))
+            .collect();
+        assert_eq!(middle, expected);
+    }
+}
+
+#[test]
+fn linux_editor_places_the_runner_after_autoupdate_only_for_spice() {
+    use GameEditorSlot::*;
+    let slots = |kind, installed| game_editor_slots_for(kind, false, false, false, true, installed);
+    let with = slots(GameKind::Spice, true);
+    assert!(with
+        .windows(4)
+        .any(|s| s == [SpiceBinary, Autoupdate, Spice2tuxGui, Args]));
+    let without = slots(GameKind::Spice, false);
+    assert!(without
+        .windows(3)
+        .any(|s| s == [SpiceBinary, Autoupdate, Args]));
+    assert!(!without.contains(&Spice2tuxGui));
+    for kind in [GameKind::Segatools, GameKind::Steam, GameKind::Generic] {
+        assert_eq!(slots(kind, true), slots(kind, false));
+    }
+}
+
+#[test]
 fn game_editor_without_rotation_or_subscreen() {
     use GameEditorSlot::*;
     for kind in [GameKind::Steam, GameKind::Generic] {
         for is_new in [true, false] {
-            let s = game_editor_slots_for(kind, is_new, false, false, false);
+            let s = game_editor_slots_for(kind, is_new, false, false, false, false);
             assert!(
                 !s.contains(&Rotation) && !s.contains(&TouchMain),
                 "{kind:?}"
@@ -564,9 +644,9 @@ fn game_editor_without_rotation_or_subscreen() {
             assert_eq!(s, full);
         }
     }
-    let steam = game_editor_slots_for(GameKind::Steam, false, false, false, false);
+    let steam = game_editor_slots_for(GameKind::Steam, false, false, false, false, false);
     assert_eq!(&steam[..4], &[Kind, SteamAppid, SteamPick, Name]);
-    let generic = game_editor_slots_for(GameKind::Generic, true, false, false, false);
+    let generic = game_editor_slots_for(GameKind::Generic, true, false, false, false, false);
     assert_eq!(
         generic,
         vec![

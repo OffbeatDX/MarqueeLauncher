@@ -29,7 +29,7 @@
 use super::toast;
 use crate::{
     AppWindow, GameEdit, GameEditorSlot, Nav, Platform, ScanState, ServerEditorSlot, Servers,
-    SettingsSlot, SteamState, ToastKind,
+    SettingsSlot, Spice2tuxState, SteamState, ToastKind,
 };
 #[cfg(test)]
 use crate::{ControlsSlot, GameKind};
@@ -49,6 +49,7 @@ enum Top {
     Pin,
     Scan,
     Steam,
+    Spice2tux,
     GameEditor,
     ServerEditor,
     Stats,
@@ -65,6 +66,8 @@ fn top(app: &AppWindow) -> Option<Top> {
         Top::Scan
     } else if app.get_steam_import_open() {
         Top::Steam
+    } else if app.get_spice2tux_import_open() {
+        Top::Spice2tux
     } else if app.get_game_editor_open() {
         Top::GameEditor
     } else if app.get_server_editor_open() {
@@ -110,6 +113,15 @@ pub(crate) fn nav(app: &AppWindow, delta: i32) {
                 |i| rows.row_data(i).is_some_and(|r| !r.already),
             ));
         }
+        Some(Top::Spice2tux) => {
+            let rows = app.global::<Spice2tuxState>().get_rows();
+            nav.set_spice2tux(move_list_slot(
+                nav.get_spice2tux(),
+                delta,
+                rows.row_count(),
+                |i| rows.row_data(i).is_some_and(|r| !r.already),
+            ));
+        }
         Some(Top::GameEditor) => {
             let ge = app.global::<GameEdit>();
             let platform = app.global::<Platform>();
@@ -117,8 +129,9 @@ pub(crate) fn nav(app: &AppWindow, delta: i32) {
                 ge.get_kind(),
                 ge.get_is_new(),
                 platform.get_has_rotation(),
-                platform.get_has_subscreen(),
+                platform.get_has_subscreen() && platform.get_has_touch_routing(),
                 platform.get_has_spice_updater(),
+                platform.get_linux() && platform.get_has_spice2tux(),
             );
             let cur = focused(nav.get_game_editor(), GameEditorSlot::None);
             if let Some(slot) = step(&slots, cur, delta) {
@@ -193,7 +206,7 @@ pub(crate) fn left_right(app: &AppWindow, delta: i32, vertical: bool) {
         // The keypad's rows read left to right.
         Some(Top::Pin) => nav.set_pin(move_slot(nav.get_pin(), dir, PIN_SLOTS, |_| true)),
         // Plain lists: nothing to change, so ←/→ still move.
-        Some(Top::Scan | Top::Steam | Top::Stats) => self::nav(app, dir),
+        Some(Top::Scan | Top::Steam | Top::Spice2tux | Top::Stats) => self::nav(app, dir),
         Some(Top::Controls) => controls_adjust(app, dir),
         Some(Top::GameEditor) => {
             nav.set_adjust_dir(dir);
@@ -220,6 +233,7 @@ pub(crate) fn accept(app: &AppWindow, origin: &crate::gamepad::Origin) {
         Some(Top::Pin) => nav.set_pin_accept(nav.get_pin_accept() + 1),
         Some(Top::Scan) => nav.set_scan_accept(nav.get_scan_accept() + 1),
         Some(Top::Steam) => nav.set_steam_accept(nav.get_steam_accept() + 1),
+        Some(Top::Spice2tux) => nav.set_spice2tux_accept(nav.get_spice2tux_accept() + 1),
         Some(Top::GameEditor) => nav.set_game_editor_accept(nav.get_game_editor_accept() + 1),
         Some(Top::ServerEditor) => nav.set_server_editor_accept(nav.get_server_editor_accept() + 1),
         Some(Top::Settings) => settings_accept(app, origin.vertical),
@@ -232,8 +246,12 @@ pub(crate) fn accept(app: &AppWindow, origin: &crate::gamepad::Origin) {
 /// a pending value drops the value, rather than closing Settings. True when
 /// it did either.
 pub(crate) fn back_release(app: &AppWindow) -> bool {
+    // A dialog opened from Settings owns Back, even with a pending select behind it.
+    if top(app) != Some(Top::Settings) {
+        return false;
+    }
     let nav = app.global::<Nav>();
-    if app.get_settings_open() && nav.get_settings_pending() >= 0 {
+    if nav.get_settings_pending() >= 0 {
         nav.set_settings_pending(-1);
         return true;
     }
@@ -316,7 +334,7 @@ fn move_slot(cur: i32, delta: i32, total: i32, visible: impl Fn(i32) -> bool) ->
     }
 }
 
-/// The scan and Steam import lists: slot 0 is the header button, then one per
+/// The import lists: slot 0 is the header button, then one per
 /// row (rows that can't be picked are skipped), then Cancel and Import.
 fn move_list_slot(cur: i32, delta: i32, rows: usize, pickable: impl Fn(usize) -> bool) -> i32 {
     let rows = rows as i32;

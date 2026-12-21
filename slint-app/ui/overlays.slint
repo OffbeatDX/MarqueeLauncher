@@ -1,7 +1,7 @@
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
 import { Icon, FocusLift, SeriesPill } from "widgets.slint";
-import { Game } from "types.slint";
+import { Game, WelcomeCard } from "types.slint";
 import { Format } from "format.slint";
 import { InputField } from "forms.slint";
 
@@ -302,6 +302,7 @@ export component PathCard inherits Rectangle {
     in property <string> subtitle;
     in property <bool> nav-focused: false;
     in property <bool> row-layout: false;
+    in property <bool> narrow: false;
     callback clicked();
     property <bool> active: ta.has-hover || root.nav-focused;
 
@@ -322,12 +323,21 @@ export component PathCard inherits Rectangle {
             animate border-color { duration: Theme.dur-fast; easing: ease-out; }
 
             if !root.row-layout : VerticalLayout {
-                property <bool> tight-card: root.height < 138px;
-                padding: tight-card ? 12px : 16px;
+                property <bool> tight-card: root.height < 138px || root.narrow;
+                padding: root.narrow ? 8px : tight-card ? 12px : 16px;
                 spacing: tight-card ? 6px : 9px;
                 alignment: center;
                 HorizontalLayout { alignment: center; Icon { size: tight-card ? 30px : 36px; data: root.icon; tint: root.active ? Theme.accent-a : Theme.text2; } }
-                HorizontalLayout { alignment: center; Text { text: root.title; color: root.active ? Theme.text1 : Theme.text2; font-size: tight-card ? Theme.font-body-lg : Theme.font-section; font-weight: 700; } }
+                Text {
+                    text: root.title;
+                    color: root.active ? Theme.text1 : Theme.text2;
+                    font-size: tight-card ? Theme.font-body-lg : Theme.font-section;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    min-height: root.narrow ? 34px : 0px;
+                    wrap: root.narrow ? word-wrap : no-wrap;
+                }
                 HorizontalLayout {
                     alignment: center;
                     Text {
@@ -360,10 +370,11 @@ export component PathCard inherits Rectangle {
 // vertical list of row-layout cards when there isn't. `compact` shrinks the cards for
 // the add screen, where the hero region is smaller than the full-screen hub.
 export component PathCardGrid inherits VerticalLayout {
-    in property <[{icon: string, title: string, sub: string}]> cards;
+    in property <[WelcomeCard]> cards;
     in property <int> viewport-w;
     in property <float> ui-scale: 1.0;
-    in property <length> row-width: 420px;
+    in property <length> available-width;
+    property <length> gap: max(12px, (root.compact ? 14px : 18px) * root.ui-scale);
     in property <bool> compact: false;
     in property <int> focus-index: -1;
     callback activated(int);
@@ -371,9 +382,11 @@ export component PathCardGrid inherits VerticalLayout {
 
     if root.viewport-w >= 900 : HorizontalLayout {
         alignment: center;
-        spacing: max(12px, (root.compact ? 14px : 18px) * root.ui-scale);
+        spacing: root.gap;
         for card[i] in root.cards : PathCard {
-            width: root.compact ? max(156px, 190px * root.ui-scale) : max(176px, 210px * root.ui-scale);
+            narrow: root.cards.length > 4 && self.width < 200px;
+            width: root.cards.length > 4 ? min(200px, (root.available-width - 4 * root.gap) / 5)
+                : root.compact ? max(156px, 190px * root.ui-scale) : max(176px, 210px * root.ui-scale);
             height: root.compact ? max(122px, 138px * root.ui-scale) : max(148px, 164px * root.ui-scale);
             icon: card.icon;
             title: card.title;
@@ -388,7 +401,7 @@ export component PathCardGrid inherits VerticalLayout {
         for card[i] in root.cards : HorizontalLayout {
             alignment: center;
             PathCard {
-                width: root.row-width;
+                width: min(root.available-width, 420px);
                 height: root.compact ? 66px : 80px;
                 row-layout: true;
                 icon: card.icon;

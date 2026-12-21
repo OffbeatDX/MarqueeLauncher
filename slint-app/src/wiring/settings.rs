@@ -299,6 +299,18 @@ pub(crate) fn install(app: &AppWindow, st: &State) {
 
     {
         let app_weak = app.as_weak();
+        app.global::<Prefs>().on_open_spice2tux(move || {
+            let Some(app) = app_weak.upgrade() else {
+                return;
+            };
+            if let Err(e) = crate::spice2tux::open_gui(None) {
+                toast(&app, ToastKind::Error, e);
+            }
+        });
+    }
+
+    {
+        let app_weak = app.as_weak();
         let cfg = cfg.clone();
         let session = st.pid_state.clone();
         app.global::<Prefs>().on_update_spice(move || {

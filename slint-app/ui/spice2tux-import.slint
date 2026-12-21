@@ -1,0 +1,79 @@
+import { Theme } from "theme.slint";
+import { ButtonKind } from "types.slint";
+import { Spice2tuxState, Nav } from "stores.slint";
+import { ImportGameRow } from "editor-chrome.slint";
+import { Btn, ErrorText } from "forms.slint";
+import { AccentHeader, ModalOverlay } from "common.slint";
+
+export component Spice2tuxImport inherits Rectangle {
+    // Closed and playing its exit (common.slint Linger).
+    in property <bool> leaving: false;
+    callback cancel();
+    // Controller focus slot, moved by Rust (ui_model/panel_nav/mod.rs, move_list_slot):
+    //   0 Rescan · 1..rows.length rows (already-imported rows skipped)
+    //   rows.length+1 Cancel · rows.length+2 Import.  -1 = no controller focus.
+    property <int> nav-index: Nav.spice2tux;
+    property <int> accept-tick: Nav.spice2tux-accept;
+    changed accept-tick => { if (self.accept-tick > 0) { root.nav-activate(); } }
+    function nav-activate() {
+        if (root.nav-index == 0) { Spice2tuxState.rescan(); }
+        else if (root.nav-index >= 1 && root.nav-index <= Spice2tuxState.rows.length) { Spice2tuxState.toggle(root.nav-index - 1); }
+        else if (root.nav-index == Spice2tuxState.rows.length + 1) { root.cancel(); }
+        else if (root.nav-index == Spice2tuxState.rows.length + 2) { if (Spice2tuxState.selected > 0) { Spice2tuxState.confirm(); } }
+    }
+
+    dialog := ModalOverlay {
+        leaving: root.leaving;
+        card-width: 560px;
+        cancel => { root.cancel(); }
+
+        AccentHeader { modal: true; title: "Import from spice2tux"; }
+        Rectangle { height: 12px; }
+
+        HorizontalLayout {
+            spacing: 10px;
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                Text { text: "Select saved games from spice2tux to add to your library."; color: Theme.text3; font-size: Theme.font-small; wrap: word-wrap; }
+            }
+            Btn { label: "Rescan"; kind: ButtonKind.subtle; nav-focused: root.nav-index == 0; clicked => { Spice2tuxState.rescan(); } }
+        }
+        Rectangle { height: 14px; }
+
+        if Spice2tuxState.busy : Text { text: "Reading spice2tux library…"; color: Theme.text3; font-size: Theme.font-body; }
+        if !Spice2tuxState.busy && Spice2tuxState.error != "" : ErrorText { text: Spice2tuxState.error; }
+        if !Spice2tuxState.busy && Spice2tuxState.error == "" && Spice2tuxState.rows.length == 0 : Text {
+            text: "No saved games found in spice2tux. Add games in spice2tux first, or use Scan arcade folder.";
+            color: Theme.text3; font-size: Theme.font-body; wrap: word-wrap;
+        }
+
+        for row[i] in Spice2tuxState.rows : ImportGameRow {
+            name: row.name;
+            detail: row.detail;
+            checked: row.checked;
+            already: row.already;
+            nav-focused: root.nav-index == i + 1;
+            toggle => { Spice2tuxState.toggle(i); }
+        }
+
+        if !Spice2tuxState.busy && Spice2tuxState.guidance != "" : Rectangle { height: 10px; }
+        if !Spice2tuxState.busy && Spice2tuxState.guidance != "" : Text {
+            text: Spice2tuxState.guidance;
+            color: Theme.warning; font-size: Theme.font-small; wrap: word-wrap;
+        }
+        Rectangle { height: 18px; }
+        HorizontalLayout {
+            spacing: 10px;
+            Btn { label: "Cancel"; kind: ButtonKind.subtle; nav-focused: root.nav-index == Spice2tuxState.rows.length + 1; clicked => { root.cancel(); } }
+            Rectangle { horizontal-stretch: 1; }
+            Btn {
+                label: Spice2tuxState.selected == 0 ? "Import" : Spice2tuxState.selected == 1 ? "Import 1 game" : "Import \{Spice2tuxState.selected} games";
+                kind: ButtonKind.accent;
+                enabled: Spice2tuxState.selected > 0;
+                nav-focused: root.nav-index == Spice2tuxState.rows.length + 2;
+                clicked => { if (Spice2tuxState.selected > 0) { Spice2tuxState.confirm(); } }
+            }
+        }
+    }
+}

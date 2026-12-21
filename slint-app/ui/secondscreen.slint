@@ -193,6 +193,7 @@ export component MarqueeWindow inherits Window {
     callback tile-launched(int);
     callback tile-favorited(int);
     callback toggle-clock();
+    in property <bool> has-keypad: true;
     in property <[int]> right-digits: [7, 8, 9, 4, 5, 6, 1, 2, 3, 0];
     in property <[int]> left-digits: [7, 8, 9, 4, 5, 6, 1, 2, 3, 0];
     // Volume rail; `show-volume` follows driver registration. Always adjustable:
@@ -533,6 +534,7 @@ export component MarqueeWindow inherits Window {
     }
 
     rpad := Keypad {
+        show-toggle: root.has-keypad;
         anchor-left: false;
         title: "Numpad";
         digits: root.right-digits;
@@ -544,6 +546,7 @@ export component MarqueeWindow inherits Window {
         opened => { root.right-opened(); }
     }
     lpad := Keypad {
+        show-toggle: root.has-keypad;
         anchor-left: true;
         title: "Top Row";
         digits: root.left-digits;
@@ -555,6 +558,7 @@ export component MarqueeWindow inherits Window {
         opened => { root.left-opened(); }
     }
     kbd := Keyboard {
+        show-toggle: root.has-keypad;
         key(vk, c, a, s) => { root.kbd-key(vk, c, a, s); }
         toggled(open) => {
             if (!open && root.search-open) {

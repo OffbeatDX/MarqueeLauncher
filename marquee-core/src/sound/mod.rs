@@ -5,8 +5,9 @@
 //!
 //! - `synth.rs`: the sounds, synthesised from recipes (no audio files).
 //! - `mixer.rs`: mixes overlapping sounds, with per-cue voice limits.
-//! - `output.rs`: a dedicated thread that owns a WASAPI shared-mode stream on
-//!   the default output device, opened on demand and closed when idle.
+//! - `output.rs`: a dedicated thread opens the default output on demand and
+//!   closes it when idle. Windows uses shared-mode WASAPI. Linux uses
+//!   PipeWire or PulseAudio through `libpulse-simple`, with ALSA as a fallback.
 //!
 //! This file is the UI-thread side: it decides whether a sound plays at all.
 //! Nothing plays while a game runs (from a successful launch until its exit
@@ -21,10 +22,10 @@
 //! the experiment: delete this module, `wiring/sounds.rs`, the `Sounds` global
 //! and the two Settings slots, and the handful of one-line calls.
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 mod mixer;
 mod output;
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 mod synth;
 
 use std::cell::RefCell;
@@ -48,7 +49,7 @@ pub enum Cue {
     Chime,
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 impl Cue {
     pub const ALL: [Cue; 7] = [
         Cue::Tick,

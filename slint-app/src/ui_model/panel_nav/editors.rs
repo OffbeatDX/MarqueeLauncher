@@ -2,22 +2,22 @@ use crate::{GameEditorSlot, GameKind, ServerEditorSlot};
 
 // ---- Editors -------------------------------------------------------------
 
-/// The game editor's slots for a game of `kind`, top to bottom, with every
-/// option this build can show (the Windows layout).
+/// The game editor's slots in the Windows layout.
 #[cfg(test)]
 pub(crate) fn game_editor_slots(kind: GameKind, is_new: bool) -> Vec<GameEditorSlot> {
-    game_editor_slots_for(kind, is_new, true, true, true)
+    game_editor_slots_for(kind, is_new, true, true, true, false)
 }
 
 /// The game editor's slots for a game of `kind`, top to bottom, leaving out
-/// the screen rotation and main-screen touch where the build has neither.
+/// rotation and main-screen touch independently when unavailable.
 /// Matches game-editor.slint.
 pub(crate) fn game_editor_slots_for(
     kind: GameKind,
     is_new: bool,
     has_rotation: bool,
-    has_subscreen: bool,
+    show_touch_main: bool,
     has_spice_updater: bool,
+    has_spice2tux: bool,
 ) -> Vec<GameEditorSlot> {
     use GameEditorSlot::*;
     use GameKind as K;
@@ -30,8 +30,16 @@ pub(crate) fn game_editor_slots_for(
         v.extend([Folder, FolderBrowse, Server]);
     }
     match kind {
-        K::Spice if has_spice_updater => v.extend([SpiceBinary, Autoupdate, Args]),
-        K::Spice => v.extend([SpiceBinary, Args]),
+        K::Spice => {
+            v.push(SpiceBinary);
+            if has_spice_updater {
+                v.push(Autoupdate);
+            }
+            if has_spice2tux {
+                v.push(Spice2tuxGui);
+            }
+            v.push(Args);
+        }
         K::Generic => v.extend([Target, TargetBrowse, Workdir, WorkdirBrowse, Args]),
         // The start script.
         K::Segatools => v.extend([Target, TargetBrowse]),
@@ -45,7 +53,7 @@ pub(crate) fn game_editor_slots_for(
     if has_rotation {
         v.push(Rotation);
     }
-    if has_subscreen {
+    if show_touch_main {
         v.push(TouchMain);
     }
     if !is_new {

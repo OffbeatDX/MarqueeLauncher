@@ -61,7 +61,17 @@ pub fn install(window: &slint::Window) {
     note_input();
     window.on_winit_window_event(|window, event| {
         match event {
-            WinitEvent::Focused(f) => WINDOW_FOCUSED.store(*f, Ordering::Relaxed),
+            #[cfg(target_os = "linux")]
+            WinitEvent::RedrawRequested if crate::window_mode::linux::defer_first_frame() => {
+                return EventResult::PreventDefault;
+            }
+            WinitEvent::Focused(f) => {
+                WINDOW_FOCUSED.store(*f, Ordering::Relaxed);
+                #[cfg(target_os = "linux")]
+                if *f {
+                    crate::wiring::session::main_focused(window);
+                }
+            }
             WinitEvent::Moved(_) | WinitEvent::Resized(_) => {
                 if crate::zoom::mark_dirty() {
                     window.request_redraw();

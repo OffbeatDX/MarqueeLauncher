@@ -30,14 +30,16 @@ fn selected_games(items: &[ScanItem]) -> impl Iterator<Item = &FoundGame> {
         .map(|it| &it.game)
 }
 
+pub(super) const LOCAL_PLAY_GUIDANCE: &str = "spice2x games will use local play (-ea). To play online, add a profile in Settings → Servers and choose it in Edit → Server.";
+
 #[derive(Clone, Copy)]
-struct ImportServers {
-    spice: Option<Uuid>,
+pub(super) struct ImportServers {
+    pub(super) spice: Option<Uuid>,
     sega: Option<Uuid>,
 }
 
 impl ImportServers {
-    fn new(profiles: &[ServerProfile]) -> Self {
+    pub(super) fn new(profiles: &[ServerProfile]) -> Self {
         let first = |sega| {
             profiles
                 .iter()
@@ -54,7 +56,7 @@ impl ImportServers {
         let mut lines = Vec::new();
         if self.spice.is_none() && selected_games(items).any(|g| g.kind == FoundKind::Spice2x) {
             lines.push(if cfg!(target_os = "linux") {
-                "spice2x games will use local play (-ea). To play online, add a profile in Settings → Servers and choose it in Edit → Server."
+                LOCAL_PLAY_GUIDANCE
             } else {
                 "spice2x games will import without a server. Add or fix one in Settings → Servers, then select it in Edit → Server for each game."
             });
@@ -114,9 +116,7 @@ fn push_rows(app: &AppWindow, servers: ImportServers) {
 }
 
 pub(crate) fn install(app: &AppWindow, st: &State) {
-    let State {
-        cfg, view, asio, ..
-    } = st;
+    let cfg = &st.cfg;
 
     {
         let app_weak = app.as_weak();
@@ -199,45 +199,54 @@ pub(crate) fn install(app: &AppWindow, st: &State) {
 
     {
         let app_weak = app.as_weak();
-        let cfg = cfg.clone();
-        let view = view.clone();
-        let asio = asio.clone();
+        let st = st.clone();
         app.global::<ScanState>().on_import(move || {
             let Some(app) = app_weak.upgrade() else {
                 return;
             };
-            let servers = ImportServers::new(&cfg.borrow().library.servers);
+            let servers = ImportServers::new(&st.cfg.borrow().library.servers);
             let picks: Vec<_> = SCAN.with(|s| {
                 selected_games(&s.borrow())
                     .map(|g| servers.entry(g))
                     .collect()
             });
-            if picks.is_empty() {
-                app.set_scan_open(false);
-                return;
-            }
-            let count = picks.len();
-            let r = mutate_library(&cfg, |c| c.library.games.extend(picks));
-            finish_save(Some(&app), "library", r);
-
-            let last_src = cfg.borrow().library.games.len().saturating_sub(1);
-            apply_config(&app, &view, &cfg.borrow(), &asio);
-            warm_covers(&app, &view, &cfg);
-            crate::wiring::hero::invalidate_and_refresh(&app);
-            if let Some(d) = view.display_of(last_src) {
-                app.set_focused_index(d);
-            }
-            app.invoke_focus_changed();
+            add_games(&app, &st, picks);
             app.set_scan_open(false);
-            toast(
-                &app,
-                ToastKind::Success,
-                format!(
-                    "Imported {count} {}",
-                    if count == 1 { "game" } else { "games" }
-                ),
-            );
         });
+    }
+}
+
+/// Both arcade importers append one batch and focus the last game in display order.
+pub(super) fn add_games(app: &AppWindow, st: &State, picks: Vec<GameEntry>) {
+    if picks.is_empty() {
+        return;
+    }
+    let count = picks.len();
+    let result = mutate_library(&st.cfg, |c| c.library.games.extend(picks));
+    let saved = result.is_ok();
+    finish_save(Some(app), "library", result);
+
+    let last_src = st.cfg.borrow().library.games.len() - 1;
+    apply_config(app, &st.view, &st.cfg.borrow(), &st.asio);
+    // Settings can open the importer over a filtered library.
+    if st.view.display_of(last_src).is_none() {
+        app.invoke_filter_chip("clear".into());
+    }
+    if let Some(d) = st.view.display_of(last_src) {
+        app.set_focused_index(d);
+    }
+    warm_covers(app, &st.view, &st.cfg);
+    crate::wiring::hero::invalidate_and_refresh(app);
+    app.invoke_focus_changed();
+    if saved {
+        toast(
+            app,
+            ToastKind::Success,
+            format!(
+                "Imported {count} {}",
+                if count == 1 { "game" } else { "games" }
+            ),
+        );
     }
 }
 

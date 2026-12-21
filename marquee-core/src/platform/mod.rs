@@ -10,10 +10,12 @@ pub(crate) mod rotation_linux;
 use std::path::Path;
 
 pub const HAS_ASIO: bool = cfg!(windows);
-// The upstream updater replaces the Windows payload bundled with Linux hosts.
-pub const HAS_SPICE_UPDATER: bool = cfg!(windows);
+// Linux runners use the same upstream Spice2x executables as Windows.
+pub const HAS_SPICE_UPDATER: bool = cfg!(any(windows, target_os = "linux"));
 pub const HAS_ARCADE: bool = true;
-pub const HAS_SUBSCREEN: bool = cfg!(windows);
+pub const HAS_SUBSCREEN: bool = cfg!(any(windows, target_os = "linux"));
+// Remapping a touchscreen to a monitor uses user32 ordinal 2532.
+pub const HAS_TOUCH_ROUTING: bool = cfg!(windows);
 pub fn has_rotation() -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -24,7 +26,7 @@ pub fn has_rotation() -> bool {
         cfg!(windows)
     }
 }
-pub const HAS_SOUNDS: bool = cfg!(windows);
+pub const HAS_SOUNDS: bool = cfg!(any(windows, target_os = "linux"));
 
 #[cfg(target_os = "linux")]
 pub const AUTOSTART_LABEL: &str = "Start at login";

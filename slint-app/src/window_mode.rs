@@ -8,6 +8,13 @@ use marquee_core::window_math::{compute_windowed_size, fit_scale, minimum_size};
 use slint::winit_030::WinitWindowAccessor;
 use slint::{ComponentHandle, PhysicalPosition, PhysicalSize};
 
+#[cfg(target_os = "linux")]
+pub(crate) mod linux;
+
+pub(crate) fn is_wayland() -> bool {
+    cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some()
+}
+
 /// Sync `viewport-w` / `viewport-h` on the Slint root from the native window (logical px).
 pub fn sync_viewport(app: &AppWindow) {
     let sz = app.window().size();
@@ -36,15 +43,20 @@ pub fn defer_viewport_sync(app: &AppWindow) {
 
 pub fn apply(app: &AppWindow, fullscreen: bool) {
     if fullscreen {
-        if let Some(mon) = target_monitor(app) {
+        let target = target_monitor(app);
+        if let Some(mon) = target.as_ref().filter(|_| !is_wayland()) {
             app.window()
                 .set_position(PhysicalPosition::new(mon.left, mon.top));
         }
         app.window().set_fullscreen(true);
+        #[cfg(target_os = "linux")]
+        linux::request_primary(app, target);
         defer_viewport_sync(app);
         return;
     }
 
+    #[cfg(target_os = "linux")]
+    linux::cancel_primary();
     app.window().set_fullscreen(false);
     let aw = app.as_weak();
     let _ = slint::invoke_from_event_loop(move || {
@@ -67,19 +79,24 @@ fn target_monitor(_app: &AppWindow) -> Option<MonInfo> {
         .or_else(|| snap.monitors.first().cloned())
 }
 
-/// Elsewhere there is no monitor enumeration of our own; winit knows the
-/// window's monitor (else the primary one). `None` before the native window
-/// exists, and on Wayland, which gives a client neither its position nor
-/// (until it is mapped) its monitor: the window then keeps the size Slint
-/// gave it and the compositor places it.
+/// Linux desktop tools know the primary output even before winit maps the
+/// window. Fall back to winit when the desktop has no monitor information.
 #[cfg(not(windows))]
 fn target_monitor(app: &AppWindow) -> Option<MonInfo> {
+    #[cfg(target_os = "linux")]
+    if let Some(mon) = linux::primary(&crate::monitor::snapshot().monitors) {
+        return Some(mon.clone());
+    }
     app.window()
         .with_winit_window(|w| {
+            #[cfg(target_os = "linux")]
+            let m = linux::fallback_monitor(w)?;
+            #[cfg(not(target_os = "linux"))]
             let m = w.current_monitor().or_else(|| w.primary_monitor())?;
             let pos = m.position();
             let size = m.size();
             Some(MonInfo {
+                name: m.name().unwrap_or_default(),
                 left: pos.x,
                 top: pos.y,
                 width: i32::try_from(size.width).unwrap_or(i32::MAX),

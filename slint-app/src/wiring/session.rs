@@ -45,6 +45,9 @@ impl Session {
 
 thread_local! {
     static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
+    // Wayland has no query for the compositor's minimized state.
+    #[cfg(target_os = "linux")]
+    static MAIN_MINIMIZED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub(crate) fn install(app: &AppWindow) {
@@ -129,7 +132,7 @@ fn step(app: &AppWindow, event: Event) {
     }) else {
         return;
     };
-    if event == Event::Tick && !app.window().is_minimized() {
+    if event == Event::Tick && !is_main_minimized() && !app.window().is_minimized() {
         app.set_elapsed(elapsed_secs(elapsed));
     }
     // Outside the borrow: ShowWindow dispatches WM_SIZE into Slint right here.
@@ -165,11 +168,32 @@ pub(super) fn minimise_main(_app: &AppWindow) {
     }
 }
 
-/// No marquee window to keep up here (that is Windows-only), so the main
-/// window simply minimises.
+/// The windows minimise independently here, so the marquee stays visible.
 #[cfg(not(windows))]
 pub(super) fn minimise_main(app: &AppWindow) {
+    #[cfg(target_os = "linux")]
+    if crate::window_mode::is_wayland() {
+        MAIN_MINIMIZED.set(true);
+    }
     app.window().set_minimized(true);
+}
+
+pub(super) fn is_main_minimized() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        MAIN_MINIMIZED.get()
+    }
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn main_focused(window: &slint::Window) {
+    if MAIN_MINIMIZED.replace(false) && window.is_minimized() {
+        // The user already restored it. Clear Slint's cached request too,
+        // so the next game can minimize the window again.
+        window.set_minimized(false);
+    }
 }
 
 /// Restore the main window if it is minimised and make it the foreground
@@ -221,13 +245,45 @@ fn bring_back(_app: &AppWindow) {
     }
 }
 
-/// Un-minimise and show; whether it also takes the focus is the window
-/// manager's call (Wayland compositors don't let a client take it).
 #[cfg(not(windows))]
 fn bring_back(app: &AppWindow) {
+    restore_main(app);
+}
+
+#[cfg(target_os = "linux")]
+fn needs_new_surface(was_minimized: bool, focused: bool) -> bool {
+    was_minimized || !focused
+}
+
+/// Shared by game exit, a second launch and the marquee's close request.
+pub(crate) fn restore_main(app: &AppWindow) {
+    #[cfg(target_os = "linux")]
+    let wayland = crate::window_mode::is_wayland();
+    #[cfg(target_os = "linux")]
+    if wayland {
+        let was_minimized = MAIN_MINIMIZED.replace(false);
+        if !needs_new_surface(was_minimized, crate::launcher_is_foreground()) {
+            return;
+        }
+        // xdg_toplevel has no unminimize request. Slint drops just the native
+        // window on hide and queues a fresh one on show. Reset its cached
+        // minimized property while there's no native window to receive it.
+        if let Err(e) = app.window().hide() {
+            log::warn!(target: "session", "couldn't hide the launcher: {e}");
+        }
+    }
+
     app.window().set_minimized(false);
+    #[cfg(not(windows))]
     if let Err(e) = app.window().show() {
         log::warn!(target: "session", "couldn't show the launcher: {e}");
+    }
+    #[cfg(target_os = "linux")]
+    if wayland {
+        crate::window_mode::apply(app, app.global::<crate::Prefs>().get_fullscreen());
+    } else {
+        use slint::winit_030::WinitWindowAccessor;
+        app.window().with_winit_window(|w| w.focus_window());
     }
 }
 
@@ -235,6 +291,29 @@ fn bring_back(app: &AppWindow) {
 mod tests {
     use super::{advance, elapsed_secs, Event, Stage};
     use std::time::Duration;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wayland_preserves_a_launcher_already_restored_by_the_user() {
+        assert!(!super::needs_new_surface(false, true));
+        assert!(super::needs_new_surface(true, true));
+        assert!(super::needs_new_surface(true, false));
+        assert!(super::needs_new_surface(false, false));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn manual_focus_clears_the_minimize_request() {
+        use slint::ComponentHandle;
+        i_slint_backend_testing::init_no_event_loop();
+        let app = crate::AppWindow::new().unwrap();
+        super::MAIN_MINIMIZED.set(true);
+        app.window().set_minimized(true);
+        assert!(super::is_main_minimized());
+        super::main_focused(app.window());
+        assert!(!super::is_main_minimized());
+        assert!(!app.window().is_minimized());
+    }
 
     #[test]
     fn elapsed_counts_whole_seconds_from_the_launch() {

@@ -89,6 +89,7 @@ export component GameEditor inherits Rectangle {
     // Closed and playing its exit (common.slint Linger).
     in property <bool> leaving: false;
     property <bool> spice: GameEdit.kind == GameKind.spice;
+    property <bool> show-touch-main: Platform.has-subscreen && Platform.has-touch-routing;
     property <bool> sega: GameEdit.kind == GameKind.segatools;
     property <bool> steam: GameEdit.kind == GameKind.steam;
     property <bool> generic: GameEdit.kind == GameKind.generic;
@@ -167,6 +168,7 @@ export component GameEditor inherits Rectangle {
         }
         else if (root.nav == GameEditorSlot.spice-binary) { GameEdit.exe-index = Math.mod(GameEdit.exe-index + 1, 2); }
         else if (root.nav == GameEditorSlot.autoupdate) { GameEdit.autoupdate = !GameEdit.autoupdate; }
+        else if (root.nav == GameEditorSlot.spice2tux-gui) { GameEdit.open-spice2tux(); }
         else if (root.nav == GameEditorSlot.target-browse) { GameEdit.browse-target(); }
         else if (root.nav == GameEditorSlot.workdir-browse) { GameEdit.browse-workdir(); }
         else if (root.nav == GameEditorSlot.cover-choose) { GameEdit.choose-cover(); }
@@ -280,13 +282,24 @@ export component GameEditor inherits Rectangle {
         if root.spice : CSelect {
             property <int> pr: root.nav == GameEditorSlot.spice-binary ? root.popup-req : 0;
             changed pr => { if (self.pr > 0) { self.open-popup(); } }
-            options: Platform.linux ? ["spice64", "spice"] : ["spice64.exe", "spice.exe"];
+            options: ["spice64.exe", "spice.exe"];
             current: GameEdit.exe-index;
             nav-focused: root.nav == GameEditorSlot.spice-binary;
             selected(i) => { GameEdit.exe-index = i; }
         }
         if root.spice : Rectangle { height: 12px; }
         if root.spice && Platform.has-spice-updater : Check { label: "Auto-update spice2x in this folder"; checked: GameEdit.autoupdate; nav-focused: root.nav == GameEditorSlot.autoupdate; toggled(v) => { GameEdit.autoupdate = v; } }
+        if root.spice && Platform.linux : Rectangle { height: 8px; }
+        if root.spice && Platform.linux && Platform.has-spice2tux : Btn {
+            label: "Open in spice2tux…";
+            kind: ButtonKind.subtle;
+            nav-focused: root.nav == GameEditorSlot.spice2tux-gui;
+            clicked => { GameEdit.open-spice2tux(); }
+        }
+        if root.spice && Platform.linux && !Platform.has-spice2tux : Text {
+            text: "Tip: install spice2tux (AUR: spice2tux-bin) for managed Wine prefixes, PipeWire ASIO, and 120 Hz display profiles.";
+            color: Theme.text3; font-size: Theme.font-small; wrap: word-wrap;
+        }
         if root.spice : Rectangle { height: 14px; }
 
         if root.generic : FieldLabel { text: "PROGRAM"; hint: Platform.program-hint; }
@@ -382,9 +395,9 @@ export component GameEditor inherits Rectangle {
 
         FieldLabel { text: "BANNER ART"; hint: "Background image (optional)"; }
         ArtPreview { box-width: 100px; path <=> GameEdit.banner-path; img: GameEdit.banner-img; nav-focused-choose: root.nav == GameEditorSlot.banner-choose; nav-focused-clear: root.nav == GameEditorSlot.banner-clear; choose => { GameEdit.choose-banner(); } }
-        if Platform.has-rotation || Platform.has-subscreen : Rectangle { height: 14px; }
-        if Platform.has-rotation || Platform.has-subscreen : Rectangle { height: 1px; background: Theme.border; }
-        if Platform.has-rotation || Platform.has-subscreen : Rectangle { height: 14px; }
+        if Platform.has-rotation || root.show-touch-main : Rectangle { height: 14px; }
+        if Platform.has-rotation || root.show-touch-main : Rectangle { height: 1px; background: Theme.border; }
+        if Platform.has-rotation || root.show-touch-main : Rectangle { height: 14px; }
 
         if Platform.has-rotation : FieldLabel {
             text: "SCREEN ROTATION";
@@ -402,14 +415,14 @@ export component GameEditor inherits Rectangle {
         }
         if Platform.has-rotation : Rectangle { height: 12px; }
 
-        if Platform.has-subscreen : Check { label: "Route touch to main screen while playing"; checked: GameEdit.touch-main; nav-focused: root.nav == GameEditorSlot.touch-main; toggled(v) => { GameEdit.touch-main = v; } }
-        if Platform.has-subscreen && (!Prefs.touch-routing || !Prefs.second-screen) : Text {
+        if root.show-touch-main : Check { label: "Route touch to main screen while playing"; checked: GameEdit.touch-main; nav-focused: root.nav == GameEditorSlot.touch-main; toggled(v) => { GameEdit.touch-main = v; } }
+        if root.show-touch-main && (!Prefs.touch-routing || !Prefs.second-screen) : Text {
             text: Prefs.touch-routing-available
                 ? "Requires \"Manage touchscreen routing\" in Settings → Second Screen."
                 : "Touchscreen routing isn't supported on this Windows version.";
             color: Theme.text3; font-size: Theme.font-small; wrap: word-wrap;
         }
-        if Platform.has-subscreen : Rectangle { height: 4px; }
+        if root.show-touch-main : Rectangle { height: 4px; }
 
         if GameEdit.error != "" : Rectangle { height: 8px; }
         if GameEdit.error != "" : ErrorText { text: GameEdit.error; }

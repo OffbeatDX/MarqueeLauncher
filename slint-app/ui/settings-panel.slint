@@ -27,7 +27,8 @@ export component SettingsPanel inherits Rectangle {
         + (Prefs.attract ? 1 : 0) + (Prefs.second-screen ? 2 : 0) + (Audio.available ? 4 : 0)
         + (Audio.reg-action != "" ? 8 : 0) + (Audio.registered ? 16 : 0)
         + (Audio.mirror-index > 0 ? 32 : 0) + (Kiosk.has-pin ? 64 : 0) + (Sounds.enabled ? 128 : 0)
-        + (Prefs.touch-routing-available ? 256 : 0) + (Prefs.launcher-newer ? 512 : 0);
+        + (Platform.has-touch-routing && Prefs.touch-routing-available ? 256 : 0) + (Prefs.launcher-newer ? 512 : 0)
+        + (Platform.linux && Platform.has-spice2tux ? 1024 : 0);
     changed layout-key => { Nav.settings-layout-changed(); }
     // A select's controller-picked value that accept will apply (Nav.settings-pending).
     pure function shown(slot: SettingsSlot, applied: int) -> int {
@@ -186,7 +187,7 @@ export component SettingsPanel inherits Rectangle {
                     selected(i) => { Prefs.monitor-selected(i); }
                 }
             }
-            if Prefs.second-screen && Prefs.touch-routing-available : HorizontalLayout {
+            if Prefs.second-screen && Platform.has-touch-routing && Prefs.touch-routing-available : HorizontalLayout {
                 padding-left: 28px;
                 Check {
                     label: "Manage touchscreen routing";
@@ -196,7 +197,7 @@ export component SettingsPanel inherits Rectangle {
                     toggled(v) => { Prefs.toggled(PrefToggle.touch-routing, v); }
                 }
             }
-            if Prefs.second-screen && !Prefs.touch-routing-available : Text {
+            if Prefs.second-screen && Platform.has-touch-routing && !Prefs.touch-routing-available : Text {
                 text: "Touchscreen routing isn't supported on this Windows version.";
                 color: Theme.text3; font-size: Theme.font-small; wrap: word-wrap;
             }
@@ -426,6 +427,16 @@ export component SettingsPanel inherits Rectangle {
             if Prefs.spice-updating : ProgressBar { value: Prefs.spice-progress / 100; thickness: 5px; }
             Check { label: "Check for updates before launch"; checked: Prefs.update-before; nav-focused: root.nav == SettingsSlot.update-before; toggled(v) => { Prefs.toggled(PrefToggle.update-before, v); } }
             Check { label: "Include pre-releases"; checked: Prefs.include-pre; nav-focused: root.nav == SettingsSlot.include-pre; toggled(v) => { Prefs.toggled(PrefToggle.include-pre, v); } }
+            if Platform.linux && Platform.has-spice2tux : Btn {
+                label: "Open spice2tux";
+                kind: ButtonKind.subtle;
+                nav-focused: root.nav == SettingsSlot.open-spice2tux;
+                clicked => { Prefs.open-spice2tux(); }
+            }
+            if Platform.linux && !Platform.has-spice2tux : Text {
+                text: "Install spice2tux (AUR: spice2tux-bin) for managed Wine prefixes, PipeWire ASIO, and automatic display profiles.";
+                color: Theme.text3; font-size: Theme.font-small; wrap: word-wrap;
+            }
         }
 
         VerticalLayout {

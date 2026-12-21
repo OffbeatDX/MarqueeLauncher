@@ -10,7 +10,14 @@ export enum ToastKind { info, success, error }
 // Actions that ask for the kiosk PIN first when one is set (wiring/pin.rs).
 // The Stats panel deliberately stays open without it. `folder` (Explorer) and
 // `config` (spice2x's own UI) would leave the kiosk; `fullscreen` exposes the desktop.
-export enum GuardedAction { add, add-server, edit, remove, settings, controls, quit, scan, steam-import, folder, config, fullscreen }
+export enum GuardedAction { add, add-server, edit, remove, settings, controls, quit, scan, steam-import, spice2tux-import, folder, config, fullscreen }
+
+export struct WelcomeCard {
+    icon: string,
+    title: string,
+    sub: string,
+    action: GuardedAction,
+}
 
 // The on/off settings in the Settings panel (wiring/settings.rs).
 export enum PrefToggle {
@@ -39,6 +46,7 @@ export enum SettingsSlot {
     update-spice,
     update-before,
     include-pre,
+    open-spice2tux,
     theme,
     sort,
     zoom,
@@ -84,6 +92,7 @@ export enum GameEditorSlot {
     server,
     spice-binary,
     autoupdate,
+    spice2tux-gui,
     target,
     target-browse,
     workdir,
@@ -169,6 +178,14 @@ export struct ScanRow {
     name: string,
     folder: string,
     kind: string,
+    checked: bool,
+    already: bool,
+}
+
+export struct Spice2tuxRow {
+    name: string,
+    folder: string,
+    detail: string,
     checked: bool,
     already: bool,
 }

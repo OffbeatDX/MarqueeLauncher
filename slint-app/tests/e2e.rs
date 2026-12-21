@@ -886,7 +886,17 @@ fn scenario_search_sync_and_asio_buffer_options() {
     let marquee = t.attach_marquee();
     t.app.window().set_size(PhysicalSize::new(1280, 720));
     marquee.window().set_size(PhysicalSize::new(1280, 400));
-    settle_ui();
+    // Hide the three standalone controls without OS key injection. Search
+    // must still open and accept on-screen keys in this state below.
+    for available in [true, false] {
+        marquee.set_has_keypad(available);
+        settle_ui();
+        for label in ["Numpad", "Top Row", "Keyboard"] {
+            let present = ElementHandle::find_by_element_type_name(&marquee, "Text")
+                .any(|el| el.accessible_label().as_deref() == Some(label));
+            assert_eq!(present, available, "{label}");
+        }
+    }
 
     // 1. ASIO buffer dropdown offers 16 and 32 frames alongside Auto and larger sizes.
     let buf_opts: Vec<String> = t
@@ -1305,4 +1315,241 @@ fn end_to_end_suite() {
     scenario_window_max_size_unbounded();
     scenario_deferred_quick_bind();
     scenario_migration_navigation();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn spice2tux_import() {
+    use marquee_slint::{GameEditorSlot, Platform, Spice2tuxState, Toast};
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Instant;
+
+    // Run with an isolated PATH and XDG data directory. Changing either in this
+    // process would race the other headless scenarios and their background work.
+    let Some(dir) = std::env::var_os("MARQUEE_SPICE2TUX_FIXTURE").map(PathBuf::from) else {
+        let dir = scratch_dir("spice2tux");
+        let bin = dir.join("bin/spice2tux");
+        fs::create_dir(dir.join("bin")).unwrap();
+        fs::write(
+            &bin,
+            r#"#!/bin/sh
+printf '%s\n' "$@" > "$XDG_DATA_HOME/gui-args"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "spice2tux_import", "--nocapture"])
+            .env("MARQUEE_SPICE2TUX_FIXTURE", &dir)
+            .env("XDG_DATA_HOME", &dir)
+            .env("PATH", dir.join("bin"))
+            .output()
+            .unwrap();
+        cleanup_dir(&dir);
+        assert!(
+            result.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return;
+    };
+
+    init_headless_backend();
+    let data = dir.join("spice2tux");
+    fs::create_dir(&data).unwrap();
+    let file = data.join("games.json");
+    let folder = dir.join("second game");
+    fs::create_dir(&folder).unwrap();
+    let t = TestApp::mount(dir.join("config")).unwrap();
+    let app = &t.app;
+    let platform = app.global::<Platform>();
+    let state = app.global::<Spice2tuxState>();
+    let nav = app.global::<Nav>();
+    let press = |action| {
+        t.send_pad_action(action, true);
+        settle_ui();
+    };
+    let check_gui = |expected: &str| {
+        let args = dir.join("gui-args");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fs::read_to_string(&args).as_deref().ok() != Some(expected) {
+            assert!(
+                Instant::now() < deadline,
+                "expected spice2tux arguments {expected:?}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        fs::remove_file(args).unwrap();
+    };
+    let finish_read = || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // Pump all events queued before Quit, including the worker's result.
+        while state.get_busy() {
+            assert!(Instant::now() < deadline, "spice2tux read timed out");
+            slint::quit_event_loop().unwrap();
+            slint::run_event_loop().unwrap();
+            std::thread::yield_now();
+        }
+        settle_ui();
+    };
+
+    app.set_onboarding_done(true);
+    assert!(app.get_welcome());
+    assert!(platform.get_has_subscreen() && !platform.get_has_touch_routing());
+    assert!(
+        platform.get_has_spice2tux()
+            && platform.get_has_spice_updater()
+            && platform.get_has_sounds()
+    );
+    assert_eq!(app.get_welcome_card_count(), 5);
+    platform.set_linux(false);
+    assert_eq!(app.get_welcome_card_count(), 4);
+    platform.set_linux(true);
+    platform.set_has_spice2tux(false);
+    assert_eq!(app.get_welcome_card_count(), 4);
+    platform.set_has_spice2tux(true);
+    for _ in 0..4 {
+        press(Action::NavRight);
+    }
+    assert_eq!(app.get_welcome_focus(), 4);
+    let check_cards = |width, height, label| {
+        render_at(app, width, height, label);
+        let (left, top, w, h) = element_rect(app, "AppWindow::hero");
+        let cards: Vec<_> = ElementHandle::find_by_element_type_name(app, "PathCard").collect();
+        assert_eq!(cards.len(), 5);
+        for card in cards {
+            let pos = card.absolute_position();
+            let size = card.size();
+            assert!(pos.x > left && pos.x + size.width < left + w, "{label}");
+            assert!(pos.y > top && pos.y + size.height < top + h, "{label}");
+        }
+    };
+    check_cards(900, 720, "spice2tux_welcome");
+    check_cards(1280, 720, "spice2tux_welcome_wide");
+    press(Action::Launch);
+    assert!(app.get_spice2tux_import_open());
+    finish_read();
+    assert_eq!(state.get_rows().row_count(), 0);
+    assert!(state.get_error().is_empty());
+    fs::write(&file, "[").unwrap();
+    press(Action::NavDown);
+    assert_eq!(nav.get_spice2tux(), 0);
+    press(Action::Launch);
+    finish_read();
+    assert!(state.get_error().contains("games.json"));
+
+    let games = serde_json::json!([
+        {"name": "First", "model": "LDJ", "path": dir.join("first")},
+        {"name": "Second", "path": folder}
+    ]);
+    fs::write(&file, games.to_string()).unwrap();
+    press(Action::Launch);
+    // Focus Cancel while the results are queued. It should stay focused as rows arrive.
+    assert!(state.get_busy());
+    press(Action::NavRight);
+    assert_eq!(nav.get_spice2tux(), 1);
+    finish_read();
+    assert_eq!(nav.get_spice2tux(), 3);
+    assert!(state.get_error().is_empty());
+    assert_eq!(state.get_selected(), 2);
+    assert!(state.get_guidance().contains("local play (-ea)"));
+    press(Action::NavLeft);
+    press(Action::NavLeft);
+    assert_eq!(nav.get_spice2tux(), 1);
+    press(Action::Launch);
+    assert_eq!(state.get_selected(), 1);
+    press(Action::NavDown);
+    press(Action::Launch);
+    assert_eq!(state.get_selected(), 0);
+    assert!(state.get_guidance().is_empty());
+    press(Action::Launch);
+    assert_eq!(state.get_selected(), 1);
+    render_720p(app, "spice2tux_import");
+    press(Action::NavDown);
+    press(Action::NavDown);
+    assert_eq!(nav.get_spice2tux(), 4);
+    press(Action::Launch);
+    assert!(!app.get_spice2tux_import_open());
+    assert_eq!(nav.get_spice2tux(), -1);
+    assert_eq!(app.get_games().row_count(), 1);
+    assert_eq!(app.get_games().row_data(0).unwrap().name, "Second");
+    assert_eq!(app.global::<Toast>().get_msg(), "Imported 1 game");
+
+    // The only spice2tux shortcut in Settings opens the GUI.
+    press(Action::Settings);
+    nav.set_settings(SettingsSlot::IncludePre);
+    press(Action::NavDown);
+    assert_eq!(nav.get_settings(), SettingsSlot::OpenSpice2tux);
+    render_720p(app, "spice2tux_settings");
+    for hidden in [
+        "Import from spice2tux",
+        "Manage touchscreen routing",
+        "Touchscreen routing isn't supported on this Windows version.",
+    ] {
+        assert!(
+            !ElementHandle::find_by_element_type_name(app, "Text")
+                .any(|el| el.accessible_label().as_deref() == Some(hidden)),
+            "{hidden}"
+        );
+    }
+    press(Action::Launch);
+    check_gui("--gui\n");
+    press(Action::NavDown);
+    assert_eq!(nav.get_settings(), SettingsSlot::PinField);
+    press(Action::Back);
+
+    // The editor shortcut uses the current draft folder, including spaces.
+    press(Action::Edit);
+    assert!(app.get_game_editor_open());
+    app.global::<GameEdit>()
+        .set_folder(format!("  {}  ", folder.display()).into());
+    nav.set_game_editor(GameEditorSlot::Autoupdate);
+    press(Action::NavDown);
+    assert_eq!(nav.get_game_editor(), GameEditorSlot::Spice2tuxGui);
+    render_720p(app, "spice2tux_editor");
+    press(Action::Launch);
+    check_gui(&format!("--gui\n--game\n{}\n", folder.display()));
+    // The last art picker (or rotation on KDE) leads straight to the footer.
+    nav.set_game_editor(if platform.get_has_rotation() {
+        GameEditorSlot::Rotation
+    } else {
+        GameEditorSlot::BannerClear
+    });
+    press(Action::NavDown);
+    assert_eq!(nav.get_game_editor(), GameEditorSlot::Delete);
+    press(Action::Back);
+
+    // Reopen from Add to your library. Skip the existing game on the way to Cancel.
+    app.set_focused_index(1);
+    app.set_add_focus(4);
+    check_cards(900, 540, "spice2tux_add");
+    press(Action::Launch);
+    finish_read();
+    assert!(app.get_spice2tux_import_open());
+    assert!(state.get_rows().row_data(1).unwrap().already);
+    state.invoke_toggle(1);
+    assert_eq!(state.get_selected(), 1);
+    press(Action::NavDown);
+    press(Action::NavDown);
+    press(Action::NavDown);
+    assert_eq!(nav.get_spice2tux(), 3);
+    press(Action::Back);
+    assert!(!app.get_spice2tux_import_open());
+    assert_eq!(app.get_add_focus(), 4);
+
+    // The same action must respect the kiosk PIN.
+    t.cfg.borrow_mut().settings.kiosk_pin = marquee_slint::pin::make_record("1234");
+    press(Action::Launch);
+    assert!(app.get_pin_open() && !app.get_spice2tux_import_open());
+    assert_eq!(
+        app.global::<Kiosk>().get_pending(),
+        GuardedAction::Spice2tuxImport
+    );
+    press(Action::Back);
+    drop(t);
+    let restored = TestApp::mount(dir.join("config")).unwrap();
+    assert_eq!(restored.cfg.borrow().library.games.len(), 1);
+    assert_eq!(restored.cfg.borrow().library.games[0].name, "Second");
 }

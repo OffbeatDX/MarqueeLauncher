@@ -27,6 +27,7 @@ pub mod server;
 pub mod session;
 pub mod shuffle;
 pub mod sound;
+pub mod spice2tux;
 pub mod steam;
 pub mod timing;
 pub mod touch;

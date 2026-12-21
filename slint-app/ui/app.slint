@@ -1,6 +1,6 @@
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
-import { Game, GameKind, ButtonKind, ToastKind, GuardedAction, PrefToggle, Chip, BindRow, LiveDevice, PadProfile, SettingsSlot, GameEditorSlot, ServerEditorSlot, ControlsSlot, HintItem } from "types.slint";
+import { Game, GameKind, ButtonKind, ToastKind, WelcomeCard, GuardedAction, PrefToggle, Chip, BindRow, LiveDevice, PadProfile, SettingsSlot, GameEditorSlot, ServerEditorSlot, ControlsSlot, HintItem } from "types.slint";
 import { TextLimits } from "format.slint";
 import { Toast, Prefs, Kiosk, Servers, Controls, ScanState, SteamState, Nav, Recap, Selection, Hints, QuickBind, Attract, Platform } from "stores.slint";
 import { SessionRecap } from "recap.slint";
@@ -11,14 +11,14 @@ import { Carousel, HeroInfo, NowPlaying } from "carousel.slint";
 import { OnboardingWizard } from "onboarding.slint";
 import { QuickBindDialog } from "quickbind.slint";
 import { SettingsPanel, StatsPanel, ControlsPanel } from "panels.slint";
-import { ServerEditor, GameEditor, ScanImport, SteamImport, PinPad } from "editors.slint";
+import { ServerEditor, GameEditor, ScanImport, SteamImport, Spice2tuxImport, PinPad } from "editors.slint";
 import { SearchField, ThemedBackground, BackdropSlot, AttractCard, WordmarkLockup, PathCardGrid, Splash } from "overlays.slint";
 
 export { Theme, TextLimits }
 export { Game, BindRow, LiveDevice, PadProfile, GameKind, ButtonKind, ToastKind, GuardedAction, PrefToggle }
 export { SettingsSlot, GameEditorSlot, ServerEditorSlot, ControlsSlot } from "types.slint";
-export { StatRow, ScanRow, SteamImportRow, HintItem } from "types.slint";
-export { Toast, Prefs, Audio, Kiosk, Servers, GameEdit, Controls, Stats, ScanState, SteamState, Nav, Recap, Selection, Hints, QuickBind, Sounds, Attract, Platform, About } from "stores.slint";
+export { StatRow, ScanRow, SteamImportRow, Spice2tuxRow, HintItem } from "types.slint";
+export { Toast, Prefs, Audio, Kiosk, Servers, GameEdit, Controls, Stats, ScanState, SteamState, Spice2tuxState, Nav, Recap, Selection, Hints, QuickBind, Sounds, Attract, Platform, About } from "stores.slint";
 export { MarqueeWindow } from "secondscreen.slint";
 // Exported for the Rust side: touchbridge.rs writes the marquee's extra touch
 // contacts straight into this global.
@@ -147,13 +147,16 @@ export component AppWindow inherits Window {
     in-out property <bool> game-editor-open: false;
     in-out property <bool> scan-open: false;
     in-out property <bool> steam-import-open: false;
+    in-out property <bool> spice2tux-import-open: false;
     in-out property <bool> pin-open: false;
     in-out property <bool> migration-offer: false;
     // Migration dialog focus: 0 Not now, 1 Import.
     in-out property <int> migration-focus: 1;
     // Bumped to open the focused CSelect dropdown inside GameEditor.
     property <int> editor-select-tick: 0;
-    property <bool> overlay-open: root.settings-open || root.controls-open || root.server-editor-open || root.game-editor-open || root.stats-open || root.scan-open || root.steam-import-open || root.pin-open || root.migration-offer;
+    property <bool> overlay-open: root.settings-open || root.controls-open || root.server-editor-open
+        || root.game-editor-open || root.stats-open || root.scan-open || root.steam-import-open
+        || root.spice2tux-import-open || root.pin-open || root.migration-offer;
 
     in-out property <bool> filter-active: false;
     property <bool> search-active: root.search-text != "";
@@ -186,7 +189,7 @@ export component AppWindow inherits Window {
     // in the bottom padding, below the carousel, and is drawn above the
     // panels and dialogs so it stays readable over their scrims.
     property <bool> modal-open: root.preparing || root.server-editor-open || root.game-editor-open || root.scan-open
-        || root.steam-import-open || root.pin-open || Selection.confirm-open || root.migration-offer;
+        || root.steam-import-open || root.spice2tux-import-open || root.pin-open || Selection.confirm-open || root.migration-offer;
     property <bool> controls-top: root.controls-open && !root.modal-open && !root.stats-open;
     property <[HintItem]> hint-items: (Selection.confirm-open || root.migration-offer || root.recap-visible || root.filter-focus >= 0) ? Hints.dialog
         : root.controls-top && Controls.capturing-kb != "" ? Hints.capture-kb
@@ -265,35 +268,31 @@ export component AppWindow inherits Window {
     // `out` so the Rust side (gamepad apply_action) can tell the hub is showing.
     // Shown whenever the library is empty (and not filtered/searched), even if
     // a server has already been configured, so the lone "Add game" tile never
-    // duplicates the four add-path cards above it.
+    // duplicates the add-path cards above it.
     out property <bool> welcome: !root.show-wizard && !root.search-active && !root.filter-active && root.games.length == 0;
     // First-run welcome hub: the "path" cards and which one has controller/keyboard
     // focus. Kept out of the Rust panel_nav slot system (the hub only exists while
     // the library is empty); keyboard moves it here, gamepad via apply_action.
     in-out property <int> welcome-focus: 0;
-    // Without arcade runners (Linux for now) only Steam and a manual entry remain.
-    property <[{icon: string, title: string, sub: string}]> welcome-cards: Platform.has-arcade ? [
-        { icon: Icons.folder, title: "Scan arcade folder", sub: "Find spice2x & segatools games" },
-        { icon: Icons.gamepad, title: "Import from Steam", sub: "Pick installed Steam games" },
-        { icon: Icons.plus, title: "Add manually", sub: "Any executable or Steam game" },
-        { icon: Icons.sync, title: "Add server", sub: "Connect to eAmuse or ALL.Net" },
-    ] : [
-        { icon: Icons.gamepad, title: "Import from Steam", sub: "Pick installed Steam games" },
-        { icon: Icons.plus, title: "Add manually", sub: "Any executable or Steam game" },
-    ];
-    // A callback (not a function) so gamepad input (apply_action in ui_model) can
-    // run the same action the pointer/keyboard does. Shared with the carousel's add
-    // screen, which offers the same four paths (focus tracked by `add-focus`).
+    // Keep the action on the card so every input uses the same platform-specific order.
+    property <WelcomeCard> scan-card: { icon: Icons.folder, title: "Scan arcade folder", sub: "Find spice2x & segatools games", action: GuardedAction.scan };
+    property <WelcomeCard> steam-card: { icon: Icons.gamepad, title: "Import from Steam", sub: "Pick installed Steam games", action: GuardedAction.steam-import };
+    property <WelcomeCard> manual-card: { icon: Icons.plus, title: "Add manually", sub: "Any executable or Steam game", action: GuardedAction.add };
+    property <WelcomeCard> server-card: { icon: Icons.sync, title: "Add server", sub: "Connect to eAmuse or ALL.Net", action: GuardedAction.add-server };
+    property <WelcomeCard> spice2tux-card: { icon: Icons.sync, title: "Import from spice2tux", sub: "Sync saved spice2tux games", action: GuardedAction.spice2tux-import };
+    property <[WelcomeCard]> welcome-cards: !Platform.has-arcade ? [root.steam-card, root.manual-card]
+        : Platform.linux && Platform.has-spice2tux
+            ? [root.scan-card, root.steam-card, root.manual-card, root.server-card, root.spice2tux-card]
+            : [root.scan-card, root.steam-card, root.manual-card, root.server-card];
+    // Shared with the carousel's add screen (focus tracked by `add-focus`).
     out property <int> welcome-card-count: root.welcome-cards.length;
+    changed welcome-card-count => {
+        root.welcome-focus = min(root.welcome-focus, root.welcome-card-count - 1);
+        root.add-focus = min(root.add-focus, root.welcome-card-count - 1);
+    }
     callback activate-welcome-card(int);
     activate-welcome-card(i) => {
-        if (!Platform.has-arcade) {
-            if (i == 0) { Kiosk.guarded(GuardedAction.steam-import); }
-            else if (i == 1) { Kiosk.guarded(GuardedAction.add); }
-        } else if (i == 0) { Kiosk.guarded(GuardedAction.scan); }
-        else if (i == 1) { Kiosk.guarded(GuardedAction.steam-import); }
-        else if (i == 2) { Kiosk.guarded(GuardedAction.add); }
-        else if (i == 3) { Kiosk.guarded(GuardedAction.add-server); }
+        if (i >= 0 && i < root.welcome-card-count) { Kiosk.guarded(root.welcome-cards[i].action); }
     }
 
     init => {
@@ -370,6 +369,11 @@ export component AppWindow inherits Window {
         Nav.steam = -1;
         Nav.steam-accept = 0;
     }
+    changed spice2tux-import-open => {
+        if (!root.spice2tux-import-open) { fs.focus(); }
+        Nav.spice2tux = -1;
+        Nav.spice2tux-accept = 0;
+    }
     changed pin-open => {
         if (!root.pin-open) { fs.focus(); root.resume-after-exit-prompt(); }
         Nav.pin = -1;
@@ -392,7 +396,8 @@ export component AppWindow inherits Window {
     // stacked up. Rust plays the open or close sound as it rises or falls.
     property <int> overlay-depth: (root.settings-open ? 1 : 0) + (root.controls-open ? 1 : 0)
         + (root.stats-open ? 1 : 0) + (root.server-editor-open ? 1 : 0) + (root.game-editor-open ? 1 : 0)
-        + (root.scan-open ? 1 : 0) + (root.steam-import-open ? 1 : 0) + (root.pin-open ? 1 : 0)
+        + (root.scan-open ? 1 : 0) + (root.steam-import-open ? 1 : 0) + (root.spice2tux-import-open ? 1 : 0)
+        + (root.pin-open ? 1 : 0)
         + (root.migration-offer ? 1 : 0)
         + (Selection.confirm-open ? 1 : 0) + (QuickBind.open ? 1 : 0);
     callback overlay-depth-changed(int);
@@ -828,7 +833,7 @@ export component AppWindow inherits Window {
                             cards: root.welcome-cards;
                             viewport-w: root.viewport-w;
                             ui-scale: root.ui-scale;
-                            row-width: min(root.width - 2 * root.pad-x, 420px);
+                            available-width: hero.width - 2 * root.pad-x;
                             focus-index: root.welcome-focus;
                             activated(i) => { root.welcome-focus = i; root.activate-welcome-card(i); }
                         }
@@ -847,7 +852,7 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                // The trailing "Add game" tile: the same four paths as the first-run hub,
+                // The trailing "Add game" tile: the same paths as the first-run hub,
                 // so the difference between scanning (spice2x/segatools only), the Steam
                 // import, and a manual entry is spelled out instead of implied.
                 if !root.no-match && !root.welcome && root.on-add : Rectangle {
@@ -879,7 +884,7 @@ export component AppWindow inherits Window {
                             cards: root.welcome-cards;
                             viewport-w: root.viewport-w;
                             ui-scale: root.ui-scale;
-                            row-width: min(root.width - 2 * root.pad-x, 420px);
+                            available-width: hero.width - 2 * root.pad-x;
                             compact: true;
                             focus-index: root.filter-focus < 0 ? root.add-focus : -1;
                             activated(i) => { root.add-focus = i; root.activate-welcome-card(i); }
@@ -1328,6 +1333,14 @@ export component AppWindow inherits Window {
         width: 100%;
         height: 100%;
         cancel => { root.steam-import-open = false; }
+    }
+
+    spice2tux-import-l := Linger { open: root.spice2tux-import-open; }
+    if spice2tux-import-l.shown : Spice2tuxImport {
+        leaving: !root.spice2tux-import-open;
+        width: 100%;
+        height: 100%;
+        cancel => { root.spice2tux-import-open = false; }
     }
 
     pin-l := Linger { open: root.pin-open; }

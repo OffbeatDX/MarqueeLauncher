@@ -1,12 +1,15 @@
-// The pure touch-tracking state machine is unit-tested on all targets, while
-// only the Win32 subclass feeds it at runtime.
+// The Win32 subclass and Linux winit filter feed the same touch state machine.
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use crate::monitor::MonInfo;
 use crate::MarqueeWindow;
+#[cfg(target_os = "linux")]
+use marquee_core::touch::TouchAct as Act;
 use marquee_core::touch::TouchState;
 #[cfg(windows)]
 pub use marquee_core::touch::{TouchAct as Act, GRID_WINDOW_TITLE, MAIN_WINDOW_TITLE, MT_SLOTS};
+#[cfg(target_os = "linux")]
+use slint::winit_030::winit::event::{Touch, TouchPhase, WindowEvent};
 #[cfg(windows)]
 use std::cell::Cell;
 use std::sync::{Arc, Mutex};
@@ -31,7 +34,7 @@ struct State {
 /// Ask the marquee whether a pinch is allowed at the current two contacts:
 /// both on the bare grid, nothing on top of it, no game running. Returns false
 /// when there is no second contact yet.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn pinch_allowed(win: &MarqueeWindow, candidates: Option<((f32, f32), (f32, f32))>) -> bool {
     match candidates {
         Some((a, b)) => win.invoke_pinch_allowed(a.0, a.1, b.0, b.1),
@@ -162,6 +165,77 @@ pub fn install_main(_bridge: &Arc<Bridge>) -> bool {
 #[cfg(not(windows))]
 pub fn install_grid(_bridge: &Arc<Bridge>) -> bool {
     false
+}
+
+#[cfg(windows)]
+pub fn install_grid_window(_win: &MarqueeWindow, bridge: &Arc<Bridge>) -> bool {
+    install_grid(bridge)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn install_grid_window(_win: &MarqueeWindow, _bridge: &Arc<Bridge>) -> bool {
+    false
+}
+
+#[cfg(target_os = "linux")]
+pub fn install_grid_window(win: &MarqueeWindow, bridge: &Arc<Bridge>) -> bool {
+    use slint::winit_030::{EventResult, WinitWindowAccessor};
+    use slint::ComponentHandle;
+
+    let weak = win.as_weak();
+    let bridge = bridge.clone();
+    win.window().on_winit_window_event(move |_, event| {
+        let WindowEvent::Touch(touch) = event else {
+            return EventResult::Propagate;
+        };
+        if let Some(win) = weak.upgrade() {
+            handle_grid_touch(&win, &bridge, touch);
+        }
+        // Even a contact beyond our slots must stay out of Slint's gesture recognizer.
+        EventResult::PreventDefault
+    });
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn handle_grid_touch(win: &MarqueeWindow, bridge: &Bridge, touch: &Touch) {
+    use slint::ComponentHandle;
+
+    if touch.phase == TouchPhase::Cancelled {
+        // Wayland cancels the entire sequence. Abort the press without a click
+        // or a pinch commit, including when a secondary cancellation arrives first.
+        bridge.release_contacts();
+        return;
+    }
+
+    // Both Linux backends widen a 32-bit ID (wl_touch's i32 or XI2's detail).
+    let id = touch.id as u32;
+    let scale = win.window().scale_factor().max(0.01);
+    let x = touch.location.x as f32 / scale;
+    let y = touch.location.y as f32 / scale;
+    let down = touch.phase == TouchPhase::Started;
+    let up = touch.phase == TouchPhase::Ended;
+    let (contact, candidates) = {
+        let mut st = bridge
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (
+            st.touch.classify(id, down, up, x, y),
+            st.touch.pinch_candidates(),
+        )
+    };
+    // Both the hit test and event dispatch can call back into the bridge.
+    let allowed = pinch_allowed(win, candidates);
+    let pinch = bridge
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .touch
+        .eval_pinch(allowed);
+    for act in contact.into_iter().chain(pinch) {
+        apply(win, act);
+    }
 }
 
 #[cfg(windows)]
@@ -374,7 +448,7 @@ fn announce_once(route: &str) {
 /// Deliver one classified contact: the primary as an ordinary pointer event,
 /// the rest into the `MultiTouch` slots. Must run with the state lock released â€”
 /// dispatching runs Slint callbacks, which may call back into the bridge.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn apply(win: &MarqueeWindow, act: Act) {
     use slint::platform::{PointerEventButton, WindowEvent};
     use slint::{ComponentHandle, LogicalPosition};
@@ -644,4 +718,110 @@ unsafe extern "system" fn subclass_proc(
     }
 
     DefSubclassProc(hwnd, msg, wparam, lparam)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use slint::winit_030::winit::event::DeviceId;
+    use slint::ComponentHandle;
+    use std::{cell::Cell, rc::Rc};
+
+    fn grid() -> (MarqueeWindow, Arc<Bridge>) {
+        use slint::platform::WindowEvent::{Resized, ScaleFactorChanged};
+
+        i_slint_backend_testing::init_no_event_loop();
+        let win = MarqueeWindow::new().unwrap();
+        win.window()
+            .dispatch_event(ScaleFactorChanged { scale_factor: 2.0 });
+        win.window().dispatch_event(Resized {
+            size: slint::LogicalSize::new(1024.0, 768.0),
+        });
+        let bridge = Bridge::create();
+        bridge.update(true, None, None, Some(win.as_weak()), false);
+        (win, bridge)
+    }
+
+    fn touch(id: u64, phase: TouchPhase, x: f64) -> Touch {
+        Touch {
+            device_id: DeviceId::dummy(),
+            phase,
+            location: (x, 600.0).into(),
+            force: None,
+            id,
+        }
+    }
+
+    #[test]
+    fn grid_pinch_uses_logical_coordinates_and_commits_on_lift() {
+        use TouchPhase::*;
+        let (win, bridge) = grid();
+        let committed = Rc::new(Cell::new(None));
+        win.on_tile_scale_pinched({
+            let committed = committed.clone();
+            let bridge = bridge.clone();
+            move |factor| {
+                assert!(bridge.state.try_lock().is_ok());
+                committed.set(Some(factor));
+            }
+        });
+        let mt = win.global::<crate::MultiTouch>();
+        handle_grid_touch(&win, &bridge, &touch(0, Started, 200.0));
+        handle_grid_touch(&win, &bridge, &touch(1, Started, 400.0));
+        assert!(mt.get_a0() && mt.get_pinch_active());
+        assert_eq!((mt.get_x0(), mt.get_y0()), (200.0, 300.0));
+        handle_grid_touch(&win, &bridge, &touch(1, Moved, 600.0));
+        assert_eq!(mt.get_pinch_scale(), 2.0);
+        assert_eq!(committed.get(), None);
+        handle_grid_touch(&win, &bridge, &touch(1, Ended, 600.0));
+        assert!(!mt.get_a0() && !mt.get_pinch_active());
+        assert_eq!(committed.get(), Some(2.0));
+        handle_grid_touch(&win, &bridge, &touch(0, Ended, 200.0));
+    }
+
+    #[test]
+    fn game_controls_receive_independent_contacts_without_zooming() {
+        use TouchPhase::*;
+        let (win, bridge) = grid();
+        win.set_running(true);
+        let mt = win.global::<crate::MultiTouch>();
+        for id in 0..=4 {
+            handle_grid_touch(
+                &win,
+                &bridge,
+                &touch(id, Started, 200.0 + id as f64 * 100.0),
+            );
+        }
+        assert!(mt.get_a0() && mt.get_a1() && mt.get_a2());
+        assert!(!mt.get_pinch_active());
+        handle_grid_touch(&win, &bridge, &touch(2, Moved, 900.0));
+        assert_eq!(
+            (mt.get_x0(), mt.get_x1(), mt.get_x2()),
+            (150.0, 450.0, 250.0)
+        );
+        handle_grid_touch(&win, &bridge, &touch(2, Ended, 900.0));
+        assert!(mt.get_a0() && !mt.get_a1() && mt.get_a2());
+        handle_grid_touch(&win, &bridge, &touch(0, Cancelled, 200.0));
+        assert!(!mt.get_a0() && !mt.get_a1() && !mt.get_a2());
+    }
+
+    #[test]
+    fn cancellation_aborts_the_whole_gesture_and_frees_the_primary() {
+        use TouchPhase::*;
+        let (win, bridge) = grid();
+        win.on_tile_scale_pinched(|_| panic!("cancelled pinch committed"));
+        let mt = win.global::<crate::MultiTouch>();
+        handle_grid_touch(&win, &bridge, &touch(7, Started, 200.0));
+        handle_grid_touch(&win, &bridge, &touch(8, Started, 400.0));
+        assert!(mt.get_pinch_active());
+        handle_grid_touch(&win, &bridge, &touch(8, Cancelled, 400.0));
+        handle_grid_touch(&win, &bridge, &touch(7, Cancelled, 200.0));
+        assert!(!mt.get_a0() && !mt.get_pinch_active());
+        handle_grid_touch(&win, &bridge, &touch(9, Started, 200.0));
+        assert!(!mt.get_a0());
+        assert_eq!(
+            bridge.state.lock().unwrap().touch.drop_contacts(),
+            Some(true)
+        );
+    }
 }

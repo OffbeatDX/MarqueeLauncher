@@ -95,6 +95,7 @@ pub(crate) fn install(app: &AppWindow, st: &State) -> (slint::Timer, Rc<slint::T
         let last_dark: Cell<Option<bool>> = Cell::new(None);
         let installed = Cell::new(false);
         let grid_installed = Cell::new(false);
+        let wayland = crate::window_mode::is_wayland();
         // Enumerating monitors/pointer devices every tick is polling for events Windows
         // already delivers. The watcher flags WM_DISPLAYCHANGE/WM_DEVICECHANGE/
         // WM_POINTERDEVICECHANGE; between events the last snapshot is reused. A slow
@@ -115,6 +116,8 @@ pub(crate) fn install(app: &AppWindow, st: &State) -> (slint::Timer, Rc<slint::T
                 if shown.get() {
                     if let Some(w) = win.borrow().as_ref() {
                         w.set_covers_enabled(false);
+                        // Slint destroys the native Wayland surface on hide. Forget
+                        // its output so the next show targets the current selection.
                         let _ = w.hide();
                     }
                     shown.set(false);
@@ -202,10 +205,12 @@ pub(crate) fn install(app: &AppWindow, st: &State) -> (slint::Timer, Rc<slint::T
                         // leaves the marquee bleeding onto a neighbouring monitor.
                         // Re-pin whenever the actual geometry drifts from the target.
                         let placed = last_mon.borrow().as_ref() == Some(&m);
-                        let drifted = placed
+                        // Wayland owns the rect and reports no window position.
+                        let drifted = !wayland
+                            && placed
                             && shown.get()
                             && (w.window().position() != pos || w.window().size() != size);
-                        if !placed || drifted {
+                        if !wayland && (!placed || drifted) {
                             if drifted {
                                 log::info!(
                                     target: "monitor",
@@ -249,23 +254,37 @@ pub(crate) fn install(app: &AppWindow, st: &State) -> (slint::Timer, Rc<slint::T
                             // in the UI and commits back through the callback.
                             w.set_tile_scale(cfg.borrow().settings.marquee_tile_scale);
                         }
-                        if !shown.get() {
+                        let first_show = !shown.get();
+                        if first_show {
                             w.set_covers_enabled(true);
                             let _ = w.show();
                             shown.set(true);
                             // Mapping the window can move/resize it (DPI reconciliation,
                             // preferred-size application) — assert the rect again now
                             // rather than waiting for the next tick to catch the drift.
-                            w.window().set_position(pos);
-                            w.window().set_size(size);
+                            if !wayland {
+                                w.window().set_position(pos);
+                                w.window().set_size(size);
+                            }
+                        }
+                        // A new native window or hotplugged output may not be
+                        // available until the next tick. Only cache a match.
+                        #[cfg(target_os = "linux")]
+                        if wayland
+                            && (first_show || !placed)
+                            && crate::window_mode::linux::place_fullscreen(w.window(), Some(&m))
+                        {
+                            *last_mon.borrow_mut() = Some(m.clone());
                         }
                         if !installed.get() && touchbridge::install_main(&touch_bridge) {
                             installed.set(true);
                             log::info!(target: "touchbridge", "subclassed main window");
                         }
-                        if !grid_installed.get() && touchbridge::install_grid(&touch_bridge) {
+                        if !grid_installed.get()
+                            && touchbridge::install_grid_window(w, &touch_bridge)
+                        {
                             grid_installed.set(true);
-                            log::info!(target: "touchbridge", "subclassed grid window");
+                            log::info!(target: "touchbridge", "installed grid touch handler");
                         }
                         touch_bridge.update(true, primary, Some(m), Some(w.as_weak()), live);
                     }
@@ -725,6 +744,15 @@ pub(crate) fn create_marquee_window(
         ..
     } = st;
     let win = MarqueeWindow::new().ok()?;
+    let has_keypad = crate::keypad::available();
+    win.set_has_keypad(has_keypad);
+    let inject_keys = has_keypad
+        && !app_weak
+            .upgrade()
+            .is_some_and(|app| crate::ui_model::audio::is_headless(&app));
+    if inject_keys {
+        crate::keypad::warm();
+    }
     win.global::<Theme>()
         .set_font_ui(crate::chrome::ui_font().into());
     win.on_cover_range(crate::ui_model::set_marquee_cover_range);
@@ -842,12 +870,12 @@ pub(crate) fn create_marquee_window(
         });
     }
 
-    wire_keypad(&win, app_weak, cfg, Side::Right);
-    wire_keypad(&win, app_weak, cfg, Side::Left);
+    if inject_keys {
+        wire_keypad(&win, app_weak, cfg, Side::Right);
+        wire_keypad(&win, app_weak, cfg, Side::Left);
+    }
     // With search open and no game running, the on-screen keyboard filters the
-    // launcher instead of typing into the foreground. Otherwise it is forwarded
-    // as before: the marquee is WS_EX_NOACTIVATE (touchbridge.rs), so tapping it
-    // never takes focus and the synthetic keys land in the running game.
+    // launcher locally. Only standalone keyboard input needs OS key injection.
     {
         let aw = app_weak.clone();
         let win_weak = win.as_weak();
@@ -862,7 +890,7 @@ pub(crate) fn create_marquee_window(
                 }
                 return;
             }
-            if vk != 0 {
+            if inject_keys && vk != 0 {
                 crate::keypad::tap_with_mods(vk as u32, ctrl, alt, shift);
             }
         });
@@ -1219,6 +1247,7 @@ mod tests {
     fn launcher() -> (AppWindow, State, Uuid, Uuid) {
         i_slint_backend_testing::init_no_event_loop();
         let app = AppWindow::new().unwrap();
+        crate::ui_model::audio::set_headless(&app);
         let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
         let mut cfg = Config::default();
         for id in [a, b] {

@@ -30,8 +30,11 @@ pub(crate) struct SettingsLayout {
     /// This build runs spice2x/segatools: the Servers and spice2x cards.
     pub has_arcade: bool,
     pub has_spice_updater: bool,
+    pub has_spice2tux: bool,
     /// This build has the Subscreen card.
     pub has_subscreen: bool,
+    /// Only Windows offers touchscreen reassignment.
+    pub has_touch_routing: bool,
     /// This build has the Sounds card.
     pub has_sounds: bool,
     /// This build has the Audio (Marquee ASIO) card.
@@ -57,7 +60,9 @@ impl Default for SettingsLayout {
             ui_sounds: false,
             has_arcade: true,
             has_spice_updater: true,
+            has_spice2tux: false,
             has_subscreen: true,
+            has_touch_routing: true,
             has_sounds: true,
             has_asio: true,
         }
@@ -84,7 +89,9 @@ impl SettingsLayout {
             ui_sounds: app.global::<Sounds>().get_enabled(),
             has_arcade: platform.get_has_arcade(),
             has_spice_updater: platform.get_has_spice_updater(),
+            has_spice2tux: platform.get_linux() && platform.get_has_spice2tux(),
             has_subscreen: platform.get_has_subscreen(),
+            has_touch_routing: platform.get_has_touch_routing(),
             has_sounds: platform.get_has_sounds(),
             has_asio: platform.get_has_asio(),
         }
@@ -121,7 +128,7 @@ pub(crate) fn settings_slots(l: &SettingsLayout) -> Vec<(SettingsSlot, i32)> {
             if l.monitors > 1 {
                 push(&mut out, Monitor);
             }
-            if l.touch_routing {
+            if l.has_touch_routing && l.touch_routing {
                 push(&mut out, TouchRouting);
             }
         }
@@ -165,6 +172,9 @@ pub(crate) fn settings_slots(l: &SettingsLayout) -> Vec<(SettingsSlot, i32)> {
         if l.has_spice_updater {
             for slot in [UpdateSpice, UpdateBefore, IncludePre] {
                 push(&mut out, slot);
+            }
+            if l.has_spice2tux {
+                push(&mut out, OpenSpice2tux);
             }
         }
     }
@@ -328,6 +338,7 @@ pub(super) fn settings_accept(app: &AppWindow, vertical: bool) {
                 prefs.invoke_update_spice();
             }
         }
+        OpenSpice2tux => prefs.invoke_open_spice2tux(),
         AudioInstall => {
             if !audio.get_reg_busy() {
                 audio.invoke_install();
@@ -417,7 +428,7 @@ pub(super) fn settings_section(slot: SettingsSlot) -> u8 {
         UiSounds | UiSoundLevel | AudioInstall | AudioUninstall | AudioDriver | AudioBuffer
         | AudioMirror | OutputVolume | LoopbackVolume => 2,
         Refresh | Server | AddServer => 3,
-        UpdateSpice | UpdateBefore | IncludePre => 4,
+        UpdateSpice | UpdateBefore | IncludePre | OpenSpice2tux => 4,
         PinCurrent | PinField | PinSet | PinRemove | Unlock => 5,
         OpenLog | OpenConfig | Reload => 6,
     }

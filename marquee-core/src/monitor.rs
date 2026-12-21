@@ -1,5 +1,7 @@
 #[derive(Debug, Clone, PartialEq)]
 pub struct MonInfo {
+    /// Output connector on Linux (e.g. HDMI-A-1), empty on Windows.
+    pub name: String,
     pub left: i32,
     pub top: i32,
     pub width: i32,
@@ -11,6 +13,7 @@ pub struct MonInfo {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TouchDev {
     /// `POINTER_DEVICE_INFO.device`: what `touchroute` assigns to a monitor.
+    /// Linux uses the input event number plus one.
     pub device: isize,
     pub kind: i32,
     pub monitor: isize,
@@ -49,11 +52,12 @@ impl Snapshot {
             .iter()
             .map(|m| {
                 format!(
-                    "{}{}:{}x{}",
+                    "{}{}:{}x{}{}",
                     if m.primary { "P" } else { "S" },
                     m.hmonitor,
                     m.width,
-                    m.height
+                    m.height,
+                    m.name
                 )
             })
             .collect();
@@ -84,9 +88,25 @@ impl Snapshot {
                 if m.primary { "PRIMARY" } else { "secondary" },
                 m.hmonitor
             ));
+            if !m.name.is_empty() {
+                s.push_str(&format!(" ({})", m.name));
+            }
         }
         s.push_str(&format!("\n  pointer devices: {}", self.devices.len()));
         for (i, d) in self.devices.iter().enumerate() {
+            if cfg!(target_os = "linux") {
+                let display = if d.monitor == 0 {
+                    "unmapped".to_owned()
+                } else {
+                    format!("mon={}", d.monitor)
+                };
+                s.push_str(&format!(
+                    "\n    [{i}] {} {display} \"{}\"",
+                    d.kind_name(),
+                    d.product
+                ));
+                continue;
+            }
             s.push_str(&format!(
                 "\n    [{i}] {} mon={} maxContacts={} \"{}\"",
                 d.kind_name(),
@@ -95,6 +115,7 @@ impl Snapshot {
                 d.product
             ));
         }
+        #[cfg(not(target_os = "linux"))]
         s.push_str(&format!(
             "\n  system touch: SM_MAXIMUMTOUCHES={} SM_DIGITIZER=0x{:02x} [{}]",
             self.sys_max_touches,
@@ -113,6 +134,7 @@ impl Snapshot {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 fn digitizer_flags(flags: i32) -> String {
     let mut v = Vec::new();
     if flags & 0x01 != 0 {
@@ -162,6 +184,9 @@ fn decide(
     }
     let touch: Vec<&TouchDev> = devices.iter().filter(|d| d.is_touch()).collect();
     if touch.is_empty() && sys_max_touches <= 0 && !allow_no_touch {
+        if cfg!(target_os = "linux") {
+            return (None, "no touchscreen detected".into());
+        }
         return (
             None,
             format!(
@@ -198,6 +223,10 @@ fn decide(
         } else {
             format!("no pointer device enumerated, system reports touch (SM_MAXIMUMTOUCHES={sys_max_touches})")
         }
+    } else if cfg!(target_os = "linux") && touch[0].monitor == 0 {
+        "touchscreen detected (unmapped to a specific display)".into()
+    } else if cfg!(target_os = "linux") {
+        format!("touch mapped to hmon={} (primary)", touch[0].monitor)
     } else {
         format!(
             "touch mapped to hmon={} (primary), not a 2nd monitor (Tablet PC remap?)",
@@ -218,7 +247,7 @@ fn decide(
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn sorted(mut monitors: Vec<MonInfo>) -> Vec<MonInfo> {
     monitors.sort_by_key(|m| (m.left, m.top));
     monitors
@@ -233,7 +262,18 @@ impl Snapshot {
                 .iter()
                 .any(|d| d.is_touch() && d.monitor == m.hmonitor);
             let tag = if touch { " — touch" } else { "" };
-            out.push(format!("{}: {}×{}{}", i + 1, m.width, m.height, tag));
+            if m.name.is_empty() {
+                out.push(format!("{}: {}×{}{}", i + 1, m.width, m.height, tag));
+            } else {
+                out.push(format!(
+                    "{}: {} ({}×{}){}",
+                    i + 1,
+                    m.name,
+                    m.width,
+                    m.height,
+                    tag
+                ));
+            }
         }
         out
     }
@@ -280,7 +320,21 @@ pub fn snapshot() -> Snapshot {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn snapshot() -> Snapshot {
+    let monitors = linux::enumerate();
+    let devices = linux::touchscreens(&monitors);
+    Snapshot {
+        monitors,
+        sys_max_touches: if devices.is_empty() { 0 } else { 10 },
+        devices,
+        sys_digitizer: 0,
+        chosen: None,
+        reason: "not decided yet".into(),
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn snapshot() -> Snapshot {
     Snapshot {
         monitors: Vec::new(),
@@ -292,11 +346,452 @@ pub fn snapshot() -> Snapshot {
     }
 }
 
-/// The pointer devices alone (no monitors), for `touchroute`, which needs
-/// the current assignment right before it changes it.
-#[cfg(not(windows))]
+/// Read touchscreens without querying the desktop for monitor assignments.
+#[cfg(target_os = "linux")]
+pub fn pointer_devices() -> Vec<TouchDev> {
+    linux::touchscreens(&[])
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn pointer_devices() -> Vec<TouchDev> {
     Vec::new()
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::{sorted, MonInfo, TouchDev};
+    use crate::platform::{linux_command, rotation_linux};
+    use serde_json::Value;
+    use std::path::{Path, PathBuf};
+    use std::{env, fs};
+
+    #[derive(Clone, Copy)]
+    enum Backend {
+        KScreen,
+        Hyprland,
+        WlrRandr,
+        Xrandr,
+    }
+
+    pub(super) fn enumerate() -> Vec<MonInfo> {
+        let kde = rotation_linux::available();
+        let backends = [
+            kde.then_some(Backend::KScreen),
+            env::var_os("HYPRLAND_INSTANCE_SIGNATURE").map(|_| Backend::Hyprland),
+            env::var_os("WAYLAND_DISPLAY").map(|_| Backend::WlrRandr),
+            (!kde).then_some(Backend::KScreen),
+            Some(Backend::Xrandr),
+        ];
+        for backend in backends.into_iter().flatten() {
+            let args: &[&str] = match backend {
+                Backend::KScreen => &["kscreen-doctor", "-j"],
+                Backend::Hyprland => &["hyprctl", "monitors", "-j"],
+                Backend::WlrRandr => &["wlr-randr", "--json"],
+                Backend::Xrandr => &["xrandr", "--listmonitors"],
+            };
+            let Ok(output) = linux_command("timeout")
+                .args(["-k", "1", "3"])
+                .args(args)
+                .output()
+            else {
+                continue;
+            };
+            if output.status.success() {
+                let monitors = backend.parse(&String::from_utf8_lossy(&output.stdout));
+                if !monitors.is_empty() {
+                    return monitors;
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    impl Backend {
+        fn parse(self, data: &str) -> Vec<MonInfo> {
+            let mut monitors: Vec<MonInfo> = match self {
+                Self::Xrandr => data.lines().filter_map(xrandr_monitor).collect(),
+                _ => {
+                    let json: Value = serde_json::from_str(data).unwrap_or_default();
+                    let outputs = if matches!(self, Self::KScreen) {
+                        &json["outputs"]
+                    } else {
+                        &json
+                    };
+                    let Some(outputs) = outputs.as_array() else {
+                        return Vec::new();
+                    };
+                    outputs
+                        .iter()
+                        .filter_map(|o| self.json_monitor(o))
+                        .collect()
+                }
+            };
+            // Use the backend's first active output as the fallback primary,
+            // before sorting into the order used by the monitor picker.
+            let primary = monitors.iter().position(|m| m.primary).unwrap_or(0);
+            for i in 0..monitors.len() {
+                monitors[i].primary = i == primary;
+                // Zero means an unmapped touchscreen. Some backends number
+                // outputs from zero, and others provide no ID at all.
+                let id = monitors[i].hmonitor;
+                if id == 0 || monitors[..i].iter().any(|m| m.hmonitor == id) {
+                    let mut fallback = i as isize + 1;
+                    while monitors.iter().any(|m| m.hmonitor == fallback) {
+                        fallback += 1;
+                    }
+                    monitors[i].hmonitor = fallback;
+                }
+            }
+            sorted(monitors)
+        }
+
+        fn json_monitor(self, output: &Value) -> Option<MonInfo> {
+            let (pos, size, primary) = match self {
+                Self::KScreen => {
+                    if !output["enabled"].as_bool()? {
+                        return None;
+                    }
+                    // KScreen's size is already rotated and in physical pixels.
+                    (&output["pos"], &output["size"], output["priority"] == 1)
+                }
+                Self::Hyprland => {
+                    if output["disabled"] == true {
+                        return None;
+                    }
+                    (output, output, output["focused"] == true)
+                }
+                Self::WlrRandr => {
+                    if !output["enabled"].as_bool()? {
+                        return None;
+                    }
+                    let mode = output
+                        .get("current_mode")
+                        .filter(|m| m.is_object())
+                        .or_else(|| {
+                            output["modes"]
+                                .as_array()?
+                                .iter()
+                                .find(|m| m["current"] == true)
+                        })?;
+                    (&output["position"], mode, false)
+                }
+                Self::Xrandr => return None,
+            };
+            let number = |v: &Value| i32::try_from(v.as_i64()?).ok();
+            let width = number(&size["width"])?;
+            let height = number(&size["height"])?;
+            let name = output["name"].as_str()?;
+            if name.is_empty() || width <= 0 || height <= 0 {
+                return None;
+            }
+            let id = output["id"]
+                .as_u64()
+                .and_then(|id| isize::try_from(id).ok());
+            // Hyprland IDs start at zero. Shift the whole range so hotplug
+            // of another display never changes the handle for output zero.
+            let hmonitor = match self {
+                Self::Hyprland => id.and_then(|id| id.checked_add(1)),
+                _ => id,
+            };
+            Some(MonInfo {
+                name: name.into(),
+                left: number(&pos["x"])?,
+                top: number(&pos["y"])?,
+                width,
+                height,
+                primary,
+                hmonitor: hmonitor.unwrap_or(0),
+            })
+        }
+    }
+
+    fn xrandr_monitor(line: &str) -> Option<MonInfo> {
+        // 0: +*DP-1 2560/597x1440/336+0+0  DP-1
+        let mut fields = line.split_whitespace();
+        fields.next()?.strip_suffix(':')?.parse::<usize>().ok()?;
+        let label = fields.next()?;
+        let (w, rest) = fields.next()?.split_once('x')?;
+        // Xwayland can report -1 for an unknown physical size. Its sign
+        // belongs to the millimetres, not the first desktop coordinate.
+        let offset_start = rest.find("/-").map_or(0, |i| i + 2);
+        let (h, offsets) = rest.split_at(offset_start + rest[offset_start..].find(['+', '-'])?);
+        let (x, y) = offsets.split_at(1 + offsets[1..].find(['+', '-'])?);
+        let pixels = |part: &str| {
+            part.split('/')
+                .next()?
+                .parse::<i32>()
+                .ok()
+                .filter(|n| *n > 0)
+        };
+        // A custom RandR monitor label can differ from its connector.
+        let name = fields
+            .next()
+            .unwrap_or_else(|| label.trim_start_matches(['+', '*']));
+        Some(MonInfo {
+            name: name.into(),
+            left: x.parse().ok()?,
+            top: y.parse().ok()?,
+            width: pixels(w)?,
+            height: pixels(h)?,
+            primary: label.starts_with('*') || label.starts_with("+*"),
+            hmonitor: 0,
+        })
+    }
+
+    // sysfs prints unsigned long words in hex, most significant word first.
+    fn has_bit(mask: &str, bit: usize) -> bool {
+        let bits = usize::BITS as usize;
+        mask.split_ascii_whitespace()
+            .rev()
+            .nth(bit / bits)
+            .and_then(|word| usize::from_str_radix(word, 16).ok())
+            .is_some_and(|word| word & (1 << (bit % bits)) != 0)
+    }
+
+    fn touch_capabilities(keys: &str, abs: &str) -> bool {
+        const BTN_TOUCH: usize = 0x14a;
+        const BTN_TOOL_PEN: usize = 0x140;
+        const ABS_MT_POSITION_X: usize = 0x35;
+        has_bit(keys, BTN_TOUCH)
+            && (!has_bit(keys, BTN_TOOL_PEN) || has_bit(abs, ABS_MT_POSITION_X))
+    }
+
+    pub(super) fn touchscreens(monitors: &[MonInfo]) -> Vec<TouchDev> {
+        const INPUT_PROP_DIRECT: usize = 1;
+        let Ok(entries) = fs::read_dir("/sys/class/input") else {
+            return Vec::new();
+        };
+        let mut devices: Vec<_> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let event = entry.file_name();
+                let id = event.to_str()?.strip_prefix("event")?.parse::<u32>().ok()?;
+                let path = entry.path().join("device");
+                let read = |file: &str| fs::read_to_string(path.join(file)).ok();
+                if !has_bit(&read("properties")?, INPUT_PROP_DIRECT)
+                    || !touch_capabilities(
+                        &read("capabilities/key")?,
+                        &read("capabilities/abs").unwrap_or_default(),
+                    )
+                {
+                    return None;
+                }
+                let product = read("name").unwrap_or_default().trim().to_owned();
+                let monitor = if !monitors.is_empty() && rotation_linux::available() {
+                    kde_mapping(&path, &product, monitors).unwrap_or(0)
+                } else {
+                    0
+                };
+                Some(TouchDev {
+                    device: isize::try_from(id).ok()?.checked_add(1)?,
+                    kind: 3,
+                    monitor,
+                    max_contacts: 10,
+                    product,
+                })
+            })
+            .collect();
+        devices.sort_by_key(|d| d.device);
+        devices
+    }
+
+    // KWin keys the libinput section by decimal vendor/product ID and name.
+    // Only trust an explicit assignment that resolves to an active connector.
+    fn kde_mapping(path: &Path, product: &str, monitors: &[MonInfo]) -> Option<isize> {
+        let id = |file: &str| {
+            u16::from_str_radix(fs::read_to_string(path.join(file)).ok()?.trim(), 16).ok()
+        };
+        let section = format!(
+            "[Libinput][{}][{}][{product}]",
+            id("id/vendor")?,
+            id("id/product")?
+        );
+        let dir = env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")))?;
+        let inputs = fs::read_to_string(dir.join("kcminputrc")).ok()?;
+        let outputs = fs::read_to_string(dir.join("kwinoutputconfig.json")).unwrap_or_default();
+        let name = kde_connector(&inputs, &section, &outputs)?;
+        monitors.iter().find(|m| m.name == name).map(|m| m.hmonitor)
+    }
+
+    fn kde_connector(inputs: &str, section: &str, outputs: &str) -> Option<String> {
+        let mut lines = inputs.lines().map(str::trim);
+        lines.find(|line| *line == section)?;
+        for line in lines.take_while(|line| !line.starts_with('[')) {
+            if let Some(name) = line.strip_prefix("OutputName=") {
+                return Some(name.to_string());
+            }
+            if let Some(uuid) = line.strip_prefix("OutputUuid=").filter(|id| !id.is_empty()) {
+                let config: Value = serde_json::from_str(outputs).ok()?;
+                let outputs = config.as_array()?.iter().find(|v| v["name"] == "outputs")?;
+                let output = outputs["data"]
+                    .as_array()?
+                    .iter()
+                    .find(|o| o["uuid"] == uuid)?;
+                return Some(output["connectorName"].as_str()?.to_owned());
+            }
+        }
+        None
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn kscreen_uses_priority_and_physical_rotated_size() {
+            let monitors = Backend::KScreen.parse(r#"{"outputs":[
+                {"id":5,"name":"DVI-1","enabled":false,"priority":1},
+                {"id":0,"name":"HDMI-A-1","enabled":true,"priority":2,
+                 "pos":{"x":0,"y":1440},"size":{"width":1080,"height":1920},"scale":1.5,"rotation":2},
+                {"id":1,"name":"DP-1","enabled":true,"priority":1,
+                 "pos":{"x":0,"y":0},"size":{"width":2560,"height":1440}}
+            ]}"#);
+            assert_eq!(monitors.len(), 2);
+            assert_eq!(monitors[0].name, "DP-1");
+            assert!(monitors[0].primary);
+            assert_eq!(monitors[0].hmonitor, 1);
+            let panel = &monitors[1];
+            assert!(!panel.primary);
+            assert_eq!(panel.name, "HDMI-A-1");
+            assert_eq!((panel.left, panel.top), (0, 1440));
+            assert_eq!((panel.width, panel.height), (1080, 1920));
+            assert_ne!(panel.hmonitor, 0);
+            assert_ne!(panel.hmonitor, monitors[0].hmonitor);
+        }
+
+        #[test]
+        fn kscreen_skips_invalid_outputs_and_falls_back_to_first_active() {
+            assert!(Backend::KScreen.parse("invalid").is_empty());
+            assert!(Backend::KScreen
+                .parse(r#"{"outputs":[{"enabled":false}]}"#)
+                .is_empty());
+            let monitors = Backend::KScreen.parse(
+                r#"{"outputs":[
+                {"name":"off","enabled":true,"pos":{"x":0,"y":0},"size":{"width":0,"height":0}},
+                {"name":"B","enabled":true,"pos":{"x":900,"y":0},"size":{"width":800,"height":600}},
+                {"name":"A","enabled":true,"pos":{"x":0,"y":0},"size":{"width":900,"height":600}}
+            ]}"#,
+            );
+            assert_eq!(monitors.len(), 2);
+            assert_eq!(monitors[1].name, "B");
+            assert!(monitors[1].primary);
+            assert!(!monitors[0].primary);
+        }
+
+        #[test]
+        fn hyprland_prefers_focused_and_keeps_ids_distinct() {
+            let monitors = Backend::Hyprland.parse(r#"[
+                {"id":0,"name":"HDMI-A-1","x":-1920,"y":12,"width":1920,"height":1080,"focused":false},
+                {"id":1,"name":"DP-1","x":0,"y":0,"width":2560,"height":1440,"focused":true}
+            ]"#);
+            assert_eq!(monitors.len(), 2);
+            assert_eq!(monitors[0].name, "HDMI-A-1");
+            assert_eq!((monitors[0].left, monitors[0].top), (-1920, 12));
+            assert!(!monitors[0].primary);
+            assert!(monitors[1].primary);
+            assert_ne!(monitors[0].hmonitor, 0);
+            assert_ne!(monitors[0].hmonitor, monitors[1].hmonitor);
+            let single = Backend::Hyprland.parse(
+                r#"[
+                {"id":0,"name":"HDMI-A-1","x":0,"y":0,"width":1920,"height":1080}
+            ]"#,
+            );
+            assert!(single[0].primary);
+            assert_eq!(single[0].hmonitor, monitors[0].hmonitor);
+        }
+
+        #[test]
+        fn wlr_randr_uses_only_enabled_outputs_and_current_modes() {
+            let monitors = Backend::WlrRandr.parse(
+                r#"[
+                {"name":"DP-3","enabled":false},
+                {"name":"DP-1","enabled":true,"position":{"x":1280,"y":0},
+                 "modes":[{"width":3840,"height":2160,"current":false},
+                          {"width":2560,"height":1440,"current":true}]},
+                {"name":"DP-2","enabled":true,"position":{"x":0,"y":240},
+                 "current_mode":{"width":1280,"height":960}}
+            ]"#,
+            );
+            assert_eq!(monitors.len(), 2);
+            assert_eq!(monitors[0].name, "DP-2");
+            assert_eq!((monitors[0].left, monitors[0].top), (0, 240));
+            assert!(!monitors[0].primary);
+            assert!(monitors[1].primary);
+            assert_eq!((monitors[1].width, monitors[1].height), (2560, 1440));
+        }
+
+        #[test]
+        fn xrandr_parses_primary_geometry_and_connectors() {
+            let monitors = Backend::Xrandr.parse(
+                "Monitors: 2
+                0: +*DP-1 2560/597x1440/336+0+0  DP-1
+                1: +Panel 1920/309x1080/174-1920+160  HDMI-A-1",
+            );
+            assert_eq!(monitors.len(), 2);
+            let panel = &monitors[0];
+            assert_eq!(panel.name, "HDMI-A-1");
+            assert_eq!((panel.left, panel.top), (-1920, 160));
+            assert_eq!((panel.width, panel.height), (1920, 1080));
+            assert!(!panel.primary);
+            assert!(monitors[1].primary);
+            assert_eq!(monitors[1].name, "DP-1");
+            assert_eq!((monitors[1].width, monitors[1].height), (2560, 1440));
+        }
+
+        #[test]
+        fn xrandr_accepts_unknown_physical_dimensions() {
+            let panel = xrandr_monitor("1: +Virtual-1 1280/-1x720/-1+1280+0  Virtual-1").unwrap();
+            assert_eq!((panel.left, panel.top), (1280, 0));
+            assert_eq!((panel.width, panel.height), (1280, 720));
+        }
+
+        #[test]
+        fn sysfs_capabilities_use_native_words_and_exclude_pens() {
+            assert!(has_bit("2\n", 1));
+            assert!(!has_bit("1", 1));
+            assert!(!has_bit("bad-hex", 1));
+            let (touch, pen, mt) = if usize::BITS == 64 {
+                ("400 0 0 0 0 0", "401 0 0 0 0 0", "20000000000000")
+            } else {
+                (
+                    "400 0 0 0 0 0 0 0 0 0 0",
+                    "401 0 0 0 0 0 0 0 0 0 0",
+                    "200000 0",
+                )
+            };
+            assert!(has_bit(touch, 330));
+            assert!(!has_bit(touch, 320));
+            assert!(touch_capabilities(touch, "0"));
+            assert!(!touch_capabilities("400", mt));
+            assert!(!touch_capabilities(pen, "3"));
+            assert!(touch_capabilities(pen, mt));
+        }
+
+        #[test]
+        fn kde_mapping_stays_in_the_matching_device_section() {
+            let inputs =
+                "[Libinput][1][2][Panel]\nOutputUuid=abc\n[Libinput][3][4][Other]\nOutputName=DP-2";
+            let outputs =
+                r#"[{"name":"outputs","data":[{"uuid":"abc","connectorName":"HDMI-A-1"}]}]"#;
+            let section = "[Libinput][1][2][Panel]";
+            assert_eq!(
+                kde_connector(inputs, section, outputs).as_deref(),
+                Some("HDMI-A-1")
+            );
+            assert_eq!(kde_connector(inputs, section, "[]"), None);
+            assert_eq!(
+                kde_connector(inputs, "[Libinput][3][4][Other]", "").as_deref(),
+                Some("DP-2")
+            );
+            assert_eq!(
+                kde_connector(inputs, "[Libinput][1][3][Panel]", outputs),
+                None
+            );
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -348,6 +843,7 @@ unsafe extern "system" fn enum_proc(
     if GetMonitorInfoW(hmon, &mut mi) != 0 {
         let r = mi.rcMonitor;
         monitors.push(MonInfo {
+            name: String::new(),
             left: r.left,
             top: r.top,
             width: r.right - r.left,
@@ -412,6 +908,7 @@ mod tests {
 
     fn mon(primary: bool, hmon: isize) -> MonInfo {
         MonInfo {
+            name: String::new(),
             left: 0,
             top: 0,
             width: 1920,
@@ -614,5 +1111,58 @@ mod tests {
             reason: String::new(),
         };
         assert_eq!(snap.monitor_options().len(), 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unmapped_touch_uses_only_secondary_or_waits_for_a_pick() {
+        let mut snap = Snapshot {
+            monitors: vec![mon(true, 1), mon(false, 2)],
+            devices: vec![touch(0)],
+            sys_max_touches: 10,
+            sys_digitizer: 0,
+            chosen: None,
+            reason: String::new(),
+        };
+        snap.decide(None, false, None);
+        assert_eq!(snap.chosen, Some(mon(false, 2)));
+        assert!(snap.report().contains("unmapped to a specific display"));
+        assert!(!snap.reason.contains("(primary)"));
+        snap.monitors.push(mon(false, 3));
+        snap.decide(None, false, None);
+        assert_eq!(snap.chosen, None);
+        assert!(snap
+            .reason
+            .contains("pick the subscreen monitor in Settings"));
+        snap.decide(Some(1), false, None);
+        assert_eq!(snap.chosen, Some(mon(false, 3)));
+    }
+
+    #[test]
+    fn monitor_options_show_connector_when_known_and_only_tag_mapped_touch() {
+        let mut panel = mon(false, 2);
+        panel.name = "HDMI-A-1".into();
+        let mut snap = Snapshot {
+            monitors: vec![mon(true, 1), panel, mon(false, 3)],
+            devices: vec![touch(2)],
+            sys_max_touches: 10,
+            sys_digitizer: 0,
+            chosen: None,
+            reason: String::new(),
+        };
+        assert_eq!(
+            snap.monitor_options(),
+            [
+                "Auto (detect touchscreen)",
+                "1: HDMI-A-1 (1920×1080) — touch",
+                "2: 1920×1080",
+            ]
+        );
+        let original = snap.signature();
+        snap.monitors[1].name.clear();
+        assert_ne!(snap.signature(), original);
+        assert_eq!(snap.monitor_options()[1], "1: 1920×1080 — touch");
+        snap.devices.clear();
+        assert_eq!(snap.monitor_options()[1], "1: 1920×1080");
     }
 }

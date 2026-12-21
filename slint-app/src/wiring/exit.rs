@@ -16,9 +16,9 @@ pub(crate) fn request(app: &AppWindow) {
     {
         return;
     }
-    if app.window().is_minimized() {
+    if app.window().is_minimized() || super::session::is_main_minimized() {
         app.set_return_to_game(app.get_running());
-        app.window().set_minimized(false);
+        super::session::restore_main(app);
     }
     app.global::<Kiosk>().invoke_guarded(GuardedAction::Quit);
 }

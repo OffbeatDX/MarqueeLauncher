@@ -4,34 +4,70 @@ use super::*;
 use std::collections::HashSet;
 use std::fs;
 
-pub(super) fn spice_program(exe: PathBuf) -> PathBuf {
-    if matches!(
-        exe.file_name().and_then(|n| n.to_str()),
-        Some("spice64.exe" | "spice.exe")
-    ) {
-        let host = exe.with_extension("");
-        if host.is_file() {
-            return host;
-        }
+impl Search {
+    pub(super) fn host_rotates(&self) -> bool {
+        matches!(
+            self,
+            Self::Spice {
+                host_rotates: true,
+                ..
+            }
+        )
     }
-    exe
 }
 
-// The native Spice host has to see the final geometry before it chooses the
-// two window rectangles. It already restores the layout on game exit.
-pub(super) fn host_rotates(exe: &Path, game: &GameEntry) -> bool {
-    matches!(
-        exe.file_name().and_then(|n| n.to_str()),
-        Some("spice64" | "spice")
-    ) && !tokenize_args(&game.args)
-        .iter()
-        .any(|a| a == "--no-profile")
+pub(super) fn prepare_spice(
+    request: &Request,
+    find_binary: impl FnOnce() -> Option<PathBuf>,
+) -> Result<(Option<Command>, Search), String> {
+    let game = &request.game;
+    let folder = Path::new(&game.folder);
+    let rel = safe_relative_exe(&game.exe)?;
+    // Both spellings occur in saved libraries. Prefer an existing per-game
+    // host, but allow a legacy entry to outlive the host it was created for.
+    let (exe, legacy) = match rel.to_str() {
+        Some("spice64.exe" | "spice64" | "spice.exe" | "spice") => {
+            let host = folder.join(rel).with_extension("");
+            if host.is_file() {
+                (host, true)
+            } else {
+                (host.with_extension("exe"), false)
+            }
+        }
+        _ => (folder.join(rel), false),
+    };
+    if !exe.is_file() {
+        return Err(format!("{} not found in {}", game.exe, game.folder));
+    }
+
+    let spice2tux = if legacy { None } else { find_binary() };
+    // Both hosts choose their window geometry after rotating the display and
+    // restore it on exit. Without profiles, Marquee must handle rotation.
+    let host_rotates = (legacy || spice2tux.is_some())
+        && !tokenize_args(&game.args)
+            .iter()
+            .any(|a| a == "--no-profile");
+    let mut cmd = if let Some(bin) = spice2tux {
+        let mut cmd = crate::platform::linux_command(bin);
+        let game_dir = std::path::absolute(folder).map_err(|e| e.to_string())?;
+        cmd.arg("--game")
+            .arg(game_dir)
+            .arg("--exe")
+            .arg(exe.file_name().expect("validated executable name"));
+        cmd
+    } else {
+        command_for(&exe)
+    };
+    let search = Search::Spice { exe, host_rotates };
+    let mut args = compose_args(&game.args, &request.server, request.config_mode);
+    if !request.config_mode && search.host_rotates() {
+        args = with_rotation(args, game.screen_rotation)?;
+    }
+    cmd.current_dir(folder).args(args);
+    Ok((Some(cmd), search))
 }
 
-pub(super) fn with_rotation(
-    args: Vec<String>,
-    degrees: Option<i32>,
-) -> Result<Vec<String>, String> {
+fn with_rotation(args: Vec<String>, degrees: Option<i32>) -> Result<Vec<String>, String> {
     let value = match degrees {
         None => return Ok(args),
         Some(90) => "0",
@@ -129,8 +165,8 @@ pub(super) fn watch(
         cancelled: false,
     };
     let mut started = Instant::now();
-    if let Search::Spice(exe) = &search {
-        log::debug!("Watching Spice host {}", exe.display());
+    if let Search::Spice { exe, .. } = &search {
+        log::debug!("Watching Spice launch for {}", exe.display());
     }
     if matches!(search, Search::Steam(_) | Search::Script { .. }) {
         let timeout = match &mut search {
@@ -242,6 +278,189 @@ mod tests {
                 return result.unwrap();
             }
         }
+    }
+
+    fn spice_request() -> (PathBuf, Request) {
+        let dir = std::env::temp_dir().join(format!("marquee test {}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let game = GameEntry {
+            folder: dir.to_string_lossy().into_owned(),
+            screen_rotation: Some(270),
+            ..Default::default()
+        };
+        let request = Request {
+            game,
+            server: ServerProfile::default(),
+            config_mode: false,
+            libraries: Vec::new(),
+        };
+        (dir, request)
+    }
+
+    fn plan_with(request: &Request, spice2tux: Option<&Path>) -> Preflight {
+        let (command, search) = prepare_spice(request, || spice2tux.map(Path::to_owned)).unwrap();
+        Preflight {
+            request: request.clone(),
+            command,
+            search,
+        }
+    }
+
+    #[test]
+    fn spice2tux_runs_in_game_folder_with_literal_args_and_delegated_rotation() {
+        let (dir, mut request) = spice_request();
+        let bin = dir.join("bin/spice2tux");
+        fs::create_dir(dir.join("bin")).unwrap();
+        fs::write(&bin, "#!/bin/sh\nprintf '%s\\n' \"$@\" > arguments\n").unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(dir.join("spice64.exe"), []).unwrap();
+        request.game.args = vec![
+            "-autoorientation 2 -adjustorientation -sp2x-autoorientation 3".into(),
+            r#"--gpu-profile peak --wine-prefix "A & B" -iidxtdj -scard -url old -p old"#.into(),
+        ];
+        let plan = plan_with(&request, Some(&bin));
+        assert!(plan.search.host_rotates());
+        assert!(plan.rotate_for_launch().unwrap().is_none());
+        let launch = launch_prepared(&request.game, &request.server, false, &[], plan).unwrap();
+        assert!(!launch.waiting);
+        assert_eq!(finished(&launch).code, Some(0));
+        let args = fs::read_to_string(dir.join("arguments")).unwrap();
+        assert_eq!(
+            args.lines().collect::<Vec<_>>(),
+            [
+                "--game",
+                &request.game.folder,
+                "--exe",
+                "spice64.exe",
+                "-autoorientation",
+                "1",
+                "--gpu-profile",
+                "peak",
+                "--wine-prefix",
+                "A & B",
+                "-iidxtdj",
+                "-scard",
+                "-ea"
+            ]
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn both_library_spellings_resolve_to_payload_then_prefer_legacy_host() {
+        let (dir, mut request) = spice_request();
+        let bin = dir.join("spice2tux");
+        for stem in ["spice", "spice64"] {
+            let payload = format!("{stem}.exe");
+            let host = dir.join(stem);
+            fs::write(dir.join(&payload), []).unwrap();
+            for name in [stem, &payload] {
+                request.game.exe = name.into();
+                let plan = plan_with(&request, Some(&bin));
+                let cmd = plan.command.unwrap();
+                assert_eq!(cmd.get_program(), bin);
+                assert_eq!(cmd.get_args().nth(3).unwrap(), payload.as_str());
+                assert!(plan.search.host_rotates());
+
+                let plan = plan_with(&request, None);
+                let cmd = plan.command.unwrap();
+                assert_eq!(cmd.get_program(), "wine");
+                assert_eq!(cmd.get_current_dir(), Some(dir.as_path()));
+                assert_eq!(
+                    cmd.get_args().collect::<Vec<_>>(),
+                    [dir.join(&payload), "-ea".into()]
+                );
+                assert!(!plan.search.host_rotates());
+            }
+            fs::write(&host, []).unwrap();
+            for name in [stem, &payload] {
+                request.game.exe = name.into();
+                let plan = plan_with(&request, Some(&bin));
+                let cmd = plan.command.unwrap();
+                assert_eq!(cmd.get_program(), host);
+                assert_eq!(
+                    cmd.get_args().collect::<Vec<_>>(),
+                    ["-autoorientation", "1", "-ea"]
+                );
+                assert!(plan.search.host_rotates());
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn missing_or_invalid_targets_fail_before_runner_lookup() {
+        let (dir, mut request) = spice_request();
+        fs::create_dir(dir.join("spice64.exe")).unwrap();
+        for name in ["spice64.exe", "spice64", "custom.exe"] {
+            request.game.exe = name.into();
+            let err = prepare_spice(&request, || unreachable!()).err().unwrap();
+            assert_eq!(err, format!("{name} not found in {}", dir.display()));
+        }
+        request.game.exe = "../spice64.exe".into();
+        assert!(prepare_spice(&request, || unreachable!()).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn no_profile_and_config_mode_bypass_host_orientation_override() {
+        let (dir, mut request) = spice_request();
+        let bin = dir.join("spice2tux");
+        fs::write(dir.join("spice64.exe"), []).unwrap();
+        request.game.args = vec!["-scard --no-profile -autoorientation 3".into()];
+        for legacy in [false, true] {
+            if legacy {
+                fs::write(dir.join("spice64"), []).unwrap();
+            }
+            let plan = plan_with(&request, Some(&bin));
+            assert!(!plan.search.host_rotates());
+            let skip = if legacy { 0 } else { 4 };
+            assert_eq!(
+                plan.command
+                    .unwrap()
+                    .get_args()
+                    .skip(skip)
+                    .collect::<Vec<_>>(),
+                ["-scard", "--no-profile", "-autoorientation", "3", "-ea"]
+            );
+        }
+        fs::remove_file(dir.join("spice64")).unwrap();
+        request.game.args.clear();
+        request.config_mode = true;
+        let plan = plan_with(&request, Some(&bin));
+        assert!(plan.rotate_for_launch().unwrap().is_none());
+        assert_eq!(
+            plan.command.unwrap().get_args().skip(4).collect::<Vec<_>>(),
+            ["-ea", "-cfg"]
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn compose_preserves_host_options_while_replacing_service_arguments() {
+        let flags = [
+            "--software-recorder --gpu-profile peak --keep-refresh --audio-preset low",
+            "--pw-quantum 64 --asio-buffer 128 --audio pipewire --fps --wine-effects",
+            "--wine-keysounds --no-profile --refresh-120 --panel HDMI-1 --wine-prefix /prefix",
+            "-autoorientation 0 -iidxtdj -scard",
+        ];
+        let args = vec![format!("-url stale {} -p old -ea", flags.join(" "))];
+        let server = ServerProfile {
+            url: "https://example.test/".into(),
+            pcbid: "TEST".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            compose_args(&args, &server, true).join(" "),
+            format!(
+                "{} -url https://example.test/ -p TEST -cfg",
+                flags.join(" ")
+            )
+        );
+        assert_eq!(
+            compose_args(&args, &ServerProfile::default(), false).join(" "),
+            format!("{} -ea", flags.join(" "))
+        );
     }
 
     #[test]
