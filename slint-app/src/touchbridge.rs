@@ -1,4 +1,4 @@
-// The Win32 subclass and Linux winit filter feed the same touch state machine.
+// The Win32 subclass, Linux winit filter and layer surface feed the same touch state machine.
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use crate::monitor::MonInfo;
@@ -184,6 +184,17 @@ pub fn install_grid_window(win: &MarqueeWindow, bridge: &Arc<Bridge>) -> bool {
 
     let weak = win.as_weak();
     let bridge = bridge.clone();
+    {
+        let weak = weak.clone();
+        let bridge = bridge.clone();
+        if crate::layer_shell::on_touch(win.window(), move |id, phase, x, y| {
+            if let Some(win) = weak.upgrade() {
+                handle_grid_contact(&win, &bridge, id, phase, x, y);
+            }
+        }) {
+            return true;
+        }
+    }
     win.window().on_winit_window_event(move |_, event| {
         let WindowEvent::Touch(touch) = event else {
             return EventResult::Propagate;
@@ -201,20 +212,33 @@ pub fn install_grid_window(win: &MarqueeWindow, bridge: &Arc<Bridge>) -> bool {
 fn handle_grid_touch(win: &MarqueeWindow, bridge: &Bridge, touch: &Touch) {
     use slint::ComponentHandle;
 
-    if touch.phase == TouchPhase::Cancelled {
+    // Both Linux backends widen a 32-bit ID (wl_touch's i32 or XI2's detail).
+    let id = touch.id as u32;
+    let scale = win.window().scale_factor().max(0.01);
+    let x = touch.location.x as f32 / scale;
+    let y = touch.location.y as f32 / scale;
+    handle_grid_contact(win, bridge, id, touch.phase, x, y);
+}
+
+/// One contact in logical pixels, from winit or the layer surface.
+#[cfg(target_os = "linux")]
+fn handle_grid_contact(
+    win: &MarqueeWindow,
+    bridge: &Bridge,
+    id: u32,
+    phase: TouchPhase,
+    x: f32,
+    y: f32,
+) {
+    if phase == TouchPhase::Cancelled {
         // Wayland cancels the entire sequence. Abort the press without a click
         // or a pinch commit, including when a secondary cancellation arrives first.
         bridge.release_contacts();
         return;
     }
 
-    // Both Linux backends widen a 32-bit ID (wl_touch's i32 or XI2's detail).
-    let id = touch.id as u32;
-    let scale = win.window().scale_factor().max(0.01);
-    let x = touch.location.x as f32 / scale;
-    let y = touch.location.y as f32 / scale;
-    let down = touch.phase == TouchPhase::Started;
-    let up = touch.phase == TouchPhase::Ended;
+    let down = phase == TouchPhase::Started;
+    let up = phase == TouchPhase::Ended;
     let (contact, candidates) = {
         let mut st = bridge
             .state

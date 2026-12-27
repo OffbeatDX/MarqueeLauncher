@@ -16,11 +16,15 @@ mod attract;
 mod dead_keys;
 mod hotkey;
 mod keypad;
+#[cfg(target_os = "linux")]
+mod layer_shell;
 mod state;
 mod touchbridge;
 mod ui_model;
 mod window_mode;
 mod wiring;
+#[cfg(target_os = "linux")]
+mod x11_focus;
 mod zoom;
 
 // Driver registration and audio-endpoint enumeration moved to
@@ -171,6 +175,8 @@ pub fn run() -> Result<(), slint::PlatformError> {
         config::log_path().display(),
     );
 
+    #[cfg(target_os = "linux")]
+    layer_shell::install_platform()?;
     let app = AppWindow::new()?;
     // Slint now has a context, but winit has not shown the window yet.
     #[cfg(target_os = "linux")]

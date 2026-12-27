@@ -2593,20 +2593,32 @@ name = "marquee-slint"
 version = "1.0.0"
 dependencies = [
  "embed-manifest",
+ "glutin",
  "i-slint-backend-testing",
+ "i-slint-backend-winit",
+ "i-slint-core",
+ "i-slint-renderer-femtovg",
  "image",
  "log",
  "marquee-asio-admin",
  "marquee-asio-shared",
  "marquee-build-version",
  "marquee-core",
+ "raw-window-handle",
  "rfd",
+ "rustix 1.1.6",
  "serde_json",
  "slint",
  "slint-build",
  "uuid",
+ "wayland-client",
+ "wayland-cursor",
+ "wayland-protocols",
+ "wayland-protocols-wlr",
+ "wayland-server",
  "windows-sys 0.101.0",
  "winresource",
+ "x11rb",
 ]
 
 [[package]]
@@ -5064,6 +5076,7 @@ dependencies = [
  "wayland-backend",
  "wayland-client",
  "wayland-scanner",
+ "wayland-server",
 ]
 
 [[package]]
@@ -5116,6 +5129,7 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "wayland-scanner",
+ "wayland-server",
 ]
 
 [[package]]
@@ -5127,6 +5141,19 @@ dependencies = [
  "proc-macro2",
  "quick-xml",
  "quote",
+]
+
+[[package]]
+name = "wayland-server"
+version = "0.31.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0dde9c29be0f723a573977de51ee455bf3dfa03652730a74f9dd3b337e374d75"
+dependencies = [
+ "bitflags 2.13.2",
+ "downcast-rs",
+ "rustix 1.1.6",
+ "wayland-backend",
+ "wayland-scanner",
 ]
 
 [[package]]
