@@ -164,6 +164,8 @@ export component AttractCard inherits Rectangle {
     changed key => {
         if (root.on) {
             root.swapping = true;
+            // start() too: restart() alone does nothing on a stopped timer.
+            swap.start();
             swap.restart();
         }
     }
