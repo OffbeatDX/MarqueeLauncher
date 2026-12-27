@@ -88,7 +88,8 @@ pub(crate) fn place_fullscreen(window: &slint::Window, target: Option<&MonInfo>)
 
 // Wayland output names survive scaling and rotation. Some backends include the
 // connector in a longer label. Match a whole token so DP-1 can't select DP-10.
-fn matching_monitor<T>(
+// The marquee's layer surface picks its wl_output by the same rules.
+pub(crate) fn matching_monitor<T>(
     target: &MonInfo,
     candidates: impl IntoIterator<Item = T>,
     describe: impl Fn(&T) -> (String, i32, i32, u32, u32),

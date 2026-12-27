@@ -114,6 +114,11 @@ Marquee looks for displays using `kscreen-doctor`, `hyprctl`, `wlr-randr` or `xr
 respectively. It detects touchscreens through `/sys/class/input` and can read KDE's
 display assignment. Use your desktop's display or input settings to change that assignment.
 
+Tapping the second screen leaves keyboard focus with the game. On KDE Wayland, Hyprland
+and wlroots compositors it is a layer-shell surface that never accepts the keyboard. On X11,
+it asks the window manager not to focus it. Wayland desktops without layer-shell, such as
+GNOME, show a regular window, which can take focus when tapped.
+
 The on-screen **Numpad**, **Top Row** and **Keyboard** send keys using `/dev/uinput`
 when your account has write access. Marquee can also use `ydotool` or, on X11,
 `xdotool` from `PATH`. Without a keyboard backend, Marquee hides those three buttons.

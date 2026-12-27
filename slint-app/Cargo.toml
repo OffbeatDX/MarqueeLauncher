@@ -43,9 +43,33 @@ windows-sys = { version = "0.101", features = [
     "Win32_UI_HiDpi",
 ] }
 
+# The second screen's surface (src/layer_shell): Slint's own backend and
+# renderer around a wlr-layer-shell surface, plus the no-focus hint on X11. All
+# of these are already in the tree through winit and glutin, which find
+# libwayland and EGL at run time. "dlopen" keeps it that way: nothing here may
+# add a linked library, or the AppImage stops starting on systems without it.
+[target.'cfg(target_os = "linux")'.dependencies]
+i-slint-core = { version = "1", default-features = false }
+i-slint-backend-winit = { version = "1", default-features = false }
+i-slint-renderer-femtovg = { version = "1", default-features = false, features = ["opengl"] }
+glutin = { version = "0.32", default-features = false, features = ["egl", "wayland"] }
+raw-window-handle = "0.6"
+rustix = { version = "1", features = ["event"] }
+wayland-client = { version = "0.31", features = ["system", "dlopen"] }
+wayland-cursor = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+x11rb = { version = "0.13", default-features = false }
+
 [dev-dependencies]
 i-slint-backend-testing = { version = "1", features = ["renderer-software"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
+
+# A compositor inside the test process, on a socket pair of its own.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+wayland-server = "0.31"
+wayland-protocols = { version = "0.32", features = ["server"] }
+wayland-protocols-wlr = { version = "0.3", features = ["server"] }
 
 [build-dependencies]
 slint-build = "1"

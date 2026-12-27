@@ -189,11 +189,28 @@ pub(crate) fn install(app: &AppWindow, st: &State) -> (slint::Timer, Rc<slint::T
                 primary.as_ref().map(|m| m.hmonitor),
                 stale,
             );
+            // A layer surface that broke down makes way for a regular window.
+            #[cfg(target_os = "linux")]
+            if second_win
+                .borrow()
+                .as_ref()
+                .is_some_and(|w| crate::layer_shell::has_failed(w.window()))
+            {
+                hide(&second_win);
+                second_win.borrow_mut().take();
+                grid_installed.set(false);
+            }
             match snap.chosen.clone() {
                 Some(m) => {
                     if second_win.borrow().is_none() {
                         *second_win.borrow_mut() = create_marquee_window(&app_weak, &st);
                         last_dark.set(None);
+                        #[cfg(target_os = "linux")]
+                        if let Some(w) = second_win.borrow().as_ref() {
+                            if !crate::layer_shell::is_layered(w.window()) {
+                                crate::x11_focus::refuse(w);
+                            }
+                        }
                     }
                     if let Some(w) = second_win.borrow().as_ref() {
                         let pos = slint::PhysicalPosition::new(m.left, m.top);
@@ -254,6 +271,15 @@ pub(crate) fn install(app: &AppWindow, st: &State) -> (slint::Timer, Rc<slint::T
                             // in the UI and commits back through the callback.
                             w.set_tile_scale(cfg.borrow().settings.marquee_tile_scale);
                         }
+                        // Before the show, which opens the surface on this
+                        // monitor, and on every tick: the compositor closes it
+                        // when the monitor sleeps or is unplugged.
+                        #[cfg(target_os = "linux")]
+                        let layered = crate::layer_shell::is_layered(w.window());
+                        #[cfg(target_os = "linux")]
+                        if layered && crate::layer_shell::place(w.window(), &m) {
+                            *last_mon.borrow_mut() = Some(m.clone());
+                        }
                         let first_show = !shown.get();
                         if first_show {
                             w.set_covers_enabled(true);
@@ -271,6 +297,7 @@ pub(crate) fn install(app: &AppWindow, st: &State) -> (slint::Timer, Rc<slint::T
                         // available until the next tick. Only cache a match.
                         #[cfg(target_os = "linux")]
                         if wayland
+                            && !layered
                             && (first_show || !placed)
                             && crate::window_mode::linux::place_fullscreen(w.window(), Some(&m))
                         {
@@ -743,6 +770,9 @@ pub(crate) fn create_marquee_window(
         asio,
         ..
     } = st;
+    #[cfg(target_os = "linux")]
+    let win = crate::layer_shell::for_marquee(MarqueeWindow::new).ok()?;
+    #[cfg(not(target_os = "linux"))]
     let win = MarqueeWindow::new().ok()?;
     let has_keypad = crate::keypad::available();
     win.set_has_keypad(has_keypad);
