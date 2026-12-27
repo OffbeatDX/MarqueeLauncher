@@ -87,6 +87,8 @@ export component Carousel inherits Rectangle {
 
     changed focused-index => {
         root.held = burst.running;
+        // start() too: restart() alone does nothing on a stopped timer.
+        burst.start();
         burst.restart();
     }
     // One-shot: stops itself on its first tick, so it never runs idle.
@@ -132,7 +134,7 @@ export component Carousel inherits Rectangle {
             easing: cubic-bezier(0.2, 0.8, 0.2, 1);
         }
 
-        for game[i] in root.games: GameTile {
+        for game[i] in root.games: tile := GameTile {
             visible: root.tile-live(i);
             ui-scale: root.ui-scale;
             tile-w: root.tw;

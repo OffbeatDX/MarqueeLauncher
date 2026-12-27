@@ -18,8 +18,8 @@ use marquee_slint::config::{self, Config, GameEntry, GameStats, ServerProfile};
 use marquee_slint::e2e::{cleanup_dir, scratch_dir, TestApp};
 use marquee_slint::gamepad::Action;
 use marquee_slint::{
-    AppWindow, Audio, GameEdit, GameKind, GuardedAction, Kiosk, MarqueeWindow, MultiTouch, Nav,
-    PrefToggle, Prefs, Recap, Selection, Servers, SettingsSlot, Theme,
+    AppWindow, Attract, Audio, GameEdit, GameKind, GuardedAction, Kiosk, MarqueeWindow, MultiTouch,
+    Nav, PrefToggle, Prefs, Recap, Selection, Servers, SettingsSlot, Theme,
 };
 use slint::platform::PointerEventButton;
 use slint::{ComponentHandle, Model, ModelRc, PhysicalSize, VecModel};
@@ -1299,6 +1299,104 @@ fn scenario_migration_navigation() {
     cleanup_dir(&dir);
 }
 
+/// Attract mode's title card must come back at every step, not only show for
+/// the first game: it fades out, takes the next game, and fades in again.
+fn scenario_attract_title_returns_each_step() {
+    let dir = scratch_dir("attract_title");
+    let mut cfg = Config::default();
+    cfg.library.games = ["Alpha", "Bravo", "Charlie"]
+        .iter()
+        .map(|n| make_game(n, "/bin/true", "", ""))
+        .collect();
+    seed_config(&dir, &mut cfg);
+
+    {
+        let t = TestApp::mount(dir.clone()).expect("mount attract test");
+        t.app.window().set_size(PhysicalSize::new(1280, 720));
+        settle_ui();
+        // The card stops drawing once it is fully faded, and isn't found then.
+        let opacity = || {
+            ElementHandle::find_by_element_id(&t.app, "AppWindow::attract-card")
+                .next()
+                .map_or(0.0, |card| card.computed_opacity())
+        };
+        assert_eq!(opacity(), 0.0, "no title card outside attract mode");
+
+        t.app.set_focused_index(0);
+        t.app.global::<Attract>().set_on(true);
+        mock_elapsed_time(Duration::from_millis(25));
+        mock_elapsed_time(Duration::from_millis(1000));
+        assert_eq!(opacity(), 1.0, "title shows for the first game");
+
+        for step in [1, 2, 0] {
+            t.app.set_focused_index(step);
+            mock_elapsed_time(Duration::from_millis(25));
+            mock_elapsed_time(Duration::from_millis(200));
+            assert!(opacity() < 1.0, "title leaves at step to {step}");
+            for _ in 0..10 {
+                mock_elapsed_time(Duration::from_millis(150));
+            }
+            assert_eq!(opacity(), 1.0, "title is back after step to {step}");
+        }
+    }
+    cleanup_dir(&dir);
+}
+
+/// Steps in quick succession (a held direction) use the longer rail travel;
+/// a single step uses the normal one.
+fn scenario_carousel_held_travel() {
+    let dir = scratch_dir("carousel_held");
+    let mut cfg = Config::default();
+    cfg.library.games = (0..30)
+        .map(|i| make_game(&format!("Game {i:02}"), "/bin/true", "", ""))
+        .collect();
+    seed_config(&dir, &mut cfg);
+
+    {
+        let t = TestApp::mount(dir.clone()).expect("mount held travel test");
+        t.app.window().set_size(PhysicalSize::new(1280, 720));
+        t.app.set_focused_index(10);
+        settle_ui();
+        settle_ui();
+        // Where the drawn tiles are: they all move with the rail.
+        let rail = || {
+            ElementHandle::find_by_element_id(&t.app, "Carousel::tile")
+                .map(|tile| tile.absolute_position().x)
+                .collect::<Vec<f32>>()
+        };
+        let wait = |ms| mock_elapsed_time(Duration::from_millis(ms));
+        // Whether the rail still moves 340 ms after the latest step: past the
+        // normal travel (300 ms), within the held one (380 ms).
+        let still_moving = || {
+            for _ in 0..34 {
+                wait(10);
+            }
+            let before = rail();
+            wait(600);
+            rail() != before
+        };
+
+        let start = rail();
+        assert!(!start.is_empty(), "tiles are on screen");
+        t.app.set_focused_index(11);
+        assert!(!still_moving(), "a single step uses the normal travel");
+        assert_ne!(rail(), start, "the rail moved");
+
+        for i in 12..16 {
+            t.app.set_focused_index(i);
+            for _ in 0..8 {
+                wait(10);
+            }
+        }
+        t.app.set_focused_index(16);
+        assert!(still_moving(), "quick steps use the held travel");
+
+        t.app.set_focused_index(17);
+        assert!(!still_moving(), "back to normal once the steps stop");
+    }
+    cleanup_dir(&dir);
+}
+
 #[test]
 fn end_to_end_suite() {
     init_headless_backend();
@@ -1315,6 +1413,8 @@ fn end_to_end_suite() {
     scenario_window_max_size_unbounded();
     scenario_deferred_quick_bind();
     scenario_migration_navigation();
+    scenario_attract_title_returns_each_step();
+    scenario_carousel_held_travel();
 }
 
 #[cfg(target_os = "linux")]
