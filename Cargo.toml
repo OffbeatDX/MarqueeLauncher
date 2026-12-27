@@ -49,3 +49,19 @@ inherits = "release"
 panic = "unwind"
 opt-level = 3
 lto = "thin"
+
+# Local debug builds: line numbers in backtraces, without the full debug info
+# that makes target/ large and linking slower.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+# Optimized local builds (`--profile fast`): release without the slow
+# whole-program link. Never shipped.
+[profile.fast]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+incremental = true
