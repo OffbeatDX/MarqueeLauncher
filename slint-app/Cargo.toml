@@ -59,7 +59,7 @@ wayland-client = { version = "0.31", features = ["system", "dlopen"] }
 wayland-cursor = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
-x11rb = { version = "0.13", default-features = false }
+x11rb = { version = "0.14", default-features = false }
 
 [dev-dependencies]
 i-slint-backend-testing = { version = "1", features = ["renderer-software"] }
